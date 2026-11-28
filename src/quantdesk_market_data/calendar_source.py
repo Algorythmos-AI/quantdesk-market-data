@@ -1,0 +1,154 @@
+"""The broker's session calendar, fetched and validated through core's `Calendar` (M4).
+
+Alpaca serves `/v2/calendar` on the TRADING host only (api.alpaca.markets), never on the data host. Market-data's
+egress is the data hosts alone, so by default this fetch is refused by the proxy and the service answers
+`/calendar` with 503 CALENDAR_UNAVAILABLE and reports itself degraded (docs/alpaca-facts.md, "Open"). The base URL
+is core's `Host.TRADING`, or `QD_MD_CALENDAR_URL` when the owner points it at another source of the same shape. No
+fallback: no weekday guess, no bundled calendar. A good fetch is cached on disk and reused for up to a week only
+while it still covers the days ahead.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Final
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import SecretStr
+from quantdesk_core.clock import Calendar, CalendarError
+from quantdesk_core.config import Environment, Host, base_url_for
+
+from quantdesk_market_data.errors import UpstreamError
+
+CACHE_MAX_AGE: Final = dt.timedelta(days=7)
+LOOK_BACK_DAYS: Final = 10
+LOOK_AHEAD_DAYS: Final = 400
+MIN_DAYS_AHEAD: Final = 3
+
+
+def default_calendar_url() -> str:
+    return base_url_for(Environment.LIVE, Host.TRADING) + "/v2/calendar"
+
+
+def check_url(url: str) -> str:
+    u = urlsplit(url)
+    if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
+        raise ValueError("the calendar URL must be a plain https URL")
+    return url
+
+
+class CalendarStore:
+    def __init__(
+        self,
+        cache: Path,
+        url: str,
+        key_id: SecretStr,
+        secret_key: SecretStr,
+        *,
+        client: httpx.AsyncClient | None = None,
+        now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+    ) -> None:
+        self.cache = cache
+        self.url = check_url(url)
+        self._headers = {
+            "APCA-API-KEY-ID": key_id.get_secret_value(),
+            "APCA-API-SECRET-KEY": secret_key.get_secret_value(),
+        }
+        self._client = client or httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+        self._now = now
+        self.calendar: Calendar | None = None
+        self.fetched_at: dt.datetime | None = None
+        self.last_error: str | None = None
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    def _build(self, rows: list[dict[str, Any]], start: dt.date, end: dt.date, today: dt.date) -> Calendar:
+        cal = Calendar(rows, start, end)  # raises CalendarError on any invalid row
+        if not cal.covers(today) or not cal.covers(today + dt.timedelta(days=MIN_DAYS_AHEAD)):
+            raise CalendarError("CALENDAR_NOT_COVERED", "the calendar does not reach the days ahead")
+        if not any(r.get("date") for r in rows):
+            raise CalendarError("CALENDAR_INVALID", "no sessions at all")
+        return cal
+
+    async def refresh(self) -> bool:
+        """Fetch, validate, cache. False (with `last_error` a reason code) when it could not; the old calendar, if
+        any and still valid, stays."""
+        today = self._now().astimezone(dt.UTC).date()
+        start, end = today - dt.timedelta(days=LOOK_BACK_DAYS), today + dt.timedelta(days=LOOK_AHEAD_DAYS)
+        try:
+            r = await self._client.get(
+                self.url, params={"start": start.isoformat(), "end": end.isoformat()}, headers=self._headers
+            )
+            if r.status_code != 200:
+                raise UpstreamError(f"CALENDAR_HTTP_{r.status_code}")
+            rows = r.json()
+            if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+                raise UpstreamError("CALENDAR_SHAPE")
+            cal = self._build(rows, start, end, today)
+        except (httpx.HTTPError, ValueError):
+            self.last_error = "CALENDAR_UNREACHABLE"
+            return False
+        except (UpstreamError, CalendarError) as e:
+            self.last_error = str(e.codes[0])
+            return False
+        self.calendar, self.fetched_at, self.last_error = cal, self._now(), None
+        self._write(rows, start, end)
+        return True
+
+    def _write(self, rows: list[dict[str, Any]], start: dt.date, end: dt.date) -> None:
+        doc = {"fetched_at": self._now().isoformat(), "start": start.isoformat(), "end": end.isoformat(), "rows": rows}
+        try:
+            self.cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache.with_suffix(".tmp")
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            tmp.replace(self.cache)
+        except OSError:
+            pass  # a cache that cannot be written is not an error; the calendar in memory is valid
+
+    def load_cache(self) -> bool:
+        """The last good fetch, when it is under a week old and still covers today and the days ahead."""
+        today = self._now().astimezone(dt.UTC).date()
+        try:
+            doc = json.loads(self.cache.read_text(encoding="utf-8"))
+            fetched = dt.datetime.fromisoformat(doc["fetched_at"])
+            if self._now() - fetched > CACHE_MAX_AGE:
+                return False
+            cal = self._build(
+                doc["rows"], dt.date.fromisoformat(doc["start"]), dt.date.fromisoformat(doc["end"]), today
+            )
+        except (OSError, ValueError, KeyError, TypeError, CalendarError):
+            return False
+        self.calendar, self.fetched_at = cal, fetched
+        return True
+
+    def view(self, start: dt.date, end: dt.date) -> dict[str, Any]:
+        """The validated sessions in [start, end] for the API. Raises CalendarError if the range is not covered or no
+        calendar is loaded."""
+        if self.calendar is None:
+            raise CalendarError("CALENDAR_UNAVAILABLE", self.last_error or "no calendar loaded")
+        if end < start or (end - start).days > 400:
+            raise CalendarError("CALENDAR_RANGE", "a range of at most 400 days")
+        sessions = []
+        d = start
+        while d <= end:
+            s = self.calendar.session_for(d)  # raises outside the covered range
+            if s is not None:
+                sessions.append(
+                    {
+                        "date": d.isoformat(),
+                        "open": s.open.isoformat(),
+                        "close": s.close.isoformat(),
+                        "half_day": s.half_day,
+                    }
+                )
+            d += dt.timedelta(days=1)
+        return {
+            "covers": {"start": self.calendar.start.isoformat(), "end": self.calendar.end.isoformat()},
+            "fetched_at": self.fetched_at.isoformat() if self.fetched_at else None,
+            "sessions": sessions,
+        }
