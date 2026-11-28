@@ -1,0 +1,51 @@
+{
+ "note": "Frames shaped exactly like the examples in Alpaca's option stream docs; sent as msgpack by the tests.",
+ "frames": [
+  [
+   {
+    "T": "success",
+    "msg": "connected"
+   }
+  ],
+  [
+   {
+    "T": "success",
+    "msg": "authenticated"
+   }
+  ],
+  [
+   {
+    "T": "subscription",
+    "trades": [],
+    "quotes": [
+     "AAPL261218C00200000"
+    ]
+   }
+  ],
+  [
+   {
+    "T": "q",
+    "S": "AAPL261218C00200000",
+    "t": "2026-11-30T15:00:00.897261568Z",
+    "bx": "C",
+    "bp": 9.46,
+    "bs": 53,
+    "ax": "C",
+    "ap": 9.66,
+    "as": 38,
+    "c": "A"
+   }
+  ],
+  [
+   {
+    "T": "t",
+    "S": "AAPL261218C00200000",
+    "t": "2026-11-30T15:00:00.13312256Z",
+    "p": 9.5,
+    "s": 1,
+    "x": "N",
+    "c": "S"
+   }
+  ]
+ ]
+}
