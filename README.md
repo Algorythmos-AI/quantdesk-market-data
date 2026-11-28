@@ -22,7 +22,7 @@ broker's session calendar, its entitlement, its request budget and its health, o
   condition code, and gaps. A failing check means no entries.
 - **Halts.** Three-valued (`halted`, `trading`, `unknown`) from the `statuses` and `lulds` channels; silence is never
   "not halted". Market-wide circuit breakers are flagged.
-- **Calendar.** Fetched from the broker and validated through core's `Calendar`; no weekday fallback.
+- **Calendar.** Validated through core's `Calendar`; no weekday fallback. The broker's calendar route is on the trading host, which this service cannot reach, so it has no calendar source until the owner names one (docs/alpaca-facts.md, "Open").
 - **Credentials** come only from `/run/secrets/qd_data_key_id` and `/run/secrets/qd_data_secret_key`.
 
 ## What it never does
@@ -48,7 +48,7 @@ The container (`python -m quantdesk_market_data <command>`):
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
 
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
-`QD_MD_CALENDAR_URL`, `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
+`QD_MD_CALENDAR_URL` (unset by default), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
 Secret files: `qd_data_key_id`, `qd_data_secret_key` (required); `qd_ntfy_topic` (pages);
 `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
 

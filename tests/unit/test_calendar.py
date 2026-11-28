@@ -11,10 +11,11 @@ import httpx
 import pytest
 from quantdesk_core.clock import CalendarError
 
-from quantdesk_market_data.calendar_source import CalendarStore, check_url, default_calendar_url
-from tests.helpers import KEY, SECRET, T0, MockData, make_service
+from quantdesk_market_data.calendar_source import CalendarStore, check_url
+from tests.helpers import T0, MockData, make_service
 
 TODAY = dt.date(2026, 11, 30)
+SOURCE = "https://calendar.example/v2/calendar"
 
 
 def rows(
@@ -40,9 +41,7 @@ def rows(
 
 
 def store(tmp_path: Path, handler: Any, now: dt.datetime = T0) -> CalendarStore:
-    return CalendarStore(
-        tmp_path / "cal.json", default_calendar_url(), KEY, SECRET, client=MockData(handler).client, now=lambda: now
-    )
+    return CalendarStore(tmp_path / "cal.json", SOURCE, client=MockData(handler).client, now=lambda: now)
 
 
 async def test_a_valid_broker_calendar_is_loaded_through_core_and_cached(tmp_path: Path) -> None:
@@ -55,10 +54,25 @@ async def test_a_valid_broker_calendar_is_loaded_through_core_and_cached(tmp_pat
     assert (tmp_path / "cal.json").exists()
 
 
-async def test_the_default_source_is_the_trading_hosts_calendar_route_from_core() -> None:
-    assert default_calendar_url() == "https://api.alpaca.markets/v2/calendar"
-    with pytest.raises(ValueError, match="https"):
-        check_url("http://api.alpaca.markets/v2/calendar")
+async def test_by_default_there_is_no_calendar_source_and_no_request_is_made(tmp_path: Path) -> None:
+    mock = MockData(lambda r: httpx.Response(200, json=rows()))
+    s = CalendarStore(tmp_path / "cal.json", None, client=mock.client, now=lambda: T0)
+    assert not await s.refresh()
+    assert s.calendar is None and s.last_error == "CALENDAR_NO_SOURCE" and mock.requests == []
+
+
+async def test_no_credential_is_ever_sent_to_a_calendar_source(tmp_path: Path) -> None:
+    mock = MockData(lambda r: httpx.Response(200, json=rows()))
+    s = CalendarStore(tmp_path / "cal.json", SOURCE, client=mock.client, now=lambda: T0)
+    assert await s.refresh()
+    sent = {k.lower() for k in mock.requests[0].headers}
+    assert not {k for k in sent if "apca" in k or "key" in k or "secret" in k or "authorization" in k}
+
+
+async def test_the_calendar_source_must_be_plain_https() -> None:
+    for bad in ("http://calendar.example/c", "https://u:p@calendar.example/c", "https://calendar.example/c?key=1"):
+        with pytest.raises(ValueError, match="https"):
+            check_url(bad)
 
 
 async def test_m4_a_weekend_session_row_invalidates_the_whole_calendar(tmp_path: Path) -> None:

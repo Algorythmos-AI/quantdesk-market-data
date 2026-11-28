@@ -120,15 +120,11 @@ def test_ruff_pytest_collect_nothing_named_like_a_test_double_in_src() -> None:
     assert not [p for p in root.rglob("*") if p.is_dir() and p.name in {"tests", "test"}]
 
 
-@pytest.mark.parametrize(
-    "name", ["__init__", "feeds", "budget", "rest", "streams", "halts", "quality", "tape", "archive"]
-)
+@pytest.mark.parametrize("name", ["feeds", "budget", "rest", "quality", "tape", "archive", "corpactions", "occ", "r2"])
 def test_the_ported_files_carry_their_provenance_header(name: str) -> None:
-    ported = {"feeds", "budget", "rest", "quality", "tape", "archive", "corpactions", "occ", "r2"}
     first = (
         (Path(__file__).resolve().parents[2] / "src" / "quantdesk_market_data" / f"{name}.py")
         .read_text()
         .splitlines()[0]
     )
-    if name in ported:
-        assert first.startswith("# Ported from trading-lab-research@96b66c09 src/wt/") and "; changes: " in first
+    assert first.startswith("# Ported from trading-lab-research@96b66c09 src/wt/") and "; changes: " in first

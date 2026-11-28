@@ -181,7 +181,7 @@ async def test_a_429_upstream_is_a_503_with_retry_after(tmp_path: Path) -> None:
     c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
     r = await c.get("/quote/AAPL")
     assert r.status_code == 503 and r.headers["retry-after"] == "30" and r.json()["error"]["codes"] == ["REST_429"]
-    assert svc.budget.rate_per_minute == 500 and "md-rest-429" in pages.fired_keys()
+    assert svc.budget.rate_per_minute == 500 and "md-rest-429-1" in pages.fired_keys()
 
 
 @pytest.mark.parametrize(

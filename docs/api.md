@@ -127,7 +127,8 @@ Defaults: today through 14 days (New York dates). At most 400 days.
 ```
 
 A date inside `covers` with no session row is a closed day. A date outside it is `503 CALENDAR_NOT_COVERED`. With no
-validated calendar loaded the answer is `503 CALENDAR_UNAVAILABLE` (see docs/alpaca-facts.md, "Open").
+validated calendar loaded (today's default: there is no source) the answer is `503 CALENDAR_UNAVAILABLE`, detail
+`CALENDAR_NO_SOURCE` (see docs/alpaca-facts.md, "Open").
 
 ## `GET /entitlement`
 

@@ -87,6 +87,37 @@ def test_an_option_request_with_a_feed_other_than_opra_is_refused(feed: str) -> 
         require_feed(f"{DATA}/v1beta1/options/quotes/latest", {"feed": feed})
 
 
+@pytest.mark.parametrize("ticker", ["META", "meta", "Meta"])
+def test_718_a_ticker_named_meta_is_a_stock_and_needs_its_feed(ticker: str) -> None:
+    """`/v2/stocks/META/...` must not read as the `/v2/stocks/meta/...` metadata routes (a no-feed path)."""
+    for tail in ("quotes/latest", "trades/latest", "bars", "snapshot", "quotes"):
+        url = f"{DATA}/v2/stocks/{ticker}/{tail}"
+        with pytest.raises(FeedNotNamed):
+            require_feed(url, None)
+        with pytest.raises(FeedPaused):
+            require_feed(url, {"feed": "iex"})
+        assert require_feed(url, {"feed": "sip"}) == "sip"
+
+
+def test_only_the_exact_metadata_routes_take_no_feed() -> None:
+    for ok in (
+        "/v2/stocks/meta/conditions/trade",
+        "/v2/stocks/meta/conditions/quote",
+        "/v2/stocks/meta/exchanges",
+        "/v1beta1/options/meta/exchanges",
+        "/v1/corporate-actions",
+    ):
+        assert require_feed(f"{DATA}{ok}", {"tape": "A"}) is None
+    for bad in (
+        "/v2/stocks/meta",
+        "/v2/stocks/meta/anything",
+        "/v2/stocks/meta/quotes/latest",
+        "/v2/stocks/META/exchanges",
+    ):
+        with pytest.raises(FeedNotNamed):
+            require_feed(f"{DATA}{bad}", None)
+
+
 def test_the_paused_feed_is_refused_wherever_it_is_named() -> None:
     for url, params in [
         (f"{DATA}/v2/stocks/AAPL/quotes/latest?feed=iex", None),

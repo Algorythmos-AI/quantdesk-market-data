@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
@@ -26,16 +27,16 @@ from quantdesk_market_data import logs
 from quantdesk_market_data.archive import bucket_of, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
-from quantdesk_market_data.pages import Pages, page
+from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import TapeRecorder, atomic_write
 
 
-def _pager(settings: Settings, secrets_dir: Path) -> Pager | None:
+def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
     try:
-        return Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir))
+        return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir)))
     except FailClosedError:
         return None  # no ntfy topic: the service still runs, and says so in its health and logs
 
@@ -80,9 +81,11 @@ async def _probe(settings: Settings, secrets_dir: Path) -> int:
     out.mkdir(parents=True, exist_ok=True)
     atomic_write(out / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}.json", (json.dumps(doc, indent=2) + "\n").encode())
     log.info("entitlement probe", extra={"ok": ok})
-    if not ok:
+    if ok:
+        recovered(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED")
+    else:
         page(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED", 5)
-        time.sleep(2)  # let the pager's thread send before the process exits
+    time.sleep(2 if pages is not None else 0)  # let the pager's thread send before the process exits
     return 0 if ok else 1
 
 
@@ -99,22 +102,29 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
     except (ValueError, FailClosedError):
         page(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED", 4)
         log.error("archive not configured")
-        time.sleep(2)
+        time.sleep(2 if pages is not None else 0)
         return 2
+    recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
     results = upload_all(settings.tape_root, s, bucket, time.monotonic() + 20 * 60)  # type: ignore[arg-type]
     bad = [r for r in results if not r["verified"]]
     log.info("archive", extra={"sessions": len(results), "failed": len(bad)})
     if bad:
         page(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED", 4)
-        time.sleep(2)
+    else:
+        recovered(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED")
+    time.sleep(2 if pages is not None else 0)
     return 1 if bad else 0
 
 
 def _healthcheck(settings: Settings) -> int:
+    """Liveness only: /health answered, 200 or 503. A 503 means a stream or the entitlement is down, which the service
+    reports by page and in /health; restarting it would skip the 406 backoff and could make that worse."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{settings.port}/health", timeout=4) as r:
-            return 0 if r.status == 200 else 1
-    except Exception:  # noqa: BLE001 — any failure is an unhealthy container
+            return 0 if r.status in (200, 503) else 1
+    except urllib.error.HTTPError as e:
+        return 0 if e.code == 503 else 1
+    except Exception:  # noqa: BLE001 — no answer at all is an unhealthy container
         return 1
 
 

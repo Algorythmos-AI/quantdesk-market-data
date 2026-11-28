@@ -12,12 +12,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from quantdesk_market_data.errors import (
-    DataAuthError,
-    EntitlementError,
-    RateLimited,
-    UpstreamError,
-)
+from quantdesk_core.errors import FailClosedError
+
+from quantdesk_market_data.errors import EntitlementError
 from quantdesk_market_data.pages import Pages, page, recovered
 from quantdesk_market_data.rest import DataRest
 
@@ -67,7 +64,9 @@ class EntitlementGate:
         try:
             status = await call()
             return ProbeResult(feed, int(status), None, self.now())
-        except (DataAuthError, RateLimited, UpstreamError) as e:
+        except (
+            FailClosedError
+        ) as e:  # auth, 429, upstream, and BudgetExhausted when a 429 cooldown holds the next probe
             st, code = _status_of(e)
             return ProbeResult(feed, st, code, self.now())
 

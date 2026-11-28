@@ -35,7 +35,7 @@ def test_429_halves_the_budget_pages_and_holds_off() -> None:
     b = RateBudget(1000, monotonic=c, pages=pages)
     b.on_429(retry_after_s=5)
     assert b.rate_per_minute == 500 and b.halvings == 1
-    assert pages.fired_keys() == ["md-rest-429"] and pages.fired[0][3] == 5
+    assert pages.fired_keys() == ["md-rest-429-1"] and pages.fired[0][3] == 5
     assert not b.try_acquire()  # the bucket is empty and in cooldown
     c.advance(4)
     assert not b.try_acquire()
@@ -74,7 +74,7 @@ async def test_429_from_the_data_host_halves_pages_raises_and_is_not_retried() -
         await rest.stock_latest_quote("AAPL")
     assert len(mock.requests) == 1  # no quiet retry
     assert rest.budget.rate_per_minute == 500
-    assert pages.fired_keys() == ["md-rest-429"]
+    assert pages.fired_keys() == ["md-rest-429-1"]
     with pytest.raises(BudgetExhausted):  # the cooldown holds the next request back
         await rest.budget.acquire(timeout_s=0.0)
 

@@ -23,7 +23,7 @@ from quantdesk_market_data.errors import DataAuthError, RateLimited, UpstreamErr
 from quantdesk_market_data.feeds import DATA_HOST, OPTION_FEED, STOCK_FEED, require_feed
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, parse_occ
-from quantdesk_market_data.pages import Pages, page
+from quantdesk_market_data.pages import Pages, page, recovered
 
 TIMEOUT_S: Final = 10.0
 MAX_PAGES: Final = 50
@@ -61,6 +61,7 @@ class DataRest:
         self.requests_sent = 0
         self.last_rate_headers: dict[str, str] = {}
         self._pages = pages
+        self._paged: set[str] = set()
         self._on_forbidden = on_forbidden
         self._now = now
         self._headers = {
@@ -92,15 +93,20 @@ class DataRest:
             self.budget.on_429(float(ra) if ra.replace(".", "", 1).isdigit() else None)
             raise RateLimited("REST_429", "the data host answered 429; the budget was halved")
         if r.status_code == 401:
+            self._paged.add("md-data-401")
             page(self._pages, "md-data-401", "DATA_AUTH_401", 5)
             raise DataAuthError("DATA_AUTH_401", "the data host refused the credentials")
         if r.status_code == 403:
             if self._on_forbidden is not None:
                 self._on_forbidden()
+            self._paged.add("md-data-403")
             page(self._pages, "md-data-403", "DATA_FORBIDDEN_403", 5)
             raise DataAuthError("DATA_FORBIDDEN_403", "the subscription does not cover this data")
         if r.status_code != 200:
             raise UpstreamError(f"UPSTREAM_{r.status_code}", "unexpected status")
+        for key in sorted(self._paged):  # a 200 means the credentials and the subscription work again
+            recovered(self._pages, key, key.replace("md-data-", "DATA_").replace("-", "_").upper())
+        self._paged.clear()
         try:
             return r.json()
         except ValueError:

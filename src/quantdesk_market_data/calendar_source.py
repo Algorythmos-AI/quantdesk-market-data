@@ -1,11 +1,11 @@
 """The broker's session calendar, fetched and validated through core's `Calendar` (M4).
 
 Alpaca serves `/v2/calendar` on the TRADING host only (api.alpaca.markets), never on the data host. Market-data's
-egress is the data hosts alone, so by default this fetch is refused by the proxy and the service answers
-`/calendar` with 503 CALENDAR_UNAVAILABLE and reports itself degraded (docs/alpaca-facts.md, "Open"). The base URL
-is core's `Host.TRADING`, or `QD_MD_CALENDAR_URL` when the owner points it at another source of the same shape. No
-fallback: no weekday guess, no bundled calendar. A good fetch is cached on disk and reused for up to a week only
-while it still covers the days ahead.
+egress is the data hosts alone and its key is the data-only key, so it has no way to read that route, and by default
+it has no calendar source at all: `/calendar` answers 503 CALENDAR_UNAVAILABLE and the service reports itself
+degraded (docs/alpaca-facts.md, "Open"). `QD_MD_CALENDAR_URL`, when the owner sets it, names an https source of the
+same row shape (`date`, `open`, `close`); NO credential is ever sent to it. No fallback: no weekday guess, no bundled
+calendar. A good fetch is cached on disk and reused for up to a week only while it still covers the days ahead.
 """
 
 from __future__ import annotations
@@ -18,9 +18,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import SecretStr
 from quantdesk_core.clock import Calendar, CalendarError
-from quantdesk_core.config import Environment, Host, base_url_for
 
 from quantdesk_market_data.errors import UpstreamError
 
@@ -28,10 +26,6 @@ CACHE_MAX_AGE: Final = dt.timedelta(days=7)
 LOOK_BACK_DAYS: Final = 10
 LOOK_AHEAD_DAYS: Final = 400
 MIN_DAYS_AHEAD: Final = 3
-
-
-def default_calendar_url() -> str:
-    return base_url_for(Environment.LIVE, Host.TRADING) + "/v2/calendar"
 
 
 def check_url(url: str) -> str:
@@ -45,19 +39,13 @@ class CalendarStore:
     def __init__(
         self,
         cache: Path,
-        url: str,
-        key_id: SecretStr,
-        secret_key: SecretStr,
+        url: str | None,
         *,
         client: httpx.AsyncClient | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
         self.cache = cache
-        self.url = check_url(url)
-        self._headers = {
-            "APCA-API-KEY-ID": key_id.get_secret_value(),
-            "APCA-API-SECRET-KEY": secret_key.get_secret_value(),
-        }
+        self.url = check_url(url) if url else None
         self._client = client or httpx.AsyncClient(timeout=10.0, follow_redirects=False)
         self._now = now
         self.calendar: Calendar | None = None
@@ -78,12 +66,13 @@ class CalendarStore:
     async def refresh(self) -> bool:
         """Fetch, validate, cache. False (with `last_error` a reason code) when it could not; the old calendar, if
         any and still valid, stays."""
+        if self.url is None:
+            self.last_error = "CALENDAR_NO_SOURCE"
+            return False
         today = self._now().astimezone(dt.UTC).date()
         start, end = today - dt.timedelta(days=LOOK_BACK_DAYS), today + dt.timedelta(days=LOOK_AHEAD_DAYS)
         try:
-            r = await self._client.get(
-                self.url, params={"start": start.isoformat(), "end": end.isoformat()}, headers=self._headers
-            )
+            r = await self._client.get(self.url, params={"start": start.isoformat(), "end": end.isoformat()})
             if r.status_code != 200:
                 raise UpstreamError(f"CALENDAR_HTTP_{r.status_code}")
             rows = r.json()

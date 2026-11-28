@@ -62,6 +62,10 @@ mypy_path = "src:scripts"
 files = ["src", "scripts", "tests"]
 warn_unreachable = true
 
+[[tool.mypy.overrides]]
+module = ["msgpack", "msgpack.*"]
+ignore_missing_imports = true
+
 [tool.ruff]
 line-length = 120
 target-version = "py312"

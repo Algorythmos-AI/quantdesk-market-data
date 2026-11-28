@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import time
+from email.message import Message
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -60,6 +62,23 @@ def test_the_archive_job_never_seals_an_open_session(tmp_path: Path) -> None:
     r.flush()
     _archive(settings(tmp_path), tmp_path / "x", MemoryStore())
     assert not list((tmp_path / "tape").glob("*/manifest.json"))
+
+
+def test_the_healthcheck_is_liveness_only_a_503_health_is_still_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+
+    def answer(code: int) -> Any:
+        def f(url: str, timeout: float = 0) -> Any:
+            raise urllib.error.HTTPError(url, code, "x", Message(), io.BytesIO(b"{}"))
+
+        return f
+
+    monkeypatch.setattr(urllib.request, "urlopen", answer(503))
+    assert _healthcheck(Settings()) == 0
+    monkeypatch.setattr(urllib.request, "urlopen", answer(500))
+    assert _healthcheck(Settings()) == 1
 
 
 def test_the_healthcheck_fails_when_nothing_answers() -> None:

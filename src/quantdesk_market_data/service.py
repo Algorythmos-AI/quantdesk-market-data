@@ -20,7 +20,7 @@ from quantdesk_core.contracts import validate as validate_contract
 
 from quantdesk_market_data import __version__
 from quantdesk_market_data.budget import RateBudget
-from quantdesk_market_data.calendar_source import CalendarStore, default_calendar_url
+from quantdesk_market_data.calendar_source import CalendarStore
 from quantdesk_market_data.corpactions import SplitFactors, factor_series, suspect_split
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import QuoteNotFound
@@ -106,22 +106,37 @@ class Service:
         await self.rest.aclose()
         await self.calendar.aclose()
 
+    @staticmethod
+    def _failed(loop: str, e: Exception) -> None:
+        """One bad iteration is logged (the class name only) and the loop goes on: a dead loop is a frozen service."""
+        log.error("background loop iteration failed", extra={"loop": loop, "exc": e.__class__.__name__})
+
     async def _entitlement_loop(self) -> None:
         while True:
             await asyncio.sleep(60.0 if not self.gate.ok else self.settings.entitlement_recheck_s)
-            await self.gate.probe()
-            self._ensure_streams()
+            try:
+                await self.gate.probe()
+                self._ensure_streams()
+            except Exception as e:  # noqa: BLE001
+                self._failed("entitlement", e)
 
     async def _calendar_loop(self) -> None:
         while True:
-            ok = await self.calendar.refresh()
+            ok = False
+            try:
+                ok = await self.calendar.refresh()
+            except Exception as e:  # noqa: BLE001
+                self._failed("calendar", e)
             await asyncio.sleep(86_400.0 if ok else 3_600.0)
 
     async def _tape_loop(self) -> None:
         while True:
             await asyncio.sleep(30.0)
-            await asyncio.to_thread(self.recorder.flush)
-            await asyncio.to_thread(self.recorder.seal_due, self._now())
+            try:
+                await asyncio.to_thread(self.recorder.flush)
+                await asyncio.to_thread(self.recorder.seal_due, self._now())
+            except Exception as e:  # noqa: BLE001
+                self._failed("tape", e)
 
     # ---- gates ----
     def require_serving(self) -> None:
@@ -377,12 +392,7 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
     sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
     opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
-    calendar = CalendarStore(
-        settings.calendar_cache,
-        settings.calendar_url or default_calendar_url(),
-        secrets.qd_data_key_id,
-        secrets.qd_data_secret_key,
-    )
+    calendar = CalendarStore(settings.calendar_cache, settings.calendar_url)
     return Service(
         settings=settings,
         rest=rest,

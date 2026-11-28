@@ -25,8 +25,8 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, ClassVar, Final, Protocol
 
-import msgpack  # type: ignore[import-untyped]
-import msgpack.exceptions  # type: ignore[import-untyped]
+import msgpack
+import msgpack.exceptions
 import websockets.asyncio.client
 import websockets.exceptions
 from pydantic import SecretStr
@@ -44,6 +44,7 @@ BACKOFF_BASE_S: Final = 1.0
 BACKOFF_CAP_S: Final = 60.0
 LIMIT_BACKOFF_S: Final = 300.0
 LIMIT_BACKOFF_CAP_S: Final = 1800.0
+INCIDENT_CODES: Final = ("406", "402", "409", "405", "410", "412", "413", "internal")
 MAX_FRAME: Final = 8 * 1024 * 1024
 STOCK_CHANNELS: Final = ("trades", "quotes", "bars", "updatedBars", "dailyBars", "statuses", "lulds")
 OPTION_CHANNELS: Final = ("trades", "quotes")
@@ -74,6 +75,24 @@ class Handler(Protocol):
     def on_entitlement_lost(self, stream: str) -> None: ...
 
 
+def _plain(v: Any) -> Any:
+    """Msgpack may carry a time as its Timestamp extension (type -1) instead of an RFC 3339 string. Every consumer
+    (the quote parser, the tape) reads strings, so a Timestamp becomes the string Alpaca's JSON uses, nanoseconds
+    kept. Any other extension type becomes a marker string, and raw bytes hex: nothing but plain values moves on."""
+    if isinstance(v, msgpack.Timestamp):
+        base = dt.datetime.fromtimestamp(v.seconds, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        return f"{base}.{v.nanoseconds:09d}Z"
+    if isinstance(v, msgpack.ExtType):
+        return f"ext:{v.code}"
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_plain(x) for x in v]
+    if isinstance(v, bytes):
+        return v.hex()
+    return v
+
+
 class JsonCodec:
     headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
 
@@ -95,7 +114,7 @@ class MsgpackCodec:
 
     def decode(self, frame: str | bytes) -> list[dict[str, Any]]:
         raw = frame.encode() if isinstance(frame, str) else frame
-        out = msgpack.unpackb(raw, raw=False)
+        out = _plain(msgpack.unpackb(raw, raw=False))
         return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
 
 
@@ -288,7 +307,8 @@ class StreamClient:
         await self._send_chunks("subscribe", want)
         self._live = True
         self.state = "live"
-        recovered(self._pages, f"md-stream-{self.name}", "STREAM_DOWN")
+        for c in INCIDENT_CODES:  # each incident that can clear by reconnecting is resolved, so the next one pages
+            recovered(self._pages, f"md-stream-{self.name}-{c}", f"STREAM_{c}_CLEARED")
         self._handler.on_up(self.name)
         while not self._stop:
             try:

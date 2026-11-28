@@ -27,9 +27,15 @@ PAUSED_FEEDS: tuple[str, ...] = ("iex", "indicative")
 STOCK_FEED = "sip"
 OPTION_FEED = "opra"
 
-_STOCK = re.compile(r"^/v2/stocks/(?!meta(?:/|$))")
-_OPTION = re.compile(r"^/v1beta1/options/(?!meta(?:/|$))")
-_NO_FEED = re.compile(r"^/(?:v2/stocks/meta|v1beta1/options/meta|v1/corporate-actions)(?:/|$)")
+_STOCK = re.compile(r"^/v2/stocks/")
+_OPTION = re.compile(r"^/v1beta1/options/")
+# The exact routes that take no feed, matched case-sensitively and in full: a ticker is a path segment too, and
+# `/v2/stocks/META/quotes/latest` must not read as the metadata route.
+_NO_FEED = re.compile(
+    r"/v2/stocks/meta/(?:conditions/(?:trade|quote)|exchanges)"
+    r"|/v1beta1/options/meta/(?:conditions/(?:trade|quote)|exchanges)"
+    r"|/v1/corporate-actions"
+)
 SIP_STREAM_PATH = "/v2/sip"
 OPRA_STREAM_PATH = "/v1beta1/opra"
 
@@ -51,7 +57,7 @@ def _split(url: object) -> tuple[str, str, str] | None:
         host = (u.hostname or "").rstrip(".").lower()
     except ValueError:
         return None
-    return host, re.sub(r"/{2,}", "/", unquote(u.path)).lower(), u.query
+    return host, re.sub(r"/{2,}", "/", unquote(u.path)), u.query
 
 
 def _param_feeds(params: object) -> list[object] | None:
@@ -76,9 +82,10 @@ def _param_feeds(params: object) -> list[object] | None:
 
 def feed_for_path(path: str) -> str | None:
     """The one feed a data path takes (`sip`, `opra`), or None for a path known to take none."""
-    p = re.sub(r"/{2,}", "/", unquote(path)).lower()
-    if _NO_FEED.match(p):
+    exact = re.sub(r"/{2,}", "/", unquote(path)).rstrip("/")
+    if _NO_FEED.fullmatch(exact):
         return None
+    p = exact.lower()
     if _STOCK.match(p):
         return STOCK_FEED
     if _OPTION.match(p):
@@ -89,7 +96,7 @@ def feed_for_path(path: str) -> str | None:
 def require_feed(url: object, params: object) -> str | None:
     """Raise unless a request to `url` names its one allowed feed. Returns the feed, or None for a no-feed path.
 
-    Requests to other hosts pass untouched (the calendar goes to the trading host's read-only calendar route). A
+    Requests to other hosts pass untouched (a calendar source, which gets no credential). A
     paused feed named anywhere in the request raises FeedPaused, whatever the path."""
     parts = _split(url)
     if parts is None:
@@ -103,7 +110,9 @@ def require_feed(url: object, params: object) -> str | None:
     named = [(_text(v) or "").strip().lower() if isinstance(v, str | bytes | bytearray) else v for v in given]
     named += [v.strip().lower() for k, v in parse_qsl(query, keep_blank_values=True) if k.lower() == "feed"]
     paused = [v for v in named if isinstance(v, str) and v in PAUSED_FEEDS]
-    paused += [seg for seg in path.split("/") if seg in PAUSED_FEEDS]  # a feed in the path itself (/v3/stocks/iex/...)
+    paused += [
+        seg.lower() for seg in path.split("/") if seg.lower() in PAUSED_FEEDS
+    ]  # a feed in the path itself (/v3/stocks/iex/...)
     if paused:
         raise FeedPaused("FEED_PAUSED", f"the {paused[0]} feed is paused")
     if host != DATA_HOST:
@@ -123,6 +132,7 @@ def require_stream_url(url: str) -> str:
     if parts is None:
         raise FeedNotNamed("STREAM_URL_UNREADABLE")
     host, path, _query = parts
+    path = path.lower()
     last = path.rstrip("/").rsplit("/", 1)[-1]
     if last in PAUSED_FEEDS:
         raise FeedPaused("FEED_PAUSED", f"the {last} stream is paused")

@@ -91,7 +91,7 @@ def iso(t: dt.datetime) -> str:
 # ---- stream doubles ----
 import asyncio  # noqa: E402
 
-import msgpack  # type: ignore[import-untyped]  # noqa: E402
+import msgpack  # noqa: E402
 import websockets.exceptions  # noqa: E402
 
 from quantdesk_market_data.streams import JsonCodec, MsgpackCodec  # noqa: E402
@@ -249,14 +249,7 @@ def make_service(
     holder["g"] = gate
     state = MarketState(now=lambda: state_now, on_entitlement_lost=gate.lost)
     cal_mock = MockData(lambda r: httpx.Response(404))
-    cal = CalendarStore(
-        tmp_path / "calendar.json",
-        "https://api.alpaca.markets/v2/calendar",
-        KEY,
-        SECRET,
-        client=cal_mock.client,
-        now=lambda: state_now,
-    )
+    cal = CalendarStore(tmp_path / "calendar.json", None, client=cal_mock.client, now=lambda: state_now)
     svc = Service(
         settings=Settings(data_dir=tmp_path),
         rest=rest,

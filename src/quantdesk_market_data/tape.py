@@ -93,7 +93,10 @@ class TapeRecorder:
         self._add(
             stream,
             recv,
-            [json.dumps({"recv_ns": recv_ns, "stream": stream, "ev": e}, separators=(",", ":")) for e in events],
+            [
+                json.dumps({"recv_ns": recv_ns, "stream": stream, "ev": e}, separators=(",", ":"), default=str)
+                for e in events
+            ],
         )
 
     def gap(self, stream: str, event: str, at: dt.datetime) -> None:

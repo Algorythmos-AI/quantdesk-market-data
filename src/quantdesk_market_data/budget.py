@@ -101,7 +101,9 @@ class RateBudget:
         self._stamp = now
         cool = min(MAX_COOLDOWN_S, retry_after_s) if retry_after_s and retry_after_s > 0 else 1.0
         self._blocked_until = max(self._blocked_until, now + cool)
-        page(self._pages, "md-rest-429", "REST_429_BUDGET_HALVED", 5)
+        page(
+            self._pages, f"md-rest-429-{self.halvings}", "REST_429_BUDGET_HALVED", 5
+        )  # a key per halving: each one pages
 
     def raise_to(self, per_minute: int) -> None:
         """The owner's step up (configuration only; nothing calls this on its own). Never above the default."""

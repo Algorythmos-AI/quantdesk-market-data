@@ -225,6 +225,30 @@ async def test_recorded_sip_session_drives_halt_and_quote_state() -> None:
     assert state.halts.view("ZZZZ", T0).state == "unknown"
 
 
+async def test_a_msgpack_timestamp_extension_becomes_the_rfc3339_string_json_uses() -> None:
+    import msgpack
+
+    ts = msgpack.Timestamp(seconds=1_796_050_800, nanoseconds=897_261_568)
+    frame = msgpack.packb(
+        [{"T": "q", "S": "AAPL261218C00200000", "t": ts, "bp": 9.46, "ap": 9.66, "bs": 5, "as": 6, "c": "A"}],
+        datetime=False,
+    )
+    doc = MsgpackCodec().decode(bytes(frame))[0]
+    assert doc["t"] == "2026-11-30T15:00:00.897261568Z"
+    state = MarketState(now=lambda: __import__("tests.helpers", fromlist=["T0"]).T0)
+    state.on_events("opra", [doc], __import__("tests.helpers", fromlist=["T0"]).T0)
+    q = state.option_quotes["AAPL261218C00200000"]
+    assert q.ts is not None and q.ts.isoformat() == "2026-11-30T15:00:00.897261+00:00"  # not "no time"
+
+
+async def test_an_unknown_msgpack_extension_and_raw_bytes_are_plain_values_never_objects() -> None:
+    import msgpack
+
+    frame = msgpack.packb({"T": "q", "x": msgpack.ExtType(5, b"\x01"), "b": b"\x00\xff"}, datetime=False)
+    doc = MsgpackCodec().decode(bytes(frame))[0]
+    assert doc["x"] == "ext:5" and doc["b"] == "00ff"
+
+
 async def test_recorded_opra_session_in_msgpack_drives_option_quote_state() -> None:
     from tests.helpers import T0
 

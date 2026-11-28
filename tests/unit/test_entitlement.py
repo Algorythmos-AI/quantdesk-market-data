@@ -59,6 +59,47 @@ async def test_entitlement_refusal_on_a_401_a_429_and_a_server_error(tmp_path: P
             svc.require_serving()
 
 
+async def test_a_429_with_a_long_retry_after_on_the_first_probe_is_a_result_not_a_crash(tmp_path: Path) -> None:
+    def handler(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"retry-after": "30"})
+
+    svc, mock, pages = make_service(tmp_path, handler)
+    assert not await svc.gate.probe()  # the OPRA probe is held back by the cooldown: BudgetExhausted, handled
+    assert svc.gate.sip is not None and svc.gate.sip.status == 429
+    assert svc.gate.opra is not None and svc.gate.opra.status is None and svc.gate.opra.code == "BUDGET_EXHAUSTED"
+    assert len(mock.requests) == 1 and "md-entitlement" in pages.fired_keys()
+    with pytest.raises(EntitlementError):
+        svc.require_serving()
+
+
+async def test_a_background_loop_survives_a_failed_iteration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    svc, _, _ = make_service(tmp_path)
+    calls = {"n": 0}
+
+    async def flaky() -> bool:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("bug")
+        return True
+
+    svc.gate.probe = flaky  # type: ignore[method-assign]
+    real_sleep = asyncio.sleep
+
+    async def quick(_s: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr("quantdesk_market_data.service.asyncio.sleep", quick)
+    task = asyncio.create_task(svc._entitlement_loop())
+    for _ in range(50):
+        await real_sleep(0)
+        if calls["n"] >= 3:
+            break
+    task.cancel()
+    assert calls["n"] >= 3  # the loop went on after the first iteration raised
+
+
 async def test_nothing_is_served_before_the_first_probe(tmp_path: Path) -> None:
     svc, mock, _ = make_service(tmp_path)
     with pytest.raises(EntitlementError):
