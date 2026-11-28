@@ -167,7 +167,7 @@ async def test_calendar_unavailable_until_one_is_validated(tmp_path: Path) -> No
     svc, _, _ = make_service(tmp_path)
     await svc.gate.probe()
     with pytest.raises(CalendarError, match="CALENDAR_UNAVAILABLE"):
-        svc.calendar_view(None, None)
+        await svc.calendar_view(None, None)
 
 
 def test_plain_http_is_allowed_only_for_an_allow_listed_internal_host() -> None:

@@ -87,6 +87,45 @@ Stock bars from the SIP feed, all pages.
 and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session). `notes` explains skipped checks
 (`GAP_CHECK_SKIPPED_NO_CALENDAR`). Alpaca writes no bar for a minute with no trade, so single missing bars are normal.
 
+## Routes added for the options clone
+
+Every answer from a SIP or OPRA route carries the header `x-qd-feed: sip` or `x-qd-feed: opra`; the clone refuses an
+answer stamped anything else or nothing. Routes that carry neither feed (`/calendar`, `/option/contracts`,
+`/corporate_actions`, `/news`) are not stamped. All data goes through the same feed guard, budget and quality path.
+Where a shape differs from `quantdesk-options-clone/.../marketdata.py`, it is said below.
+
+- `GET /option/chain/{root}?expiry=YYYY-MM-DD&strike_min=&strike_max=&type=call|put&page_token=`: the OPRA chain page
+  (`/v1beta1/options/snapshots/{root}`, `feed=opra`, limit 1000). Alpaca's own body, untouched
+  (`{snapshots: {OCC: {latestQuote, latestTrade, greeks, impliedVolatility, ...}}, next_page_token}`), plus
+  `feed` and `quality_failures`: `{OCC: [codes]}` for snapshots whose latest quote fails the quote checks
+  (`QUOTE_STALE`, `QUOTE_FUTURE`, `QUOTE_CROSSED`, ...; absent when all pass). One page per call: the caller follows
+  `next_page_token` with `page_token=` (the clone does). Alpaca's names `expiration_date`, `strike_price_gte`,
+  `strike_price_lte` are accepted as aliases.
+- `GET /option/contracts/{root}?expiry=&expiry_gte=&expiry_lte=&type=&strike_gte=&strike_lte=&last=`: **execution-served
+  relay.** `/v2/options/contracts` is on the trading host, which market-data never reaches. The service reads a relay on
+  qd-internal (`QD_MD_CONTRACTS_URL`, e.g. `http://execution:8000/options/contracts`, plain http only for hosts in
+  `QD_MD_CALENDAR_INTERNAL_HOSTS`, no credential sent) that must return the body of Alpaca's `/v2/options/contracts`
+  for the query `underlying_symbols`, `expiration_date_gte/lte`, `type`, `strike_price_gte/lte`, `limit`,
+  `page_token`. Answer: `{root, contracts: [...the rows...], open_interest: {OCC: n}, next_page_token: null}`
+  (all pages read). `last` keeps only open-interest figures dated on or before it (this is my reading of the clone's
+  `last`; confirm it). **Absent relay or a relay failure: 503 `CONTRACTS_UNAVAILABLE`**, nothing guessed.
+- `GET /snapshots?symbols=A,B` (up to 200): stock snapshots on SIP, Alpaca's body (`{SYM: snapshot}`).
+- `GET /corporate_actions?symbols=&start=&end=&page_token=`: `/v1/corporate-actions` on the data host, Alpaca's body.
+- `GET /news?symbols=&start=&end=&limit=&page_token=`: `/v1beta1/news`, Alpaca's body, headlines only
+  (`include_content=false`), limit 1 to 50. **internal-only:** headlines are RESTRICTED-class. They go to engines and
+  nowhere else: never into a page, a log line, the tape, the console or the api service. This service never logs or
+  records a body from this route.
+- `GET /bars?symbols=A,B&timeframe=&start=&end=&adjustment=raw|split`: the clone's multi-symbol form,
+  `{"bars": {SYM: [...]}, "next_page_token": null, "feed", "adjustment", "quality"}` (every page is read here, so the
+  token is always null; `adjustment` defaults to `raw`). The single-symbol form above is unchanged.
+- Extra fields on existing answers, for the clone: `/quote` and `/option/quote` add `bp`, `ap`, `t`; `/option/quote`
+  adds `snapshots: {OCC: {latestQuote: {bp, ap, bs, as, t, c}}}` (latest quote only, no greeks: use the chain for
+  those); `/halt` adds `halted` (true for halted **and** unknown), `halted_at` (while halted) and `resumed_at` (while
+  trading after a resume message); `/calendar` adds `days` (core `Calendar` rows `{date, open "HH:MM", close "HH:MM"}`),
+  `start` and `end` (the requested range, which is also what the rows cover: the default is today to 14 days ahead, so
+  pass the range you need), `as_of`, and `broker_time` (the broker's own clock from execution's `/clock` relay, null when
+  the relay is absent or does not answer).
+
 ## `GET /halt/{symbol}`
 
 ```json

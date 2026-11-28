@@ -27,8 +27,12 @@ from quantdesk_market_data.service import Service
 NO_STORE = {"Cache-Control": "no-store"}
 
 
-def _ok(doc: dict[str, Any], status: int = 200) -> JSONResponse:
-    return JSONResponse(doc, status_code=status, headers=NO_STORE)
+FEED_HEADER = "x-qd-feed"
+
+
+def _ok(doc: dict[str, Any], status: int = 200, feed: str | None = None) -> JSONResponse:
+    """`feed` stamps the answer with the feed it came from (`sip` or `opra`); routes that carry neither stay unstamped."""
+    return JSONResponse(doc, status_code=status, headers={**NO_STORE, **({FEED_HEADER: feed} if feed else {})})
 
 
 def _err(
@@ -44,9 +48,9 @@ def _date(v: str | None) -> dt.date | None:
 
 
 def make_app(service: Service) -> Starlette:
-    async def guarded(fn: Any) -> Response:
+    async def guarded(fn: Any, feed: str | None = None) -> Response:
         try:
-            return _ok(await fn())
+            return _ok(await fn(), feed=feed)
         except ValueError as e:
             return _err(400, ["BAD_REQUEST"], e.__class__.__name__ if not str(e) else str(e)[:120])
         except QuoteNotFound as e:
@@ -60,20 +64,74 @@ def make_app(service: Service) -> Starlette:
 
     async def quote(request: Request) -> Response:
         symbol = request.path_params["symbol"].upper()
-        return await guarded(lambda: service.stock_quote(symbol))
+        return await guarded(lambda: service.stock_quote(symbol), "sip")
 
     async def option_quote(request: Request) -> Response:
         occ = request.path_params["occ"].upper()
-        return await guarded(lambda: service.option_quote(occ))
+        return await guarded(lambda: service.option_quote(occ), "opra")
 
     async def bars(request: Request) -> Response:
         q = request.query_params
+        if "symbols" in q:  # the multi-symbol form: {"bars": {SYM: [...]}, "next_page_token": null}
+            try:
+                symbols, timeframe, start, end = (q[k] for k in ("symbols", "timeframe", "start", "end"))
+            except KeyError:
+                return _err(400, ["BAD_REQUEST"], "symbols, timeframe, start and end are required")
+            return await guarded(
+                lambda: service.bars_multi(symbols, timeframe, start, end, q.get("adjustment") or "raw"), "sip"
+            )
         try:
             symbol, timeframe, start, end = (q[k] for k in ("symbol", "timeframe", "start", "end"))
         except KeyError:
             return _err(400, ["BAD_REQUEST"], "symbol, timeframe, start and end are required")
         return await guarded(
-            lambda: service.bars(symbol.upper(), timeframe, start, end, q.get("adjustment", "split"), q.get("asof"))
+            lambda: service.bars(symbol.upper(), timeframe, start, end, q.get("adjustment", "split"), q.get("asof")),
+            "sip",
+        )
+
+    async def option_chain(request: Request) -> Response:
+        root, q = request.path_params["root"].upper(), request.query_params
+        return await guarded(
+            lambda: service.option_chain(
+                root,
+                q.get("expiry") or q.get("expiration_date"),
+                q.get("strike_min") or q.get("strike_price_gte"),
+                q.get("strike_max") or q.get("strike_price_lte"),
+                q.get("type"),
+                q.get("page_token"),
+            ),
+            "opra",
+        )
+
+    async def option_contracts(request: Request) -> Response:
+        root, q = request.path_params["root"].upper(), request.query_params
+        return await guarded(
+            lambda: service.option_contracts(
+                root,
+                q.get("expiry"),
+                q.get("expiry_gte") or q.get("expiration_date_gte"),
+                q.get("expiry_lte") or q.get("expiration_date_lte"),
+                q.get("type"),
+                q.get("strike_gte") or q.get("strike_price_gte"),
+                q.get("strike_lte") or q.get("strike_price_lte"),
+                q.get("last"),
+            )
+        )
+
+    async def snapshots(request: Request) -> Response:
+        q = request.query_params
+        return await guarded(lambda: service.snapshots(q.get("symbols")), "sip")
+
+    async def corporate_actions(request: Request) -> Response:
+        q = request.query_params
+        return await guarded(
+            lambda: service.corporate_actions(q.get("symbols"), q.get("start"), q.get("end"), q.get("page_token"))
+        )
+
+    async def news(request: Request) -> Response:
+        q = request.query_params
+        return await guarded(
+            lambda: service.news(q.get("symbols"), q.get("start"), q.get("end"), q.get("limit"), q.get("page_token"))
         )
 
     async def halt(request: Request) -> Response:
@@ -82,13 +140,13 @@ def make_app(service: Service) -> Starlette:
         async def f() -> dict[str, Any]:
             return service.halt(symbol)
 
-        return await guarded(f)
+        return await guarded(f, "sip")
 
     async def calendar(request: Request) -> Response:
         q = request.query_params
 
         async def f() -> dict[str, Any]:
-            return service.calendar_view(_date(q.get("start")), _date(q.get("end")))
+            return await service.calendar_view(_date(q.get("start")), _date(q.get("end")))
 
         return await guarded(f)
 
@@ -124,6 +182,11 @@ def make_app(service: Service) -> Starlette:
             Route("/quote/{symbol}", quote),
             Route("/option/quote/{occ}", option_quote),
             Route("/bars", bars),
+            Route("/option/chain/{root}", option_chain),
+            Route("/option/contracts/{root}", option_contracts),
+            Route("/snapshots", snapshots),
+            Route("/corporate_actions", corporate_actions),
+            Route("/news", news),
             Route("/arrival", arrival, methods=["POST"]),
             Route("/halt/{symbol}", halt),
             Route("/calendar", calendar),

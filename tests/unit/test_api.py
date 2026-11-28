@@ -48,6 +48,9 @@ async def test_quote_shape_and_usable_flag(served: tuple[Service, httpx.AsyncCli
         "halt",
         "usable",
         "served_at",
+        "bp",
+        "ap",
+        "t",
     }
     assert d["symbol"] == "AAPL" and d["feed"] == "sip" and d["source"] == "rest"
     assert d["bid"] == 10.0 and d["ask"] == 10.02 and d["mid"] == 10.01 and d["age_s"] == 0.0
@@ -110,6 +113,9 @@ async def test_halt_shape(served: tuple[Service, httpx.AsyncClient]) -> None:
         "luld",
         "market_wide",
         "covered",
+        "halted",
+        "halted_at",
+        "resumed_at",
     }
     assert d["state"] == "trading" and d["luld"] == {
         "up": 11.0,

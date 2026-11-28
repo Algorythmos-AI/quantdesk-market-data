@@ -35,6 +35,7 @@ _NO_FEED = re.compile(
     r"/v2/stocks/meta/(?:conditions/(?:trade|quote)|exchanges)"
     r"|/v1beta1/options/meta/(?:conditions/(?:trade|quote)|exchanges)"
     r"|/v1/corporate-actions"
+    r"|/v1beta1/news"
 )
 SIP_STREAM_PATH = "/v2/sip"
 OPRA_STREAM_PATH = "/v1beta1/opra"

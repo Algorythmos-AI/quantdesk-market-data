@@ -176,6 +176,31 @@ class DataRest:
             raise UpstreamError("UPSTREAM_SHAPE")
         return {str(k): str(v) for k, v in doc.items()}
 
+    # ---- raw passthroughs for the engines (the answer is Alpaca's own body) ----
+    async def option_chain(self, root: str, params: Mapping[str, Any], feed: str = OPTION_FEED) -> dict[str, Any]:
+        doc = await self.get(f"/v1beta1/options/snapshots/{root}", {**params, "feed": feed, "limit": 1000})
+        if not isinstance(doc, dict) or not isinstance(doc.get("snapshots"), dict):
+            raise UpstreamError("UPSTREAM_SHAPE", "no snapshots object")
+        return doc
+
+    async def stock_snapshots(self, symbols: Sequence[str], feed: str = STOCK_FEED) -> dict[str, Any]:
+        doc = await self.get("/v2/stocks/snapshots", {"symbols": ",".join(symbols), "feed": feed})
+        if not isinstance(doc, dict):
+            raise UpstreamError("UPSTREAM_SHAPE", "not an object")
+        return doc
+
+    async def corporate_actions(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        doc = await self.get("/v1/corporate-actions", params)
+        if not isinstance(doc, dict):
+            raise UpstreamError("UPSTREAM_SHAPE", "not an object")
+        return doc
+
+    async def news(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        doc = await self.get("/v1beta1/news", params)
+        if not isinstance(doc, dict) or not isinstance(doc.get("news"), list):
+            raise UpstreamError("UPSTREAM_SHAPE", "no news list")
+        return doc
+
     # ---- the entitlement probes: one cheap call each, the feed named ----
     async def probe_sip(self) -> int:
         """HTTP status 200 when the account may read SIP. Anything else raises a coded refusal."""

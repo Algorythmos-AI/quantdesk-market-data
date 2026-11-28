@@ -11,6 +11,7 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -29,10 +30,11 @@ from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import QuoteNotFound
 from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED
 from quantdesk_market_data.halts import HaltBook, HaltView
-from quantdesk_market_data.models import Quote
-from quantdesk_market_data.occ import is_stock_symbol, parse_occ
+from quantdesk_market_data.models import Quote, quote_from
+from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
 from quantdesk_market_data.pages import Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
+from quantdesk_market_data.relay import ContractsUnavailable, Relay, clock_url_of
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.state import MarketState
@@ -40,6 +42,35 @@ from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
 from quantdesk_market_data.tape import TapeRecorder
 
 log = logging.getLogger("qd")
+
+
+def _number(v: str) -> float:
+    f = float(v)
+    if not math.isfinite(f) or f < 0:
+        raise ValueError("a non-negative number")
+    return f
+
+
+def _kind(v: str) -> str:
+    if v.lower() not in ("call", "put"):
+        raise ValueError("type is call or put")
+    return v.lower()
+
+
+def _symbols(v: str | None) -> list[str]:
+    syms = [s.strip().upper() for s in (v or "").split(",") if s.strip()]
+    if not syms or len(syms) > 50 or not all(is_stock_symbol(s) for s in syms):
+        raise ValueError("1 to 50 stock symbols")
+    return syms
+
+
+def _rfc3339(v: str) -> str:
+    try:
+        return dt.date.fromisoformat(v).isoformat()
+    except ValueError:
+        return dt.datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 SERVICE_NAME: Final = "quantdesk-market-data"
 TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60}
 ADJUSTMENTS: Final = ("raw", "split", "asof")
@@ -63,6 +94,7 @@ class Service:
         sip: StreamClient | None,
         opra: StreamClient | None,
         contracts_sha256: str | None,
+        relay: Relay | None = None,
         pages: Pages | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
@@ -70,6 +102,7 @@ class Service:
         self.calendar, self.state, self.recorder = calendar, state, recorder
         self.sip, self.opra = sip, opra
         self.contracts_sha256 = contracts_sha256
+        self.relay = relay
         self._pages, self._now = pages, now
         self._tasks: list[asyncio.Task[None]] = []
         self._streams_started = False
@@ -108,6 +141,8 @@ class Service:
         self.recorder.flush()
         await self.rest.aclose()
         await self.calendar.aclose()
+        if self.relay is not None:
+            await self.relay.aclose()
 
     @staticmethod
     def _failed(loop: str, e: Exception) -> None:
@@ -172,7 +207,14 @@ class Service:
         self.require_serving()
         if not is_stock_symbol(symbol):
             raise ValueError("not a stock symbol")
-        return self._halt_json(self.state.halts.view(symbol, self._now()))
+        v = self.state.halts.view(symbol, self._now())
+        doc = self._halt_json(v)
+        # The options clone's shape, as extra fields: `halted` is true for halted AND unknown (it cannot be proven
+        # trading); `halted_at` is the halt message's time while halted; `resumed_at` the resume's time while trading.
+        doc["halted"] = v.state != "trading"
+        doc["halted_at"] = _iso(v.since) if v.state == "halted" else None
+        doc["resumed_at"] = _iso(v.since) if v.state == "trading" and v.code else None
+        return doc
 
     # ---- quotes ----
     def _quote_json(
@@ -186,6 +228,9 @@ class Service:
         age = q.age_s(now)
         usable = quality.ok and halt["state"] == "trading" and not halt["market_wide"]["halted"]
         return {
+            "bp": q.bid,  # the options clone's names for the same numbers
+            "ap": q.ask,
+            "t": _iso(q.ts),
             "symbol": q.symbol,
             "feed": feed,
             "source": q.source,
@@ -233,7 +278,134 @@ class Service:
         )  # an option cannot trade while its underlying is halted
         if q is None:
             raise QuoteNotFound("QUOTE_NOT_FOUND", "the feed has no quote for that contract")
-        return self._quote_json(q, now, OPTION_FEED, [], halt)
+        doc = self._quote_json(q, now, OPTION_FEED, [], halt)
+        doc["snapshots"] = {  # Alpaca's snapshot shape, latestQuote only (no greeks here: use /option/chain for those)
+            occ: {
+                "latestQuote": {
+                    "bp": q.bid,
+                    "ap": q.ask,
+                    "bs": q.bid_size,
+                    "as": q.ask_size,
+                    "t": _iso(q.ts),
+                    "c": "".join(q.conditions),
+                }
+            }
+        }
+        return doc
+
+    # ---- passthroughs for the engines (raw Alpaca bodies, every request through the same guard and budget) ----
+    async def option_chain(
+        self,
+        root: str,
+        expiry: str | None,
+        strike_min: str | None,
+        strike_max: str | None,
+        kind: str | None,
+        page_token: str | None,
+    ) -> dict[str, Any]:
+        self.require_serving()
+        if not is_stock_symbol(root):
+            raise ValueError("not an underlying symbol")
+        p: dict[str, Any] = {}
+        if expiry:
+            p["expiration_date"] = dt.date.fromisoformat(expiry).isoformat()
+        if strike_min:
+            p["strike_price_gte"] = _number(strike_min)
+        if strike_max:
+            p["strike_price_lte"] = _number(strike_max)
+        if kind:
+            p["type"] = _kind(kind)
+        if page_token:
+            p["page_token"] = page_token
+        doc = await self.rest.option_chain(root, p, OPTION_FEED)
+        now, failing = self._now(), {}
+        for occ, snap in doc["snapshots"].items():
+            lq = snap.get("latestQuote") if isinstance(snap, dict) else None
+            q = quote_from(occ, lq if isinstance(lq, dict) else {}, "option", now, "rest")
+            codes = check_quote(q, now).codes
+            if codes:
+                failing[occ] = list(codes)
+        return {**doc, "feed": OPTION_FEED, "quality_failures": failing}
+
+    async def option_contracts(
+        self,
+        root: str,
+        expiry: str | None,
+        expiry_gte: str | None,
+        expiry_lte: str | None,
+        kind: str | None,
+        strike_gte: str | None,
+        strike_lte: str | None,
+        last: str | None,
+    ) -> dict[str, Any]:
+        self.require_serving()
+        if not is_stock_symbol(root):
+            raise ValueError("not an underlying symbol")
+        if self.relay is None:
+            raise ContractsUnavailable("CONTRACTS_UNAVAILABLE", "no contracts relay is configured")
+        p: dict[str, Any] = {"underlying_symbols": root, "limit": "10000"}
+        lo, hi = expiry_gte or expiry, expiry_lte or expiry
+        if lo:
+            p["expiration_date_gte"] = dt.date.fromisoformat(lo).isoformat()
+        if hi:
+            p["expiration_date_lte"] = dt.date.fromisoformat(hi).isoformat()
+        if kind:
+            p["type"] = _kind(kind)
+        if strike_gte:
+            p["strike_price_gte"] = _number(strike_gte)
+        if strike_lte:
+            p["strike_price_lte"] = _number(strike_lte)
+        last_d = dt.date.fromisoformat(last) if last else None
+        rows = await self.relay.contracts(p)
+        oi: dict[str, float] = {}
+        for r in rows:
+            sym, n = r.get("symbol"), num(r.get("open_interest"))
+            if not isinstance(sym, str) or parse_occ(sym) is None or n is None:
+                continue
+            od = when(f"{r.get('open_interest_date')}T00:00:00Z") if r.get("open_interest_date") else None
+            if last_d is not None and od is not None and od.date() > last_d:
+                continue  # an open-interest figure dated after `last` is not the one asked about
+            oi[sym] = n
+        return {"root": root, "contracts": rows, "open_interest": oi, "next_page_token": None}
+
+    async def snapshots(self, symbols: str | None) -> dict[str, Any]:
+        self.require_serving()
+        syms = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+        if not syms or len(syms) > 200 or not all(is_stock_symbol(s) for s in syms):
+            raise ValueError("1 to 200 stock symbols")
+        return await self.rest.stock_snapshots(syms, STOCK_FEED)
+
+    async def corporate_actions(
+        self, symbols: str | None, start: str | None, end: str | None, page_token: str | None
+    ) -> dict[str, Any]:
+        self.require_serving()
+        syms = _symbols(symbols)
+        p: dict[str, Any] = {"symbols": ",".join(syms), "limit": 1000}
+        if start:
+            p["start"] = dt.date.fromisoformat(start).isoformat()
+        if end:
+            p["end"] = dt.date.fromisoformat(end).isoformat()
+        if page_token:
+            p["page_token"] = page_token
+        return await self.rest.corporate_actions(p)
+
+    async def news(
+        self, symbols: str | None, start: str | None, end: str | None, limit: str | None, page_token: str | None
+    ) -> dict[str, Any]:
+        """Headlines are RESTRICTED-class: for engines only, never into a page, a log line, the tape or the console."""
+        self.require_serving()
+        p: dict[str, Any] = {"symbols": ",".join(_symbols(symbols)), "include_content": "false", "sort": "asc"}
+        n = int(limit) if limit else 50
+        if not 1 <= n <= 50:
+            raise ValueError("limit is 1 to 50")
+        p["limit"] = n
+        if start:
+            p["start"] = _rfc3339(start)
+        if end:
+            p["end"] = _rfc3339(end)
+        if page_token:
+            p["page_token"] = page_token
+        return await self.rest.news(p)
 
     # ---- arrival marks (TCA) ----
     async def arrival(self, intent_id: str, symbol: str | None, occ: str | None) -> dict[str, Any]:
@@ -254,6 +426,30 @@ class Service:
         return {**row, "quality": q["quality"], "usable": q["usable"], "served_at": q["served_at"]}
 
     # ---- bars ----
+    async def bars_multi(
+        self, symbols: str, timeframe: str, start: str, end: str, adjustment: str = "raw"
+    ) -> dict[str, Any]:
+        """Bars for up to 200 symbols in the options clone's shape: `{"bars": {SYM: [...]}, "next_page_token": null}`
+        (every page is read here, so the token is always null)."""
+        self.require_serving()
+        syms = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        if not syms or len(syms) > 200 or not all(is_stock_symbol(s) for s in syms):
+            raise ValueError("1 to 200 stock symbols")
+        if adjustment not in ("raw", "split"):
+            raise ValueError("adjustment is raw or split here")
+        if timeframe != "1Day" and timeframe not in TIMEFRAME_STEP:
+            raise ValueError("timeframe is 1Min, 5Min, 15Min, 30Min, 1Hour or 1Day")
+        bars = await self.rest.stock_bars(syms, timeframe, start, end, adjustment, STOCK_FEED)
+        codes = ["SPLIT_SUSPECT"] if timeframe == "1Day" and any(suspect_split(b) for b in bars.values()) else []
+        return {
+            "bars": bars,
+            "next_page_token": None,
+            "feed": STOCK_FEED,
+            "adjustment": adjustment,
+            "quality": {"ok": not codes, "codes": codes},
+            "served_at": _iso(self._now()),
+        }
+
     async def bars(
         self, symbol: str, timeframe: str, start: str, end: str, adjustment: str = "split", asof: str | None = None
     ) -> dict[str, Any]:
@@ -318,10 +514,21 @@ class Service:
         return codes
 
     # ---- calendar / entitlement / budget ----
-    def calendar_view(self, start: dt.date | None, end: dt.date | None) -> dict[str, Any]:
+    async def calendar_view(self, start: dt.date | None, end: dt.date | None) -> dict[str, Any]:
         self.require_serving()
         today = self._now().astimezone(ET).date()
-        return self.calendar.view(start or today, end or today + dt.timedelta(days=14))
+        s, e = start or today, end or today + dt.timedelta(days=14)
+        doc = self.calendar.view(s, e)
+        # The options clone's shape, as extra fields: `days` are core's Calendar rows ({date, open "HH:MM", close
+        # "HH:MM"}) for exactly [start, end]; `broker_time` is the broker's own clock when the relay supplies it.
+        doc["days"] = [
+            {"date": x["date"], "open": x["open"][11:16], "close": x["close"][11:16]} for x in doc["sessions"]
+        ]
+        doc["start"], doc["end"] = s.isoformat(), e.isoformat()
+        doc["as_of"] = _iso(self._now())
+        bt = await self.relay.broker_time() if self.relay is not None else None
+        doc["broker_time"] = _iso(bt)
+        return doc
 
     def entitlement(self) -> dict[str, Any]:
         return self.gate.as_json()
@@ -427,6 +634,11 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
         sip=sip,
         opra=opra,
         contracts_sha256=digest,
+        relay=Relay(
+            settings.contracts_url,
+            clock_url_of(settings.calendar_url),
+            internal_hosts=settings.calendar_internal_hosts,
+        ),
         pages=pages,
     )
 
