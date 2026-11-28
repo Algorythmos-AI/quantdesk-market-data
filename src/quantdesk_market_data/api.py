@@ -118,6 +118,12 @@ def make_app(service: Service) -> Starlette:
             )
         )
 
+    async def assets(request: Request) -> Response:
+        q = request.query_params
+        return await guarded(
+            lambda: service.assets(q.get("status"), q.get("asset_class"), q.get("exchange"), q.get("tradable"))
+        )
+
     async def snapshots(request: Request) -> Response:
         q = request.query_params
         return await guarded(lambda: service.snapshots(q.get("symbols")), "sip")
@@ -184,6 +190,7 @@ def make_app(service: Service) -> Starlette:
             Route("/bars", bars),
             Route("/option/chain/{root}", option_chain),
             Route("/option/contracts/{root}", option_contracts),
+            Route("/assets", assets),
             Route("/snapshots", snapshots),
             Route("/corporate_actions", corporate_actions),
             Route("/news", news),

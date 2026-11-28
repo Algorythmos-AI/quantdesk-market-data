@@ -285,3 +285,63 @@ async def test_quote_halt_option_quote_and_calendar_carry_the_clones_fields(tmp_
     )
     r.svc.relay = None
     assert (await r.c.get("/calendar?start=2026-12-23&end=2026-12-28")).json()["broker_time"] is None
+
+
+async def test_assets_come_from_the_relay_are_cached_for_the_day_and_filtered(tmp_path: Path) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(q: httpx.Request) -> httpx.Response:
+        calls.append(q)
+        return httpx.Response(
+            200,
+            json=[
+                {"symbol": "AAPL", "exchange": "NASDAQ", "tradable": True, "status": "active"},
+                {"symbol": "XYZ", "exchange": "NASDAQ", "tradable": False},
+                {"nope": 1},
+            ],
+        )
+
+    relay = Relay(
+        None,
+        None,
+        assets_url="http://execution:8000/assets",
+        internal_hosts=["execution"],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    r = await rig(tmp_path, relay=relay)
+    d = (await r.c.get("/assets?exchange=nasdaq")).json()
+    q = calls[0].url.params
+    assert (q["status"], q["asset_class"], q["exchange"]) == ("active", "us_equity", "NASDAQ")
+    assert (
+        [a["symbol"] for a in d["assets"]] == ["AAPL", "XYZ"]
+        and d["cached"] is False
+        and d["session_day"] == "2026-11-30"
+    )
+    assert not [k for k in calls[0].headers if "apca" in k.lower() or k.lower() == "authorization"]
+    t = (await r.c.get("/assets?exchange=NASDAQ&tradable=true")).json()
+    assert (
+        [a["symbol"] for a in t["assets"]] == ["AAPL"] and t["cached"] is True and len(calls) == 1
+    )  # served from /data
+    r.svc.relay = None
+    assert (await r.c.get("/assets?exchange=NASDAQ")).status_code == 200  # still today's cache, no relay needed
+    other = await r.c.get("/assets?exchange=NYSE")
+    assert other.status_code == 503 and other.json()["error"]["codes"] == ["ASSETS_UNAVAILABLE"]
+
+
+async def test_assets_refuse_bad_inputs_and_an_unavailable_relay(tmp_path: Path) -> None:
+    r = await rig(tmp_path)
+    miss = await r.c.get("/assets")
+    assert miss.status_code == 503 and miss.json()["error"]["codes"] == ["ASSETS_UNAVAILABLE"]
+    for bad in ("status=gone", "asset_class=bonds", "exchange=NY$E", "tradable=maybe"):
+        assert (await r.c.get(f"/assets?{bad}")).status_code == 400, bad
+    down = Relay(
+        None,
+        None,
+        assets_url="http://execution:8000/assets",
+        internal_hosts=["execution"],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda q: httpx.Response(502))),
+    )
+    r.svc.relay = down
+    assert (await r.c.get("/assets")).status_code == 503
+    with pytest.raises(ValueError, match="https"):
+        Relay(None, None, assets_url="http://elsewhere/assets", internal_hosts=["execution"])

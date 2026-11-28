@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
@@ -34,7 +35,7 @@ from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
 from quantdesk_market_data.pages import Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
-from quantdesk_market_data.relay import ContractsUnavailable, Relay, clock_url_of
+from quantdesk_market_data.relay import AssetsUnavailable, ContractsUnavailable, Relay, clock_url_of
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.state import MarketState
@@ -368,6 +369,48 @@ class Service:
             oi[sym] = n
         return {"root": root, "contracts": rows, "open_interest": oi, "next_page_token": None}
 
+    async def assets(
+        self, status: str | None, asset_class: str | None, exchange: str | None, tradable: str | None
+    ) -> dict[str, Any]:
+        """The listed-stock universe, from execution's relay of `/v2/assets`, cached under /data for the New York day."""
+        self.require_serving()
+        st, ac = status or "active", asset_class or "us_equity"
+        if st not in ("active", "inactive") or ac not in ("us_equity", "us_option", "crypto"):
+            raise ValueError("status is active or inactive; asset_class is us_equity, us_option or crypto")
+        if exchange is not None and not re.fullmatch(r"[A-Z]{2,10}", exchange.upper()):
+            raise ValueError("exchange is letters only")
+        if tradable is not None and tradable.lower() not in ("true", "false"):
+            raise ValueError("tradable is true or false")
+        ex = exchange.upper() if exchange else None
+        now = self._now()
+        day = now.astimezone(ET).date().isoformat()
+        cache = self.settings.assets_root / f"{day}-{st}-{ac}-{ex or 'all'}.json"
+        rows: list[dict[str, Any]] | None = None
+        try:
+            rows = json.loads(cache.read_text(encoding="utf-8"))["assets"]
+            cached = True
+        except (OSError, ValueError, KeyError, TypeError):
+            cached = False
+        if rows is None:
+            if self.relay is None:
+                raise AssetsUnavailable("ASSETS_UNAVAILABLE", "no assets relay is configured")
+            p = {"status": st, "asset_class": ac, **({"exchange": ex} if ex else {})}
+            rows = await self.relay.assets(p)
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"fetched_at": _iso(now), "assets": rows}), encoding="utf-8")
+                tmp.replace(cache)
+                for old in cache.parent.glob("*.json"):  # one day's files only
+                    if not old.name.startswith(day):
+                        old.unlink(missing_ok=True)
+            except OSError:
+                pass  # an unwritable cache only means the next call asks again
+        if tradable is not None:
+            want = tradable.lower() == "true"
+            rows = [r for r in rows if bool(r.get("tradable")) is want]
+        return {"assets": rows, "count": len(rows), "session_day": day, "cached": cached, "as_of": _iso(now)}
+
     async def snapshots(self, symbols: str | None) -> dict[str, Any]:
         self.require_serving()
         syms = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
@@ -637,6 +680,7 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
         relay=Relay(
             settings.contracts_url,
             clock_url_of(settings.calendar_url),
+            assets_url=settings.assets_url,
             internal_hosts=settings.calendar_internal_hosts,
         ),
         pages=pages,

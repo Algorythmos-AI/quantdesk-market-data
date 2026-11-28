@@ -109,6 +109,15 @@ Where a shape differs from `quantdesk-options-clone/.../marketdata.py`, it is sa
   `page_token`. Answer: `{root, contracts: [...the rows...], open_interest: {OCC: n}, next_page_token: null}`
   (all pages read). `last` keeps only open-interest figures dated on or before it (this is my reading of the clone's
   `last`; confirm it). **Absent relay or a relay failure: 503 `CONTRACTS_UNAVAILABLE`**, nothing guessed.
+- `GET /assets?status=active&asset_class=us_equity&exchange=&tradable=`: the listed-stock universe, for Gap Hunter's
+  pool builder. **Execution-served relay:** `/v2/assets` is a trading-host route, so the service reads a relay on
+  qd-internal (`QD_MD_ASSETS_URL`, e.g. `http://execution:8000/assets`; plain http only for hosts in
+  `QD_MD_CALENDAR_INTERNAL_HOSTS`, no credential sent) that returns the body of Alpaca's `/v2/assets` (a JSON list) for
+  `status`, `asset_class` and `exchange`. Answer: `{assets: [<Alpaca's rows: symbol, name, exchange, status, tradable,
+  class, ...>], count, session_day, cached, as_of}`. `tradable=true|false` is applied here (Alpaca has no such
+  filter). The first answer of a New York day is cached under `/data/assets/` and later calls that day are served from
+  it (`cached: true`); the previous days' files are removed. No relay (and nothing cached today): 503
+  `ASSETS_UNAVAILABLE`, nothing guessed. Defaults: `status=active`, `asset_class=us_equity`. Not feed-stamped.
 - `GET /snapshots?symbols=A,B` (up to 200): stock snapshots on SIP, Alpaca's body (`{SYM: snapshot}`).
 - `GET /corporate_actions?symbols=&start=&end=&page_token=`: `/v1/corporate-actions` on the data host, Alpaca's body.
 - `GET /news?symbols=&start=&end=&limit=&page_token=`: `/v1beta1/news`, Alpaca's body, headlines only

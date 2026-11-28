@@ -19,6 +19,7 @@ class Settings:
     budget_per_min: int = DEFAULT_PER_MINUTE
     calendar_url: str | None = None
     contracts_url: str | None = None
+    assets_url: str | None = None
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
     entitlement_recheck_s: float = 600.0
@@ -26,6 +27,10 @@ class Settings:
     @property
     def tape_root(self) -> Path:
         return self.data_dir / "tape"
+
+    @property
+    def assets_root(self) -> Path:
+        return self.data_dir / "assets"
 
     @property
     def arrivals_root(self) -> Path:
@@ -52,6 +57,7 @@ class Settings:
             budget_per_min=budget,
             calendar_url=e.get("QD_MD_CALENDAR_URL") or None,
             contracts_url=e.get("QD_MD_CONTRACTS_URL") or None,
+            assets_url=e.get("QD_MD_ASSETS_URL") or None,
             calendar_internal_hosts=tuple(
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
             ),

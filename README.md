@@ -48,7 +48,7 @@ The container (`python -m quantdesk_market_data <command>`):
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
 
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
-`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
+`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
 Secret files: `qd_data_key_id`, `qd_data_secret_key` (required); `qd_ntfy_topic` (pages);
 `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
 
