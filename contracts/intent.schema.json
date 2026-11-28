@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/intent.schema.json",
+  "title": "Order intent",
+  "description": "What an engine asks the execution gateway to do. The gateway alone talks to the broker. intent_id is derived from the other terms (quantdesk_core.ids.intent_id), so a re-sent intent carries the same id and a duplicate id with different terms is refused (H3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "intent_id", "engine", "account_ref", "asset_class", "symbol", "occ", "side", "kind", "order", "qty", "protection", "risk", "reason_code", "created_at"],
+  "properties": {
+    "schema": { "const": "quantdesk/intent@1" },
+    "intent_id": { "$ref": "#/$defs/intent_id" },
+    "engine": { "$ref": "#/$defs/engine" },
+    "account_ref": { "$ref": "#/$defs/account_ref" },
+    "asset_class": { "enum": ["stock", "option"] },
+    "symbol": { "$ref": "#/$defs/symbol" },
+    "occ": { "oneOf": [{ "$ref": "#/$defs/occ" }, { "type": "null" }] },
+    "side": { "enum": ["buy", "sell"] },
+    "kind": { "enum": ["entry", "protect", "exit", "flatten"] },
+    "order": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "limit_price", "stop_price", "tif", "ttl_s"],
+      "properties": {
+        "type": { "enum": ["limit", "stop_limit", "stop", "market"] },
+        "limit_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] },
+        "stop_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] },
+        "tif": { "enum": ["day", "gtc"] },
+        "ttl_s": { "oneOf": [{ "type": "integer", "minimum": 1, "maximum": 86400 }, { "type": "null" }] }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "limit" } } },
+          "then": { "properties": { "limit_price": { "$ref": "#/$defs/price" }, "stop_price": { "type": "null" } } } },
+        { "if": { "properties": { "type": { "const": "stop_limit" } } },
+          "then": { "properties": { "limit_price": { "$ref": "#/$defs/price" }, "stop_price": { "$ref": "#/$defs/price" } } } },
+        { "if": { "properties": { "type": { "const": "stop" } } },
+          "then": { "properties": { "limit_price": { "type": "null" }, "stop_price": { "$ref": "#/$defs/price" } } } },
+        { "if": { "properties": { "type": { "const": "market" } } },
+          "then": { "properties": { "limit_price": { "type": "null" }, "stop_price": { "type": "null" } } } }
+      ]
+    },
+    "qty": { "type": "integer", "minimum": 1, "maximum": 100000 },
+    "protection": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stop_price", "stop_limit_price"],
+          "properties": {
+            "stop_price": { "$ref": "#/$defs/price" },
+            "stop_limit_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_loss_usd", "decision_price", "decision_ts"],
+      "properties": {
+        "max_loss_usd": { "$ref": "#/$defs/usd" },
+        "decision_price": { "$ref": "#/$defs/price" },
+        "decision_ts": { "$ref": "#/$defs/ts" }
+      }
+    },
+    "reason_code": { "$ref": "#/$defs/reason_code" },
+    "created_at": { "$ref": "#/$defs/ts" }
+  },
+  "allOf": [
+    { "if": { "properties": { "asset_class": { "const": "option" } } },
+      "then": { "properties": { "occ": { "$ref": "#/$defs/occ" } } },
+      "else": { "properties": { "occ": { "type": "null" } } } },
+    { "if": { "properties": { "kind": { "const": "entry" } } },
+      "then": { "properties": { "protection": { "not": { "type": "null" } }, "order": { "properties": { "type": { "enum": ["limit", "stop_limit"] } } } } } },
+    { "if": { "properties": { "kind": { "enum": ["exit", "flatten"] } } },
+      "then": { "properties": { "protection": { "type": "null" } } } }
+  ],
+  "$defs": {
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$" },
+    "engine": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}$" },
+    "account_ref": { "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.", "type": "string", "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}$" },
+    "intent_id": { "type": "string", "pattern": "^qd-[a-z][a-z0-9_]{1,23}-\\d{8}-[0-9a-f]{16}$" },
+    "symbol": { "type": "string", "pattern": "^[A-Z][A-Z0-9.]{0,9}$" },
+    "occ": { "type": "string", "pattern": "^[A-Z]{1,6}\\d{6}[CP]\\d{8}$" },
+    "price": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000000 },
+    "usd": { "type": "number", "minimum": 0, "maximum": 100000000 },
+    "reason_code": { "type": "string", "pattern": "^[A-Z0-9_]{2,32}$" }
+  }
+}

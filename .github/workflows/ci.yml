@@ -1,0 +1,130 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [integration, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# quantdesk-core is a private repository pinned by commit in CORE_SHA. CORE_READ_TOKEN is a read-only token the owner
+# adds as a repository secret.
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: quantdesk-market-data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: quantdesk-market-data
+      - name: Read the core pin
+        id: pin
+        run: echo "sha=$(cat CORE_SHA)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Algorythmos-AI/quantdesk-core
+          ref: ${{ steps.pin.outputs.sha }}
+          token: ${{ secrets.CORE_READ_TOKEN }}
+          path: quantdesk-core
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install (hash-locked, then core at its pinned commit)
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          make core VENV=.venv
+      - name: Lint
+        run: make lint VENV=.venv
+      - name: Typecheck (mypy --strict)
+        run: make typecheck VENV=.venv
+      - name: Test (network blocked by tests/conftest.py)
+        run: make test VENV=.venv
+      - name: Contract hash check
+        run: make contracts VENV=.venv
+      - name: No test doubles in shipped source
+        run: make doubles VENV=.venv
+      - name: jobs.yaml
+        run: make jobs VENV=.venv
+
+  image:
+    name: image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/algorythmos-ai/quantdesk-market-data
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the core pin
+        id: pin
+        run: echo "sha=$(cat CORE_SHA)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Algorythmos-AI/quantdesk-core
+          ref: ${{ steps.pin.outputs.sha }}
+          token: ${{ secrets.CORE_READ_TOKEN }}
+          path: .core
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: quantdesk-market-data:ci
+      - name: No tests and no test doubles in the image
+        run: |
+          site=$(docker run --rm --entrypoint python quantdesk-market-data:ci -I -c "import quantdesk_market_data, os; print(os.path.dirname(quantdesk_market_data.__file__))")
+          docker run --rm --entrypoint python -v "$PWD/scripts:/chk:ro" quantdesk-market-data:ci -I /chk/check_no_test_doubles.py "$site"
+          if docker run --rm --entrypoint python quantdesk-market-data:ci -I -c "import tests" 2>/dev/null; then
+            echo "a tests package is importable in the image" >&2; exit 1
+          fi
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: quantdesk-market-data:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: SBOM (syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: quantdesk-market-data:ci
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push, pinned by digest
+        if: github.event_name == 'push'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+      - name: Digest in the job summary
+        if: github.event_name == 'push'
+        run: |
+          echo "### Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${IMAGE}@${{ steps.push.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"

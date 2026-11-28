@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/health.schema.json",
+  "title": "Service health",
+  "description": "What each QuantDesk service reports to the api's health aggregation. Codes only, no free text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "service", "version", "status", "checks", "ts"],
+  "properties": {
+    "schema": { "const": "quantdesk/health@1" },
+    "service": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,39}$" },
+    "version": { "description": "A release version or a commit sha.", "type": "string", "pattern": "^(v?\\d+\\.\\d+\\.\\d+|[0-9a-f]{7,40})$" },
+    "contracts_sha256": { "oneOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }] },
+    "status": { "$ref": "#/$defs/status" },
+    "checks": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status", "code", "observed_at"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,39}$" },
+          "status": { "$ref": "#/$defs/status" },
+          "code": { "oneOf": [{ "type": "string", "pattern": "^[A-Z0-9_]{2,32}$" }, { "type": "null" }] },
+          "observed_at": { "$ref": "#/$defs/ts" }
+        }
+      }
+    },
+    "ts": { "$ref": "#/$defs/ts" }
+  },
+  "$defs": {
+    "status": { "enum": ["ok", "degraded", "down"] },
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$" }
+  }
+}

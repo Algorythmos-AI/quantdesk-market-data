@@ -1,0 +1,1 @@
+quantdesk-core @ git+https://github.com/Algorythmos-AI/quantdesk-core.git@bee9247ec35bec6dbc9809bcd70e440ed2dfeb7d

@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/control.schema.json",
+  "title": "Owner control record",
+  "description": "Arm, disarm, kill, kill_clear and lease records. Each variant is a closed object with its own type. Only the owner arms; any component may disarm or kill; clearing a kill needs a reason code.",
+  "oneOf": [
+    { "$ref": "#/$defs/arm" },
+    { "$ref": "#/$defs/disarm" },
+    { "$ref": "#/$defs/kill" },
+    { "$ref": "#/$defs/kill_clear" },
+    { "$ref": "#/$defs/lease" }
+  ],
+  "$defs": {
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "type", "account_ref", "env", "budgets", "per_trade_max_loss_usd", "per_day_max_loss_usd", "per_week_max_loss_usd", "max_positions", "max_gross_usd", "issued_at", "expires_at", "actor"],
+      "properties": {
+        "schema": { "const": "quantdesk/control@1" },
+        "type": { "const": "arm" },
+        "account_ref": { "$ref": "#/$defs/account_ref" },
+        "env": { "const": "live" },
+        "budgets": {
+          "description": "Dollar budget per engine. An engine not listed has no budget and cannot enter.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["engine", "usd"],
+            "properties": {
+              "engine": { "$ref": "#/$defs/engine" },
+              "usd": { "$ref": "#/$defs/usd" }
+            }
+          }
+        },
+        "per_trade_max_loss_usd": { "$ref": "#/$defs/usd" },
+        "per_day_max_loss_usd": { "$ref": "#/$defs/usd" },
+        "per_week_max_loss_usd": { "$ref": "#/$defs/usd" },
+        "max_positions": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "max_gross_usd": { "$ref": "#/$defs/usd" },
+        "issued_at": { "$ref": "#/$defs/ts" },
+        "expires_at": { "$ref": "#/$defs/ts" },
+        "actor": { "$ref": "#/$defs/actor" }
+      }
+    },
+    "disarm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "type", "account_ref", "reason_code", "actor", "ts"],
+      "properties": {
+        "schema": { "const": "quantdesk/control@1" },
+        "type": { "const": "disarm" },
+        "account_ref": { "$ref": "#/$defs/account_ref" },
+        "reason_code": { "enum": ["LATCH", "JOURNAL_FAILURE", "RECONCILE_MISMATCH", "CLOCK_SKEW", "ENTITLEMENT_LOST", "CONTRACT_MISMATCH", "OWNER"] },
+        "actor": { "$ref": "#/$defs/actor" },
+        "ts": { "$ref": "#/$defs/ts" }
+      }
+    },
+    "kill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "type", "state", "scope", "engine", "actor", "reason_code", "ts"],
+      "properties": {
+        "schema": { "const": "quantdesk/control@1" },
+        "type": { "const": "kill" },
+        "state": { "description": "1 no entries; 2 cancel all working orders; 3 flatten.", "enum": [1, 2, 3] },
+        "scope": { "description": "root covers every engine (#709).", "enum": ["root", "engine"] },
+        "engine": { "oneOf": [{ "$ref": "#/$defs/engine" }, { "type": "null" }] },
+        "actor": { "$ref": "#/$defs/actor" },
+        "reason_code": { "$ref": "#/$defs/reason_code" },
+        "ts": { "$ref": "#/$defs/ts" }
+      },
+      "allOf": [{ "$ref": "#/$defs/scope_rule" }]
+    },
+    "kill_clear": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "type", "scope", "engine", "actor", "reason_code", "ts"],
+      "properties": {
+        "schema": { "const": "quantdesk/control@1" },
+        "type": { "const": "kill_clear" },
+        "scope": { "enum": ["root", "engine"] },
+        "engine": { "oneOf": [{ "$ref": "#/$defs/engine" }, { "type": "null" }] },
+        "actor": { "$ref": "#/$defs/actor" },
+        "reason_code": { "$ref": "#/$defs/reason_code" },
+        "ts": { "$ref": "#/$defs/ts" }
+      },
+      "allOf": [{ "$ref": "#/$defs/scope_rule" }]
+    },
+    "lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "type", "account_ref", "holder", "token", "expires_at"],
+      "properties": {
+        "schema": { "const": "quantdesk/control@1" },
+        "type": { "const": "lease" },
+        "account_ref": { "$ref": "#/$defs/account_ref" },
+        "holder": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{1,63}$" },
+        "token": { "description": "Fencing token: strictly increasing per account; a send with an older token is refused.", "type": "integer", "minimum": 1 },
+        "expires_at": { "$ref": "#/$defs/ts" }
+      }
+    },
+    "scope_rule": {
+      "if": { "properties": { "scope": { "const": "engine" } } },
+      "then": { "properties": { "engine": { "$ref": "#/$defs/engine" } } },
+      "else": { "properties": { "engine": { "type": "null" } } }
+    },
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$" },
+    "engine": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}$" },
+    "account_ref": { "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.", "type": "string", "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}$" },
+    "actor": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{1,31}$" },
+    "usd": { "type": "number", "minimum": 0, "maximum": 100000000 },
+    "reason_code": { "type": "string", "pattern": "^[A-Z0-9_]{2,32}$" }
+  }
+}
