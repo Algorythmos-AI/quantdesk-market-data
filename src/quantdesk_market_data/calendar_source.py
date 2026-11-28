@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -28,10 +28,12 @@ LOOK_AHEAD_DAYS: Final = 400
 MIN_DAYS_AHEAD: Final = 3
 
 
-def check_url(url: str) -> str:
+def check_url(url: str, internal_hosts: Collection[str] = ()) -> str:
+    """A plain https URL, or plain http ONLY for a host in `internal_hosts` (execution's relay on qd-internal)."""
     u = urlsplit(url)
-    if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
-        raise ValueError("the calendar URL must be a plain https URL")
+    plain_ok = u.scheme == "https" or (u.scheme == "http" and (u.hostname or "") in set(internal_hosts))
+    if not plain_ok or not u.hostname or u.username or u.password or u.query or u.fragment:
+        raise ValueError("the calendar URL must be a plain https URL (http only for an allow-listed internal host)")
     return url
 
 
@@ -41,11 +43,12 @@ class CalendarStore:
         cache: Path,
         url: str | None,
         *,
+        internal_hosts: Collection[str] = (),
         client: httpx.AsyncClient | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
         self.cache = cache
-        self.url = check_url(url) if url else None
+        self.url = check_url(url, internal_hosts) if url else None
         self._client = client or httpx.AsyncClient(timeout=10.0, follow_redirects=False)
         self._now = now
         self.calendar: Calendar | None = None

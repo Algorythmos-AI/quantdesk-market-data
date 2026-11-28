@@ -207,3 +207,40 @@ async def test_health_validates_against_the_vendored_health_contract(served: tup
     names = {k["name"]: k["status"] for k in doc["checks"]}
     assert names["entitlement"] == "ok" and names["calendar"] == "degraded"  # no calendar loaded: degraded, not down
     assert doc["status"] == "degraded"
+
+
+async def test_arrival_appends_the_quote_row_under_the_engine_and_date(
+    served: tuple[Service, httpx.AsyncClient],
+) -> None:
+    svc, c = served
+    iid = "qd-gap_hunter-20261130-0123456789abcdef"
+    r = await c.post("/arrival", json={"intent_id": iid, "symbol": "aapl"})
+    d = r.json()
+    assert r.status_code == 200 and (d["intent_id"], d["bid"], d["ask"]) == (iid, 10.0, 10.02) and d["usable"] is True
+    r2 = await c.post("/arrival", json={"intent_id": iid, "occ": "AAPL261218C00200000"})
+    assert r2.json()["bid"] == 1.5
+    lines = (svc.settings.arrivals_root / "gap_hunter" / "2026-11-30.jsonl").read_text().splitlines()
+    import json
+
+    assert [set(json.loads(x)) for x in lines] == [{"intent_id", "bid", "ask", "ts"}] * 2
+
+
+async def test_arrival_refuses_bad_bodies_and_bad_ids_and_an_unproven_entitlement(
+    served: tuple[Service, httpx.AsyncClient], tmp_path: Path
+) -> None:
+    _, c = served
+    good = "qd-gap_hunter-20261130-0123456789abcdef"
+    for body in (
+        {},
+        {"intent_id": good},
+        {"intent_id": good, "symbol": "A", "occ": "AAPL261218C00200000"},
+        {"intent_id": "nope", "symbol": "A"},
+        {"intent_id": 5, "symbol": "A"},
+    ):
+        assert (await c.post("/arrival", json=body)).status_code == 400, body
+    assert (await c.get("/arrival")).status_code == 405
+    s2, _, _ = make_service(tmp_path / "x", data_handler(sip_status=403))
+    await s2.gate.probe()
+    c2 = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(s2)), base_url="http://md")
+    r = await c2.post("/arrival", json={"intent_id": good, "symbol": "AAPL"})
+    assert r.status_code == 503 and not list((tmp_path / "x").rglob("*.jsonl"))

@@ -18,12 +18,17 @@ class Settings:
     port: int = 8081
     budget_per_min: int = DEFAULT_PER_MINUTE
     calendar_url: str | None = None
+    calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
     entitlement_recheck_s: float = 600.0
 
     @property
     def tape_root(self) -> Path:
         return self.data_dir / "tape"
+
+    @property
+    def arrivals_root(self) -> Path:
+        return self.data_dir / "arrivals"
 
     @property
     def alerts_root(self) -> Path:
@@ -45,6 +50,9 @@ class Settings:
             port=int(e.get("QD_MD_PORT", "8081")),
             budget_per_min=budget,
             calendar_url=e.get("QD_MD_CALENDAR_URL") or None,
+            calendar_internal_hosts=tuple(
+                h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
+            ),
             tape_bucket=e.get("QD_MD_TAPE_BUCKET") or None,
             entitlement_recheck_s=float(e.get("QD_MD_ENTITLEMENT_RECHECK_S", "600")),
         )

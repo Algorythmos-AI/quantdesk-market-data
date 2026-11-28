@@ -15,6 +15,7 @@ from typing import Any
 
 from quantdesk_core.clock import CalendarError
 from quantdesk_core.errors import FailClosedError
+from quantdesk_core.ids import IdError, parse_intent_id
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -91,6 +92,23 @@ def make_app(service: Service) -> Starlette:
 
         return await guarded(f)
 
+    async def arrival(request: Request) -> Response:
+        try:
+            body = await request.json()
+            intent_id = body["intent_id"]
+            symbol, occ = body.get("symbol"), body.get("occ")
+            if not isinstance(intent_id, str) or not all(x is None or isinstance(x, str) for x in (symbol, occ)):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            return _err(400, ["BAD_REQUEST"], "body is {intent_id, symbol | occ}")
+        try:
+            parse_intent_id(intent_id)
+        except IdError:
+            return _err(400, ["BAD_REQUEST"], "intent_id is malformed")
+        return await guarded(
+            lambda: service.arrival(intent_id, symbol.upper() if symbol else None, occ.upper() if occ else None)
+        )
+
     async def entitlement(_: Request) -> Response:
         return _ok(service.entitlement())
 
@@ -106,6 +124,7 @@ def make_app(service: Service) -> Starlette:
             Route("/quote/{symbol}", quote),
             Route("/option/quote/{occ}", option_quote),
             Route("/bars", bars),
+            Route("/arrival", arrival, methods=["POST"]),
             Route("/halt/{symbol}", halt),
             Route("/calendar", calendar),
             Route("/entitlement", entitlement),

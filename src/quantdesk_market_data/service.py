@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
@@ -17,6 +19,7 @@ from typing import Any, Final
 from quantdesk_core.clock import ET, CalendarError
 from quantdesk_core.contracts import ContractError, assert_lock, contracts_dir
 from quantdesk_core.contracts import validate as validate_contract
+from quantdesk_core.ids import parse_intent_id
 
 from quantdesk_market_data import __version__
 from quantdesk_market_data.budget import RateBudget
@@ -232,6 +235,24 @@ class Service:
             raise QuoteNotFound("QUOTE_NOT_FOUND", "the feed has no quote for that contract")
         return self._quote_json(q, now, OPTION_FEED, [], halt)
 
+    # ---- arrival marks (TCA) ----
+    async def arrival(self, intent_id: str, symbol: str | None, occ: str | None) -> dict[str, Any]:
+        """Snapshot the current quote for an order arriving and append `{intent_id, bid, ask, ts}` to
+        arrivals/<engine>/<date>.jsonl (engine and date from the intent id). The row is written whatever the quote's
+        quality; the answer carries the quality so the caller can see it."""
+        engine, day, _ = parse_intent_id(intent_id)  # raises a FailClosedError subclass for a malformed id
+        if (symbol is None) == (occ is None):
+            raise ValueError("exactly one of symbol or occ")
+        q = await (self.stock_quote(symbol) if symbol is not None else self.option_quote(occ or ""))
+        row = {"intent_id": intent_id, "bid": q["bid"], "ask": q["ask"], "ts": q["ts"]}
+        path = self.settings.arrivals_root / engine / f"{day.isoformat()}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return {**row, "quality": q["quality"], "usable": q["usable"], "served_at": q["served_at"]}
+
     # ---- bars ----
     async def bars(
         self, symbol: str, timeframe: str, start: str, end: str, adjustment: str = "split", asof: str | None = None
@@ -392,7 +413,9 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
     sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
     opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
-    calendar = CalendarStore(settings.calendar_cache, settings.calendar_url)
+    calendar = CalendarStore(
+        settings.calendar_cache, settings.calendar_url, internal_hosts=settings.calendar_internal_hosts
+    )
     return Service(
         settings=settings,
         rest=rest,

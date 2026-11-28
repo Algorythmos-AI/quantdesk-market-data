@@ -130,6 +130,17 @@ A date inside `covers` with no session row is a closed day. A date outside it is
 validated calendar loaded (today's default: there is no source) the answer is `503 CALENDAR_UNAVAILABLE`, detail
 `CALENDAR_NO_SOURCE` (see docs/alpaca-facts.md, "Open").
 
+## `POST /arrival`
+
+For TCA. Execution posts an arrival mark when an order arrives; the service snapshots the current quote (same path and
+checks as `/quote` or `/option/quote`) and appends one row to `/data/arrivals/<engine>/<YYYY-MM-DD>.jsonl`, the engine
+and date taken from the intent id (`qd-<engine>-<YYYYMMDD>-<hash>`).
+
+Body: `{"intent_id": "qd-gap_hunter-20261130-0123456789abcdef", "symbol": "AAPL"}` or `{"intent_id": ..., "occ": "AAPL261218C00200000"}` (exactly one).
+Row written: `{"intent_id", "bid", "ask", "ts"}` (`ts` is the quote's own time; bid or ask is null for an empty side).
+The row is written whatever the quote's quality. Answer: the row plus `quality`, `usable`, `served_at`.
+400 for a malformed body or intent id; 503 (nothing written) when the entitlement is not proven or the quote cannot be read.
+
 ## `GET /entitlement`
 
 Answered even when the gate is closed.

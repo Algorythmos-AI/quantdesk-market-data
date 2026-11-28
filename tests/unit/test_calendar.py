@@ -168,3 +168,41 @@ async def test_calendar_unavailable_until_one_is_validated(tmp_path: Path) -> No
     await svc.gate.probe()
     with pytest.raises(CalendarError, match="CALENDAR_UNAVAILABLE"):
         svc.calendar_view(None, None)
+
+
+def test_plain_http_is_allowed_only_for_an_allow_listed_internal_host() -> None:
+    assert check_url("http://execution:8000/calendar", ["execution"]) == "http://execution:8000/calendar"
+    for bad in (
+        "http://execution:8000/calendar",
+        "http://evil:8000/calendar",
+        "http://execution.evil.com/c",
+        "ftp://execution/c",
+        "http://u:p@execution/c",
+        "http://execution/c?key=1",
+    ):
+        with pytest.raises(ValueError, match="https"):
+            check_url(bad, ["execution"] if bad != "http://execution:8000/calendar" else [])
+
+
+async def test_the_internal_relay_is_read_without_a_credential_and_validated_through_core(tmp_path: Path) -> None:
+    mock = MockData(lambda r: httpx.Response(200, json=rows()))
+    s = CalendarStore(
+        tmp_path / "c.json",
+        "http://execution:8000/calendar",
+        internal_hosts=["execution"],
+        client=mock.client,
+        now=lambda: T0,
+    )
+    assert await s.refresh() and s.calendar is not None
+    assert not [k for k in mock.requests[0].headers if "apca" in k.lower() or k.lower() == "authorization"]
+    bad = MockData(
+        lambda r: httpx.Response(200, json=[*rows(), {"date": "2026-12-05", "open": "09:30", "close": "16:00"}])
+    )
+    s2 = CalendarStore(
+        tmp_path / "c2.json",
+        "http://execution:8000/calendar",
+        internal_hosts=["execution"],
+        client=bad.client,
+        now=lambda: T0,
+    )
+    assert not await s2.refresh() and s2.calendar is None
