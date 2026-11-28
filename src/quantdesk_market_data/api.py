@@ -1,0 +1,115 @@
+"""The internal HTTP API for the engines and the execution gateway. Response shapes: docs/api.md.
+
+No authentication: the service is reachable only on the compose networks (qd-internal, qd-engines); nothing is
+published on the host. Every refusal is JSON `{"error": {"codes": [...], "detail": "..."}}`:
+
+  400 an input that is not a symbol, date or timeframe          503 a refusal that means "serve nothing":
+  404 an unknown route                                              entitlement not proven, calendar unavailable,
+                                                                    rate budget, upstream failure, feed refused
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any
+
+from quantdesk_core.clock import CalendarError
+from quantdesk_core.errors import FailClosedError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from quantdesk_market_data.errors import QuoteNotFound, RateLimited
+from quantdesk_market_data.service import Service
+
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _ok(doc: dict[str, Any], status: int = 200) -> JSONResponse:
+    return JSONResponse(doc, status_code=status, headers=NO_STORE)
+
+
+def _err(
+    status: int, codes: list[str] | tuple[str, ...], detail: str = "", headers: dict[str, str] | None = None
+) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"codes": list(codes), "detail": detail}}, status_code=status, headers={**NO_STORE, **(headers or {})}
+    )
+
+
+def _date(v: str | None) -> dt.date | None:
+    return dt.date.fromisoformat(v) if v else None
+
+
+def make_app(service: Service) -> Starlette:
+    async def guarded(fn: Any) -> Response:
+        try:
+            return _ok(await fn())
+        except ValueError as e:
+            return _err(400, ["BAD_REQUEST"], e.__class__.__name__ if not str(e) else str(e)[:120])
+        except QuoteNotFound as e:
+            return _err(404, e.codes)
+        except RateLimited as e:
+            return _err(503, e.codes, headers={"Retry-After": "30"})
+        except CalendarError as e:
+            return _err(503, e.codes)
+        except FailClosedError as e:
+            return _err(503, e.codes)
+
+    async def quote(request: Request) -> Response:
+        symbol = request.path_params["symbol"].upper()
+        return await guarded(lambda: service.stock_quote(symbol))
+
+    async def option_quote(request: Request) -> Response:
+        occ = request.path_params["occ"].upper()
+        return await guarded(lambda: service.option_quote(occ))
+
+    async def bars(request: Request) -> Response:
+        q = request.query_params
+        try:
+            symbol, timeframe, start, end = (q[k] for k in ("symbol", "timeframe", "start", "end"))
+        except KeyError:
+            return _err(400, ["BAD_REQUEST"], "symbol, timeframe, start and end are required")
+        return await guarded(
+            lambda: service.bars(symbol.upper(), timeframe, start, end, q.get("adjustment", "split"), q.get("asof"))
+        )
+
+    async def halt(request: Request) -> Response:
+        symbol = request.path_params["symbol"].upper()
+
+        async def f() -> dict[str, Any]:
+            return service.halt(symbol)
+
+        return await guarded(f)
+
+    async def calendar(request: Request) -> Response:
+        q = request.query_params
+
+        async def f() -> dict[str, Any]:
+            return service.calendar_view(_date(q.get("start")), _date(q.get("end")))
+
+        return await guarded(f)
+
+    async def entitlement(_: Request) -> Response:
+        return _ok(service.entitlement())
+
+    async def budget(_: Request) -> Response:
+        return _ok(service.budget_view())
+
+    async def health(_: Request) -> Response:
+        doc = service.health()
+        return _ok(doc, 200 if doc["status"] != "down" else 503)
+
+    return Starlette(
+        routes=[
+            Route("/quote/{symbol}", quote),
+            Route("/option/quote/{occ}", option_quote),
+            Route("/bars", bars),
+            Route("/halt/{symbol}", halt),
+            Route("/calendar", calendar),
+            Route("/entitlement", entitlement),
+            Route("/budget", budget),
+            Route("/health", health),
+        ]
+    )

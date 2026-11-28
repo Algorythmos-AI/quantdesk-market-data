@@ -1,0 +1,401 @@
+"""The service: wiring, the background loops, and the answers the HTTP API gives.
+
+Nothing is served until the entitlement gate has seen SIP and OPRA both answer 200. Streams are not opened before
+that either. The API layer (`api.py`) only turns these methods into HTTP.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime as dt
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Final
+
+from quantdesk_core.clock import ET, CalendarError
+from quantdesk_core.contracts import ContractError, assert_lock, contracts_dir
+from quantdesk_core.contracts import validate as validate_contract
+
+from quantdesk_market_data import __version__
+from quantdesk_market_data.budget import RateBudget
+from quantdesk_market_data.calendar_source import CalendarStore, default_calendar_url
+from quantdesk_market_data.corpactions import SplitFactors, factor_series, suspect_split
+from quantdesk_market_data.entitlement import EntitlementGate
+from quantdesk_market_data.errors import QuoteNotFound
+from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED
+from quantdesk_market_data.halts import HaltBook, HaltView
+from quantdesk_market_data.models import Quote
+from quantdesk_market_data.occ import is_stock_symbol, parse_occ
+from quantdesk_market_data.pages import Pages
+from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
+from quantdesk_market_data.rest import DataRest, DataSecrets
+from quantdesk_market_data.settings import Settings
+from quantdesk_market_data.state import MarketState
+from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
+from quantdesk_market_data.tape import TapeRecorder
+
+log = logging.getLogger("qd")
+SERVICE_NAME: Final = "quantdesk-market-data"
+TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60}
+ADJUSTMENTS: Final = ("raw", "split", "asof")
+
+
+def _iso(t: dt.datetime | None) -> str | None:
+    return t.astimezone(dt.UTC).isoformat() if t is not None else None
+
+
+class Service:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        rest: DataRest,
+        budget: RateBudget,
+        gate: EntitlementGate,
+        calendar: CalendarStore,
+        state: MarketState,
+        recorder: TapeRecorder,
+        sip: StreamClient | None,
+        opra: StreamClient | None,
+        contracts_sha256: str | None,
+        pages: Pages | None = None,
+        now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+    ) -> None:
+        self.settings, self.rest, self.budget, self.gate = settings, rest, budget, gate
+        self.calendar, self.state, self.recorder = calendar, state, recorder
+        self.sip, self.opra = sip, opra
+        self.contracts_sha256 = contracts_sha256
+        self._pages, self._now = pages, now
+        self._tasks: list[asyncio.Task[None]] = []
+        self._streams_started = False
+
+    # ---- lifecycle ----
+    async def start(self) -> None:
+        """Probe the entitlement, load the calendar, and start the loops. Streams open only once it is proven."""
+        if not self.calendar.load_cache():
+            log.info("calendar cache not usable")
+        await self.gate.probe()
+        log.info("entitlement probed", extra={"ok": self.gate.ok})
+        self._tasks = [
+            asyncio.create_task(self._entitlement_loop(), name="entitlement"),
+            asyncio.create_task(self._calendar_loop(), name="calendar"),
+            asyncio.create_task(self._tape_loop(), name="tape"),
+        ]
+        self._ensure_streams()
+
+    def _ensure_streams(self) -> None:
+        if self._streams_started or not self.gate.ok:
+            return
+        self._streams_started = True
+        for c in (self.sip, self.opra):
+            if c is not None:
+                self._tasks.append(asyncio.create_task(c.run(), name=f"stream-{c.name}"))
+
+    async def stop(self) -> None:
+        for c in (self.sip, self.opra):
+            if c is not None:
+                await c.stop()
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self.recorder.flush()
+        await self.rest.aclose()
+        await self.calendar.aclose()
+
+    async def _entitlement_loop(self) -> None:
+        while True:
+            await asyncio.sleep(60.0 if not self.gate.ok else self.settings.entitlement_recheck_s)
+            await self.gate.probe()
+            self._ensure_streams()
+
+    async def _calendar_loop(self) -> None:
+        while True:
+            ok = await self.calendar.refresh()
+            await asyncio.sleep(86_400.0 if ok else 3_600.0)
+
+    async def _tape_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            await asyncio.to_thread(self.recorder.flush)
+            await asyncio.to_thread(self.recorder.seal_due, self._now())
+
+    # ---- gates ----
+    def require_serving(self) -> None:
+        self.gate.require()
+
+    # ---- halts ----
+    def _halt_json(self, v: HaltView) -> dict[str, Any]:
+        mw = self.state.halts.market_wide()
+        return {
+            "symbol": v.symbol,
+            "state": v.state,
+            "code": v.code,
+            "reason": v.reason,
+            "since": _iso(v.since),
+            "quote_only": v.quote_only,
+            "why_unknown": v.why_unknown,
+            "luld": None
+            if v.luld is None
+            else {
+                "up": v.luld.get("up"),
+                "down": v.luld.get("down"),
+                "indicator": v.luld.get("indicator"),
+                "at": _iso(v.luld.get("at")),
+            },
+            "market_wide": {"halted": mw["halted"], "level": mw["level"], "at": _iso(mw["at"])},
+            "covered": self.state.halts.covered,
+        }
+
+    def halt(self, symbol: str) -> dict[str, Any]:
+        self.require_serving()
+        if not is_stock_symbol(symbol):
+            raise ValueError("not a stock symbol")
+        return self._halt_json(self.state.halts.view(symbol, self._now()))
+
+    # ---- quotes ----
+    def _quote_json(
+        self, q: Quote, now: dt.datetime, feed: str, extra_codes: list[str], halt: dict[str, Any]
+    ) -> dict[str, Any]:
+        res = check_quote(q, now)
+        codes = list(res.codes) + extra_codes
+        if q.source == "stream" and self.state.stream_gap_since("sip" if q.kind == "stock" else "opra", q.received_at):
+            codes.append("STREAM_GAP")
+        quality = QualityResult.of(codes)
+        age = q.age_s(now)
+        usable = quality.ok and halt["state"] == "trading" and not halt["market_wide"]["halted"]
+        return {
+            "symbol": q.symbol,
+            "feed": feed,
+            "source": q.source,
+            "bid": q.bid,
+            "ask": q.ask,
+            "bid_size": q.bid_size,
+            "ask_size": q.ask_size,
+            "mid": q.mid,
+            "ts": _iso(q.ts),
+            "received_at": _iso(q.received_at),
+            "age_s": None if age is None else round(age, 3),
+            "conditions": list(q.conditions),
+            "quality": {"ok": quality.ok, "codes": list(quality.codes)},
+            "halt": halt,
+            "usable": usable,
+            "served_at": _iso(now),
+        }
+
+    async def stock_quote(self, symbol: str) -> dict[str, Any]:
+        self.require_serving()
+        if not is_stock_symbol(symbol):
+            raise ValueError("not a stock symbol")
+        if self.sip is not None:
+            await self.sip.want("quotes", [symbol])
+            await self.sip.want("trades", [symbol])
+        q = self.state.quote(symbol, "stock") if self.state.up.get("sip") else None
+        if q is None:
+            q = await self.rest.stock_latest_quote(symbol, STOCK_FEED)
+        now = self._now()
+        return self._quote_json(q, now, STOCK_FEED, [], self._halt_json(self.state.halts.view(symbol, now)))
+
+    async def option_quote(self, occ: str) -> dict[str, Any]:
+        self.require_serving()
+        c = parse_occ(occ)
+        if c is None:
+            raise ValueError("not a standard OCC symbol")
+        if self.opra is not None:
+            await self.opra.want("quotes", [occ])
+        q = self.state.quote(occ, "option") if self.state.up.get("opra") else None
+        if q is None:
+            q = (await self.rest.option_latest_quotes([occ], OPTION_FEED)).get(occ)
+        now = self._now()
+        halt = self._halt_json(
+            self.state.halts.view(c.root, now)
+        )  # an option cannot trade while its underlying is halted
+        if q is None:
+            raise QuoteNotFound("QUOTE_NOT_FOUND", "the feed has no quote for that contract")
+        return self._quote_json(q, now, OPTION_FEED, [], halt)
+
+    # ---- bars ----
+    async def bars(
+        self, symbol: str, timeframe: str, start: str, end: str, adjustment: str = "split", asof: str | None = None
+    ) -> dict[str, Any]:
+        self.require_serving()
+        if not is_stock_symbol(symbol):
+            raise ValueError("not a stock symbol")
+        if adjustment not in ADJUSTMENTS:
+            raise ValueError("adjustment is raw, split or asof")
+        if timeframe != "1Day" and timeframe not in TIMEFRAME_STEP:
+            raise ValueError("timeframe is 1Min, 5Min, 15Min, 30Min, 1Hour or 1Day")
+        codes: list[str] = []
+        notes: list[str] = []
+        if adjustment == "asof":
+            if timeframe != "1Day" or asof is None:
+                raise ValueError("asof needs timeframe 1Day and an asof date")
+            d = dt.date.fromisoformat(asof)
+            raw = (await self.rest.stock_bars([symbol], timeframe, start, end, "raw", STOCK_FEED))[symbol]
+            adj = (await self.rest.stock_bars([symbol], timeframe, start, end, "split", STOCK_FEED))[symbol]
+            factors = SplitFactors({symbol: factor_series(raw, adj)})
+            bars = factors.adjust_asof(symbol, raw, d)
+        else:
+            bars = (await self.rest.stock_bars([symbol], timeframe, start, end, adjustment, STOCK_FEED))[symbol]
+        if timeframe == "1Day" and suspect_split(bars):
+            codes.append("SPLIT_SUSPECT")
+        if timeframe != "1Day":
+            codes += self._gap_codes(bars, TIMEFRAME_STEP[timeframe], notes)
+        quality = QualityResult.of(codes)
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "adjustment": adjustment,
+            "asof": asof,
+            "feed": STOCK_FEED,
+            "bars": bars,
+            "quality": {"ok": quality.ok, "codes": list(quality.codes)},
+            "notes": notes,
+            "served_at": _iso(self._now()),
+        }
+
+    def _gap_codes(self, bars: list[dict[str, Any]], step_min: int, notes: list[str]) -> list[str]:
+        cal = self.calendar.calendar
+        if cal is None or not bars:
+            notes.append("GAP_CHECK_SKIPPED_NO_CALENDAR" if cal is None else "GAP_CHECK_SKIPPED_NO_BARS")
+            return []
+        step = dt.timedelta(minutes=step_min)
+        starts = [dt.datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")) for b in bars]
+        codes: list[str] = []
+        for day in sorted({s.astimezone(ET).date() for s in starts}):
+            try:
+                sess = cal.session_for(day)
+            except CalendarError:
+                notes.append("GAP_CHECK_SKIPPED_DAY_NOT_COVERED")
+                continue
+            if sess is None:
+                continue
+            day_starts = [s for s in starts if s.astimezone(ET).date() == day]
+            first = max(sess.open, min(day_starts).astimezone(ET))
+            last = min(sess.close, max(day_starts).astimezone(ET) + step)
+            if check_bars_gap(day_starts, step, first, last).codes:
+                codes.append("BARS_GAP")
+                break
+        return codes
+
+    # ---- calendar / entitlement / budget ----
+    def calendar_view(self, start: dt.date | None, end: dt.date | None) -> dict[str, Any]:
+        self.require_serving()
+        today = self._now().astimezone(ET).date()
+        return self.calendar.view(start or today, end or today + dt.timedelta(days=14))
+
+    def entitlement(self) -> dict[str, Any]:
+        return self.gate.as_json()
+
+    def budget_view(self) -> dict[str, Any]:
+        s = self.budget.snapshot()
+        s["last_rate_headers"] = dict(self.rest.last_rate_headers)
+        s["requests_sent"] = self.rest.requests_sent
+        return s
+
+    # ---- health (contract: health.schema.json) ----
+    def health(self) -> dict[str, Any]:
+        now = self._now()
+        ts = _iso(now)
+        assert ts is not None
+        checks: list[dict[str, Any]] = []
+
+        def add(name: str, status: str, code: str | None) -> None:
+            checks.append({"name": name, "status": status, "code": code, "observed_at": ts})
+
+        add("entitlement", "ok" if self.gate.ok else "down", None if self.gate.ok else "ENTITLEMENT_NOT_VERIFIED")
+        for c in (self.sip, self.opra):
+            if c is not None:
+                up = self.state.up.get(c.name, False)
+                add(f"stream_{c.name}", "ok" if up else "down", None if up else (c.last_error or "STREAM_NOT_UP")[:32])
+        add(
+            "halts",
+            "ok" if self.state.halts.covered else "degraded",
+            None if self.state.halts.covered else "HALT_FEED_NOT_COVERED",
+        )
+        add(
+            "budget",
+            "ok" if self.budget.halvings == 0 else "degraded",
+            None if self.budget.halvings == 0 else "BUDGET_HALVED",
+        )
+        add(
+            "calendar",
+            "ok" if self.calendar.calendar is not None else "degraded",
+            None if self.calendar.calendar is not None else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
+        )
+        tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
+        add(
+            "tape",
+            "down" if tape_bad else "ok",
+            ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED") if tape_bad else None,
+        )
+        rank = {"ok": 0, "degraded": 1, "down": 2}
+        worst = max((c["status"] for c in checks), key=lambda s: rank[s])
+        doc: dict[str, Any] = {
+            "schema": "quantdesk/health@1",
+            "service": SERVICE_NAME,
+            "version": __version__,
+            "contracts_sha256": self.contracts_sha256,
+            "status": worst,
+            "checks": checks,
+            "ts": ts,
+        }
+        validate_contract("health", doc)
+        return doc
+
+
+def vendored_contracts_dir() -> Path:
+    """This repo's own vendored contracts: `_contracts` in the installed wheel, or `contracts/` in a checkout."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "_contracts", here.parent.parent / "contracts"):
+        if (candidate / "contracts.lock.json").is_file():
+            return candidate
+    raise ContractError("CONTRACT_MISMATCH", "vendored contracts not found")
+
+
+def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service:
+    """Production wiring. Credentials are read from files only; contract drift refuses to start."""
+    digest = assert_lock(vendored_contracts_dir())
+    if digest != assert_lock(contracts_dir()):
+        raise ContractError("CONTRACT_MISMATCH", "vendored contracts differ from the pinned core's")
+    secrets = DataSecrets.load(secrets_dir)
+    budget = RateBudget(settings.budget_per_min, pages=pages)
+    holder: dict[str, EntitlementGate] = {}
+    rest = DataRest(
+        secrets.qd_data_key_id,
+        secrets.qd_data_secret_key,
+        budget,
+        pages=pages,
+        on_forbidden=lambda: holder["gate"].lost(),  # noqa: PLW0108 — the gate does not exist yet
+    )
+    gate = EntitlementGate(rest, pages)
+    holder["gate"] = gate
+    recorder = TapeRecorder(settings.tape_root, pages=pages)
+    state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
+    sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
+    opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
+    calendar = CalendarStore(
+        settings.calendar_cache,
+        settings.calendar_url or default_calendar_url(),
+        secrets.qd_data_key_id,
+        secrets.qd_data_secret_key,
+    )
+    return Service(
+        settings=settings,
+        rest=rest,
+        budget=budget,
+        gate=gate,
+        calendar=calendar,
+        state=state,
+        recorder=recorder,
+        sip=sip,
+        opra=opra,
+        contracts_sha256=digest,
+        pages=pages,
+    )
+
+
+__all__ = ["HaltBook", "Service", "build"]

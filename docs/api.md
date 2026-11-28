@@ -1,0 +1,169 @@
+# Internal HTTP API
+
+Served by `python -m quantdesk_market_data serve` on port 8081, inside `qd-internal` and `qd-engines` only (nothing
+is published on the host). No authentication: reachability is the control. Every response is JSON with
+`Cache-Control: no-store`. Times are UTC ISO-8601 with an explicit offset (`+00:00`) except where noted.
+
+## Rules for callers (engines, execution)
+
+1. **Treat anything but `usable: true` as "no new entry".** `usable` is true only when the quote's `quality.ok` is
+   true, the symbol's `halt.state` is `trading`, and no market-wide halt is on. It is a refusal flag, never a signal.
+2. **Never read "not halted" from silence.** `halt.state` is `halted`, `trading` or `unknown`. `unknown` means the
+   service cannot prove the symbol is trading (no coverage yet, a reconnect, or no evidence). Do not enter and do not
+   exit into `unknown` or `halted` (plan section 4: nothing exits into a halt; on resumption, collared limits).
+3. **A 503 means serve nothing.** The service refuses every data route (`/quote`, `/option/quote`, `/bars`,
+   `/halt`, `/calendar`) until SIP and OPRA have both answered 200 (`/entitlement`). Entitlement lost (a 403 anywhere,
+   a stream 409) closes it again at once. Execution disarms on lost entitlement.
+4. **Quality codes are reasons, not warnings.** Any code in `quality.codes` means "not fit to trade on".
+5. **`age_s` is computed by the service at `served_at`**, from the exchange timestamp. Stocks are fit up to 2.0 s,
+   options up to 5.0 s; a quote stamped more than 2 s ahead of the host clock is `QUOTE_FUTURE` (#725), never fresh.
+6. Do not retry a 503 in a loop. `Retry-After: 30` accompanies an upstream 429.
+
+## Errors
+
+```json
+{"error": {"codes": ["ENTITLEMENT_NOT_VERIFIED"], "detail": ""}}
+```
+
+| Status | Meaning | Codes you will see |
+|---|---|---|
+| 400 | an input that is not a symbol, OCC symbol, date, timeframe or adjustment | `BAD_REQUEST` |
+| 404 | the feed holds no quote for the contract; an unknown route | `QUOTE_NOT_FOUND` |
+| 503 | serve nothing | `ENTITLEMENT_NOT_VERIFIED`, `REST_429` (with `Retry-After`), `BUDGET_EXHAUSTED`, `DATA_AUTH_401`, `DATA_FORBIDDEN_403`, `UPSTREAM_<status>`, `UPSTREAM_TRANSPORT`, `UPSTREAM_SHAPE`, `CALENDAR_UNAVAILABLE`, `CALENDAR_NOT_COVERED`, `CALENDAR_RANGE`, `FEED_PAUSED`, `FEED_NOT_NAMED` |
+
+## `GET /quote/{symbol}`
+
+A stock quote on the SIP feed. The first request for a symbol subscribes it on the SIP stream (quotes and trades); the
+answer comes from the stream when it is up and holds a quote, otherwise from REST with `feed=sip`.
+
+```json
+{
+  "symbol": "AAPL", "feed": "sip", "source": "stream",
+  "bid": 10.0, "ask": 10.02, "bid_size": 2, "ask_size": 3, "mid": 10.01,
+  "ts": "2026-11-30T15:00:00+00:00", "received_at": "2026-11-30T15:00:00.120000+00:00", "age_s": 0.12,
+  "conditions": ["R"],
+  "quality": {"ok": true, "codes": []},
+  "halt": { "...": "same object as /halt/{symbol}" },
+  "usable": true,
+  "served_at": "2026-11-30T15:00:00.120000+00:00"
+}
+```
+
+`source`: `stream` or `rest`. `bid`/`ask` are null when the side is empty (Alpaca's 0). `quality.codes` may hold:
+`QUOTE_STALE`, `QUOTE_FUTURE`, `QUOTE_NO_TIME`, `QUOTE_NOT_TWO_SIDED`, `QUOTE_CROSSED`, `QUOTE_LOCKED`,
+`QUOTE_NO_SIZE`, `STREAM_GAP` (the quote arrived before the end of a stream outage and may predate missed updates).
+
+## `GET /option/quote/{occ}`
+
+An option quote on the OPRA feed, for a standard OCC symbol (`AAPL261218C00200000`). Same shape as `/quote`, with
+`"feed": "opra"`. `halt` is the **underlying's** halt object (an option cannot be traded into its underlying's halt).
+Index option roots (SPX, SPXW, NDX, ...) have no stock halt feed behind them, so their `halt.state` is `unknown` and `usable` is always false: they are refused until a halt source exists.
+The contract is subscribed on the OPRA stream on first request (at most 950 quote symbols at once; the least recently
+asked for are dropped first). `404 QUOTE_NOT_FOUND` when OPRA holds no quote for it.
+
+## `GET /bars?symbol=&timeframe=&start=&end=&adjustment=&asof=`
+
+Stock bars from the SIP feed, all pages.
+
+| Parameter | Values |
+|---|---|
+| `symbol` | one stock symbol |
+| `timeframe` | `1Min`, `5Min`, `15Min`, `30Min`, `1Hour`, `1Day` |
+| `start`, `end` | RFC 3339 times or dates, as Alpaca accepts them |
+| `adjustment` | `raw`, `split` (default), or `asof` |
+| `asof` | `YYYY-MM-DD`; with `adjustment=asof` and `timeframe=1Day`, raw bars are rescaled to that day's share basis (point-in-time, no fake split gap) |
+
+```json
+{
+  "symbol": "AMD", "timeframe": "1Day", "adjustment": "split", "asof": null, "feed": "sip",
+  "bars": [{"t": "2026-11-30T05:00:00Z", "o": 10, "h": 11, "l": 9.5, "c": 10.5, "v": 1000, "n": 10, "vw": 10.2}],
+  "quality": {"ok": true, "codes": []},
+  "notes": [],
+  "served_at": "2026-11-30T15:00:00+00:00"
+}
+```
+
+`quality.codes`: `SPLIT_SUSPECT` (a daily jump that looks like an unrecorded split, with no volume surge to explain it)
+and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session). `notes` explains skipped checks
+(`GAP_CHECK_SKIPPED_NO_CALENDAR`). Alpaca writes no bar for a minute with no trade, so single missing bars are normal.
+
+## `GET /halt/{symbol}`
+
+```json
+{
+  "symbol": "AAPL",
+  "state": "trading",
+  "code": null, "reason": null, "since": null,
+  "quote_only": false,
+  "why_unknown": null,
+  "luld": {"up": 11.0, "down": 9.0, "indicator": "B", "at": "2026-11-30T15:00:00+00:00"},
+  "market_wide": {"halted": false, "level": null, "at": null},
+  "covered": true
+}
+```
+
+- `state`: `halted` | `trading` | `unknown`. `code` and `reason` are the last status message's `sc` and `rc`.
+- `quote_only`: the symbol is `halted` but quoting has resumed (UTP `Q`); it is not a trading resumption.
+- `why_unknown`: `HALT_FEED_NOT_COVERED` (no `statuses` and `lulds` subscription acknowledged, or the stream is
+  down), `HALT_NO_EVIDENCE` (connected mid-session and the symbol has neither printed nor sent a status),
+  `HALT_CODE_UNKNOWN` (a status code outside the documented tables).
+- `luld` is null until a `lulds` message arrives for the symbol.
+- `market_wide.halted` is true after a market-wide circuit breaker reason code until `MWCQ`. Execution maps it to kill
+  state 1.
+- `covered`: the halt feed is currently acknowledged and unbroken.
+
+## `GET /calendar?start=YYYY-MM-DD&end=YYYY-MM-DD`
+
+Defaults: today through 14 days (New York dates). At most 400 days.
+
+```json
+{
+  "covers": {"start": "2026-11-20", "end": "2028-01-04"},
+  "fetched_at": "2026-11-30T10:00:00+00:00",
+  "sessions": [
+    {"date": "2026-12-24", "open": "2026-12-24T09:30:00-05:00", "close": "2026-12-24T13:00:00-05:00", "half_day": true}
+  ]
+}
+```
+
+A date inside `covers` with no session row is a closed day. A date outside it is `503 CALENDAR_NOT_COVERED`. With no
+validated calendar loaded the answer is `503 CALENDAR_UNAVAILABLE` (see docs/alpaca-facts.md, "Open").
+
+## `GET /entitlement`
+
+Answered even when the gate is closed.
+
+```json
+{
+  "ok": true,
+  "sip":  {"status": 200, "code": null, "checked_at": "2026-11-30T11:30:00+00:00"},
+  "opra": {"status": 200, "code": null, "checked_at": "2026-11-30T11:30:00+00:00"}
+}
+```
+
+`status` is the HTTP status of the probe (`feed=sip` latest-quote request; `feed=opra` option-chain request), or null
+with a `code` when no status came back. `ok` is true only when both are 200 and nothing since has been refused with a 403.
+
+## `GET /budget`
+
+```json
+{
+  "rate_per_min": 1000, "default_per_min": 1000, "burst": 100, "tokens": 100, "used_last_min": 3,
+  "halvings": 0, "cooldown_s": 0.0,
+  "last_rate_headers": {"x-ratelimit-limit": "10000", "x-ratelimit-remaining": "9990", "x-ratelimit-reset": "1764514800"},
+  "requests_sent": 12
+}
+```
+
+`rate_per_min` is halved by any 429 and never raised automatically; `halvings` counts them. A halved budget pages the
+owner.
+
+## `GET /health`
+
+The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
+`degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
+`tape`, each `ok`, `degraded` or `down` with a reason code or null.
+
+## Streams are not part of the API
+
+Engines never open the SIP or OPRA stream. The login allows one connection to each, and the service holds both.
