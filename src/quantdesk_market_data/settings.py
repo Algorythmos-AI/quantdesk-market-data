@@ -20,6 +20,7 @@ class Settings:
     calendar_url: str | None = None
     contracts_url: str | None = None
     assets_url: str | None = None
+    proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
     entitlement_recheck_s: float = 600.0
@@ -58,6 +59,7 @@ class Settings:
             calendar_url=e.get("QD_MD_CALENDAR_URL") or None,
             contracts_url=e.get("QD_MD_CONTRACTS_URL") or None,
             assets_url=e.get("QD_MD_ASSETS_URL") or None,
+            proxy_url=e.get("QD_PROXY_URL") or None,
             calendar_internal_hosts=tuple(
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
             ),

@@ -3,8 +3,10 @@ list (`/v2/options/contracts`) and the broker clock (`/v2/clock`). Plain http is
 internal allowlist (default `execution`), no credential is ever sent, and an absent relay is a refusal, never a guess.
 
 The relay contract (what execution serves, GET only):
-  {contracts_url}?underlying_symbols=&expiration_date_gte=&expiration_date_lte=&type=&strike_price_gte=&strike_price_lte=
-                 &limit=&page_token=       the body of Alpaca's `/v2/options/contracts`: {option_contracts: [...], next_page_token}
+  {contracts_url}?expiration_date_gte=&expiration_date_lte=&type=&strike_price_gte=&strike_price_lte=&limit=&page_token=
+                 the body of Alpaca's `/v2/options/contracts`: {option_contracts: [...], next_page_token}.
+                 `contracts_url` holds `{root}`, filled with the underlying: execution's path is
+                 `/option/contracts/{root}` (it adds `underlying_symbols` itself).
   {clock_url}                              the body of Alpaca's `/v2/clock`: {timestamp, is_open, next_open, next_close}
 """
 
@@ -88,14 +90,15 @@ class Relay:
             raise UpstreamError("UPSTREAM_SHAPE", "assets is not a list")
         return [x for x in doc if isinstance(x, dict) and isinstance(x.get("symbol"), str)]
 
-    async def contracts(self, params: Mapping[str, str]) -> list[dict[str, Any]]:
+    async def contracts(self, root: str, params: Mapping[str, str]) -> list[dict[str, Any]]:
         if self.contracts_url is None:
             raise ContractsUnavailable("CONTRACTS_UNAVAILABLE", "no contracts relay is configured")
         out: list[dict[str, Any]] = []
-        q = dict(params)
+        url = self.contracts_url.replace("{root}", root)
+        q = {k: v for k, v in params.items() if k != "underlying_symbols"}
         for _ in range(MAX_PAGES):
             try:
-                r = await self._client.get(self.contracts_url, params=q)
+                r = await self._client.get(url, params=q)
             except httpx.HTTPError:
                 raise ContractsUnavailable("CONTRACTS_UNAVAILABLE", "the relay is unreachable") from None
             if r.status_code != 200:

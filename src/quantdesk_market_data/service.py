@@ -344,7 +344,7 @@ class Service:
             raise ValueError("not an underlying symbol")
         if self.relay is None:
             raise ContractsUnavailable("CONTRACTS_UNAVAILABLE", "no contracts relay is configured")
-        p: dict[str, Any] = {"underlying_symbols": root, "limit": "10000"}
+        p: dict[str, Any] = {"limit": "10000"}
         lo, hi = expiry_gte or expiry, expiry_lte or expiry
         if lo:
             p["expiration_date_gte"] = dt.date.fromisoformat(lo).isoformat()
@@ -357,7 +357,7 @@ class Service:
         if strike_lte:
             p["strike_price_lte"] = _number(strike_lte)
         last_d = dt.date.fromisoformat(last) if last else None
-        rows = await self.relay.contracts(p)
+        rows = await self.relay.contracts(root, p)
         oi: dict[str, float] = {}
         for r in rows:
             sym, n = r.get("symbol"), num(r.get("open_interest"))

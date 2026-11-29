@@ -71,7 +71,7 @@
       "additionalProperties": false,
       "required": ["client_order_id", "broker_order_id", "kind", "side", "type", "qty", "limit_price", "stop_price", "broker_status"],
       "properties": {
-        "client_order_id": { "type": "string", "pattern": "^qd-[a-z][a-z0-9_]{1,23}-\\d{8}-[0-9a-f]{16}-[epxf]\\d{1,3}$" },
+        "client_order_id": { "type": "string", "pattern": "^qd-[a-z][a-z0-9_]{1,23}-[0-9]{8}-[0-9a-f]{16}-[epxf][0-9]{1,3}(?![\\s\\S])" },
         "broker_order_id": { "oneOf": [{ "$ref": "#/$defs/broker_order_id" }, { "type": "null" }] },
         "kind": { "enum": ["entry", "protect", "exit", "flatten"] },
         "side": { "enum": ["buy", "sell"] },
@@ -79,20 +79,20 @@
         "qty": { "type": "number", "minimum": 0, "maximum": 100000 },
         "limit_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] },
         "stop_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] },
-        "broker_status": { "oneOf": [{ "type": "string", "pattern": "^[a-z_]{1,32}$" }, { "type": "null" }] }
+        "broker_status": { "oneOf": [{ "type": "string", "pattern": "^[a-z_]{1,32}(?![\\s\\S])" }, { "type": "null" }] }
       }
     },
     "kill_state": { "description": "0 none; 1 no entries; 2 cancel all; 3 flatten.", "enum": [0, 1, 2, 3] },
     "status": { "enum": ["ok", "degraded", "down"] },
     "nonneg_or_null": { "oneOf": [{ "type": "number", "minimum": 0, "maximum": 1000000000 }, { "type": "null" }] },
-    "broker_order_id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$" },
-    "ts": { "type": "string", "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$" },
-    "engine": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}$" },
-    "account_ref": { "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.", "type": "string", "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}$" },
-    "symbol": { "type": "string", "pattern": "^[A-Z][A-Z0-9.]{0,9}$" },
-    "occ": { "type": "string", "pattern": "^[A-Z]{1,6}\\d{6}[CP]\\d{8}$" },
+    "broker_order_id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}(?![\\s\\S])" },
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])" },
+    "engine": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}(?![\\s\\S])" },
+    "account_ref": { "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.", "type": "string", "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}(?![\\s\\S])" },
+    "symbol": { "type": "string", "pattern": "^[A-Z][A-Z0-9.]{0,9}(?![\\s\\S])" },
+    "occ": { "type": "string", "pattern": "^[A-Z]{1,6}[0-9]{6}[CP][0-9]{8}(?![\\s\\S])" },
     "price": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000000 },
     "usd": { "type": "number", "minimum": 0, "maximum": 100000000 },
-    "reason_code": { "type": "string", "pattern": "^[A-Z0-9_]{2,32}$" }
+    "reason_code": { "type": "string", "pattern": "^[A-Z0-9_]{2,32}(?![\\s\\S])" }
   }
 }

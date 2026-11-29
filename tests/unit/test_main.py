@@ -84,3 +84,22 @@ def test_the_healthcheck_is_liveness_only_a_503_health_is_still_alive(monkeypatc
 def test_the_healthcheck_fails_when_nothing_answers() -> None:
     assert _healthcheck(Settings()) == 1
     assert main(["healthcheck"]) == 1
+
+
+def test_the_pager_gets_the_explicit_proxy_from_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core's alert client ignores HTTPS_PROXY (trust_env is off): the proxy is passed explicitly."""
+    from quantdesk_core import alerts as core_alerts
+
+    from quantdesk_market_data.__main__ import _pager
+
+    seen: dict[str, Any] = {}
+
+    def fake(root: Path, secrets_dir: Path = Path("/x"), server: str = "", proxy: str | None = None) -> object:
+        seen["proxy"] = proxy
+        raise FileNotFoundError
+
+    monkeypatch.setattr(core_alerts.Alerts, "from_secrets", staticmethod(fake))
+    assert Settings.from_env({"QD_PROXY_URL": "http://egress-proxy:3128"}).proxy_url == "http://egress-proxy:3128"
+    with pytest.raises(FileNotFoundError):
+        _pager(Settings(proxy_url="http://egress-proxy:3128"), tmp_path)
+    assert seen["proxy"] == "http://egress-proxy:3128"

@@ -116,7 +116,7 @@ async def test_contracts_come_from_the_internal_relay_with_no_credential(tmp_pat
         return httpx.Response(200, json=body)
 
     relay = Relay(
-        "http://execution:8000/options/contracts",
+        "http://execution:8000/option/contracts/{root}",
         None,
         internal_hosts=["execution"],
         client=httpx.AsyncClient(transport=httpx.MockTransport(relay_handler)),
@@ -129,13 +129,13 @@ async def test_contracts_come_from_the_internal_relay_with_no_credential(tmp_pat
         )
     ).json()
     q = seen[0].url.params
+    assert seen[0].url.path == "/option/contracts/AAPL" and "underlying_symbols" not in q  # the root is in the path
     assert (
-        q["underlying_symbols"],
         q["expiration_date_gte"],
         q["expiration_date_lte"],
         q["type"],
         q["strike_price_gte"],
-    ) == ("AAPL", "2026-12-18", "2026-12-18", "call", "190.0")
+    ) == ("2026-12-18", "2026-12-18", "call", "190.0")
     assert d["open_interest"] == {OCC: 120.0}  # the put's figure is dated after `last`; the unreadable row is dropped
     assert len(d["contracts"]) == 3 and len(seen) == 2
     assert not [k for k in seen[0].headers if "apca" in k.lower() or k.lower() == "authorization"]
@@ -144,7 +144,7 @@ async def test_contracts_come_from_the_internal_relay_with_no_credential(tmp_pat
 async def test_a_dead_or_refusing_relay_is_contracts_unavailable() -> None:
     for handler in (lambda q: httpx.Response(500), lambda q: (_ for _ in ()).throw(httpx.ConnectError("x"))):
         relay = Relay(
-            "http://execution:8000/c",
+            "http://execution:8000/c/{root}",
             None,
             internal_hosts=["execution"],
             client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
@@ -152,7 +152,7 @@ async def test_a_dead_or_refusing_relay_is_contracts_unavailable() -> None:
         from quantdesk_market_data.relay import ContractsUnavailable
 
         with pytest.raises(ContractsUnavailable):
-            await relay.contracts({})
+            await relay.contracts("AAPL", {})
 
 
 def test_the_relay_urls_follow_the_internal_host_rule() -> None:

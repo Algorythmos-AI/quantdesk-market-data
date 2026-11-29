@@ -103,9 +103,10 @@ Where a shape differs from `quantdesk-options-clone/.../marketdata.py`, it is sa
   `strike_price_lte` are accepted as aliases.
 - `GET /option/contracts/{root}?expiry=&expiry_gte=&expiry_lte=&type=&strike_gte=&strike_lte=&last=`: **execution-served
   relay.** `/v2/options/contracts` is on the trading host, which market-data never reaches. The service reads a relay on
-  qd-internal (`QD_MD_CONTRACTS_URL`, e.g. `http://execution:8000/options/contracts`, plain http only for hosts in
+  qd-internal (`QD_MD_CONTRACTS_URL`, `http://execution:8000/option/contracts/{root}` (execution's actual path; `{root}` is filled in
+  with the underlying), plain http only for hosts in
   `QD_MD_CALENDAR_INTERNAL_HOSTS`, no credential sent) that must return the body of Alpaca's `/v2/options/contracts`
-  for the query `underlying_symbols`, `expiration_date_gte/lte`, `type`, `strike_price_gte/lte`, `limit`,
+  for the query `expiration_date_gte/lte`, `type`, `strike_price_gte/lte`, `limit`,
   `page_token`. Answer: `{root, contracts: [...the rows...], open_interest: {OCC: n}, next_page_token: null}`
   (all pages read). `last` keeps only open-interest figures dated on or before it (this is my reading of the clone's
   `last`; confirm it). **Absent relay or a relay failure: 503 `CONTRACTS_UNAVAILABLE`**, nothing guessed.

@@ -18,10 +18,17 @@ TypeScript types are generated from these files; nothing is hand-copied.
 
 - Every object is closed (`additionalProperties: false`); a test fails on any object that is not.
 - Times are strings with an explicit offset (`pattern`, since `format` is not enforced by default).
+- Patterns are written so ajv (ECMA-262, `u` flag) and Python agree: digits are `[0-9]` (never `\d`), and an anchored
+  pattern ends with `(?![\s\S])` ("end of input" in both engines; Python's `$` also matches before a final newline).
+  `quantdesk_core.contracts` validates with ASCII-only regexes. `tests/parity/pattern_cases.json` (from
+  `scripts/pattern_cases.py`) holds every pattern's verdict on hostile inputs; a TypeScript consumer runs
+  `node scripts/ajv_parity.mjs <path to its ajv>` in CI and must get 100% agreement. Checked against ajv 8.20.0 on
+  2026-11-29: 3699 of 3699 cases agree.
+- Entries are day orders with `ttl_s` 1 to 600; `gtc` is allowed only for `protect` (intraday only).
 - `account_ref` is an opaque label (`live-main`), never an account number: it may not hold a run of four digits.
 - Reason codes are `[A-Z0-9_]{2,32}`. The snapshot holds no free text: every string has a pattern, enum or const.
 - The three ingest files are mechanical copies of `trading-lab-research@96b66c09` `dashboard/src/lib/{radar,options,journal}.schema.json`:
-  only `$schema`, `$id` and `definitions` → `$defs` changed, so the routines can send the same document to both
+  only `$schema`, `$id`, `definitions` → `$defs` and the pattern spelling above (same accept set under ajv) changed, so the routines can send the same document to both
   targets unchanged. Their `schema` consts (`stocksdelta/...`) are the production ones. Do not add fields to them.
 - A breaking change bumps the document's `schema` const (`quantdesk/intent@1` → `@2`).
 

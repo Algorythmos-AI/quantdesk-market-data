@@ -36,7 +36,7 @@ from quantdesk_market_data.tape import TapeRecorder, atomic_write
 
 def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
     try:
-        return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir)))
+        return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
     except FailClosedError:
         return None  # no ntfy topic: the service still runs, and says so in its health and logs
 
