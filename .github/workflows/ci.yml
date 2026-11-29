@@ -12,8 +12,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# quantdesk-core is a private repository pinned by commit in CORE_SHA. CORE_READ_TOKEN is a read-only token the owner
-# adds as a repository secret.
+# quantdesk-core is pinned by commit in CORE_SHA. QD_CORE_READ_TOKEN is optional while core is public (empty or unset:
+# plain https, no credential); once core is private again the owner adds it as a read-only repository secret.
 jobs:
   test:
     name: test
@@ -26,15 +26,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: quantdesk-market-data
-      - name: Read the core pin
-        id: pin
-        run: echo "sha=$(cat CORE_SHA)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-        with:
-          repository: Algorythmos-AI/quantdesk-core
-          ref: ${{ steps.pin.outputs.sha }}
-          token: ${{ secrets.CORE_READ_TOKEN }}
-          path: quantdesk-core
+      - name: Fetch quantdesk-core at CORE_SHA (token optional)
+        env:
+          QD_CORE_READ_TOKEN: ${{ secrets.QD_CORE_READ_TOKEN }}
+        run: |
+          # Optional token: empty/unset while quantdesk-core is public (plain https, no credential); set once it is private.
+          set -euo pipefail
+          sha="$(tr -d '[:space:]' < CORE_SHA)"
+          auth=()
+          if [ -n "${QD_CORE_READ_TOKEN:-}" ]; then
+            auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$QD_CORE_READ_TOKEN" | base64 | tr -d '\n')")
+          fi
+          rm -rf ../quantdesk-core
+          git init -q ../quantdesk-core
+          git -C ../quantdesk-core "${auth[@]}" fetch -q --depth 1 https://github.com/Algorythmos-AI/quantdesk-core.git "$sha"
+          git -C ../quantdesk-core checkout -q FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -71,15 +77,21 @@ jobs:
       IMAGE: ghcr.io/algorythmos-ai/quantdesk-market-data
     steps:
       - uses: actions/checkout@v4
-      - name: Read the core pin
-        id: pin
-        run: echo "sha=$(cat CORE_SHA)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
-        with:
-          repository: Algorythmos-AI/quantdesk-core
-          ref: ${{ steps.pin.outputs.sha }}
-          token: ${{ secrets.CORE_READ_TOKEN }}
-          path: .core
+      - name: Fetch quantdesk-core at CORE_SHA (token optional)
+        env:
+          QD_CORE_READ_TOKEN: ${{ secrets.QD_CORE_READ_TOKEN }}
+        run: |
+          # Optional token: empty/unset while quantdesk-core is public (plain https, no credential); set once it is private.
+          set -euo pipefail
+          sha="$(tr -d '[:space:]' < CORE_SHA)"
+          auth=()
+          if [ -n "${QD_CORE_READ_TOKEN:-}" ]; then
+            auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$QD_CORE_READ_TOKEN" | base64 | tr -d '\n')")
+          fi
+          rm -rf .core
+          git init -q .core
+          git -C .core "${auth[@]}" fetch -q --depth 1 https://github.com/Algorythmos-AI/quantdesk-core.git "$sha"
+          git -C .core checkout -q FETCH_HEAD
       - uses: docker/setup-buildx-action@v3
       - name: Build
         uses: docker/build-push-action@v6
