@@ -1,0 +1,14 @@
+{
+  "algorithm": "sha256",
+  "bundle_sha256": "24e9e5c9490ead35ef8b39804b816ea20e4569b87e9e1032abd106f5dad13634",
+  "files": {
+    "control.schema.json": "f4bce424d2c7c6d7a4b9f8f68ed7a3b56b94c5806d4bdb99d215946ad727d4b8",
+    "health.schema.json": "ae4ac475ef20d6539f1944f78c2c4013a5b2637905b0baa316606850ab7a99ce",
+    "ingest_journal.schema.json": "4c63e9b10af1a08733d0ba0b4cad3d54e62721f6bf79daf0513f1b667a1688a6",
+    "ingest_options_edition.schema.json": "080b66a5c41010dd6305b9578dbeaf84a386a836eaa17ef582a173b0848b4ba3",
+    "ingest_radar.schema.json": "dfd69adc53f04b26fba9aac0131edd0aff1a0746d587b371cda9d1bdd4d255a9",
+    "intent.schema.json": "05f2c67475ac336c3513bb31df40fe5f99da610f9d38dbdec20bf019bb6b3d14",
+    "order_event.schema.json": "7824dbe1c8c43203d703e286b276fef2f92604f816597d36cb4ad04de151af3b",
+    "snapshot.schema.json": "3fe0135761f84ea46d8c782d9c3945959e359d0e0bc6f11f9b2f36ca812b7e12"
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Algorythmos-AI/quantdesk-infra/jobs.schema.json",
+  "title": "QuantDesk jobs.yaml",
+  "description": "An app's scheduled work. bin/qd-render-units turns each job into qd-<project>-<name>.timer/.service running `docker compose -p qd-<project> run --rm <service> [args...]`. The renderer enforces the same rules itself (the file becomes root's ExecStart).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["jobs"],
+  "properties": {
+    "jobs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 40,
+      "items": {"$ref": "#/$defs/job"}
+    }
+  },
+  "$defs": {
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "calendar", "project", "service", "timeout_s", "memory_max"],
+      "properties": {
+        "name": {
+          "description": "Short job name; the unit is qd-<project>-<name>.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,30}[a-z0-9]$"
+        },
+        "calendar": {
+          "description": "systemd OnCalendar expression WITHOUT a time zone; it is always read in America/New_York (e.g. 'Mon..Fri 07:30', 'Mon..Fri 09..16:00/15:00').",
+          "type": "string",
+          "pattern": "^(?!.*(UTC|America|Europe|Asia|Australia|Etc|GMT))[A-Za-z0-9 ,.:*/~-]{3,80}$"
+        },
+        "project": {
+          "description": "The app (compose project qd-<project>).",
+          "type": "string",
+          "enum": ["api", "console", "execution", "market-data", "gap-hunter", "options-clone", "research"]
+        },
+        "service": {
+          "description": "The compose service to run (usually 'job', the profile-only job service of the app's compose file).",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,30}[a-z0-9]$"
+        },
+        "args": {
+          "description": "Arguments appended after the service (the image's own command line).",
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9._=:/-]{1,64}$"}
+        },
+        "timeout_s": {
+          "description": "Hard limit on the run (systemd RuntimeMaxSec); the container is removed when it is hit.",
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 43200
+        },
+        "memory_max": {
+          "description": "Container memory limit (docker --memory), e.g. 512M or 2G.",
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,5}[MG]$"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9 ,.:;()/'_-]{0,120}$"
+        }
+      }
+    }
+  }
+}

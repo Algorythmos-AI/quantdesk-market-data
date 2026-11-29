@@ -1,0 +1,19 @@
+# Scheduled work. bin/qd-render-units in quantdesk-infra turns each job into a systemd timer that runs
+# `docker compose -p qd-market-data run --rm job <args>`. Calendars are read in America/New_York (no zone here).
+jobs:
+  - name: entitlement-probe
+    description: SIP and OPRA must each answer 200 over REST before the session; pages and exits 1 if not
+    calendar: "Mon..Fri 06:30"
+    project: market-data
+    service: job
+    args: ["probe"]
+    timeout_s: 300
+    memory_max: 256M
+  - name: tape-archive
+    description: Seal the closed tape sessions and upload them write-once to R2, verified
+    calendar: "Mon..Fri 17:00"
+    project: market-data
+    service: job
+    args: ["archive"]
+    timeout_s: 1800
+    memory_max: 512M

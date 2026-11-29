@@ -1,0 +1,129 @@
+"""Credentials only from /run/secrets files; contracts vendored with a hash lock; jobs.yaml valid."""
+
+from __future__ import annotations
+
+import copy
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from quantdesk_core.config import SECRETS_DIR, ConfigError
+from quantdesk_core.contracts import assert_lock, contracts_dir, file_hashes
+
+from quantdesk_market_data.rest import DataSecrets
+from quantdesk_market_data.service import vendored_contracts_dir
+from quantdesk_market_data.settings import Settings
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "src" / "quantdesk_market_data"
+
+
+def write(d: Path, **files: str) -> None:
+    for k, v in files.items():
+        (d / k).write_text(v, encoding="utf-8")
+
+
+def test_credentials_are_read_from_the_two_secret_files(tmp_path: Path) -> None:
+    write(tmp_path, qd_data_key_id="KEYID\n", qd_data_secret_key=" SECRET \n")
+    s = DataSecrets.load(tmp_path)
+    assert s.qd_data_key_id.get_secret_value() == "KEYID" and s.qd_data_secret_key.get_secret_value() == "SECRET"
+    assert "SECRET" not in repr(s) and "KEYID" not in repr(s)  # a SecretStr never prints
+    assert str(SECRETS_DIR) == "/run/secrets"
+
+
+def test_an_environment_variable_never_supplies_a_credential(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("qd_data_key_id", "FROM_ENV")
+    monkeypatch.setenv("QD_DATA_KEY_ID", "FROM_ENV")
+    monkeypatch.setenv("QD_DATA_SECRET_KEY", "FROM_ENV")
+    monkeypatch.setenv("APCA_API_KEY_ID", "FROM_ENV")
+    write(tmp_path, qd_data_secret_key="s")
+    with pytest.raises(ConfigError, match="SECRET_MISSING"):
+        DataSecrets.load(tmp_path)
+
+
+def test_a_missing_or_empty_secret_file_refuses_to_start(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        DataSecrets.load(tmp_path / "nope")
+    write(tmp_path, qd_data_key_id="k", qd_data_secret_key="  \n")
+    with pytest.raises(ConfigError, match="SECRET_EMPTY"):
+        DataSecrets.load(tmp_path)
+
+
+def test_the_source_never_reads_a_credential_from_the_environment_or_names_a_paper_host() -> None:
+    text = {p: p.read_text(encoding="utf-8") for p in SRC.rglob("*.py")}
+    for p, t in text.items():
+        assert "paper-api" not in t and "dotenv" not in t and "APCA_API_KEY" not in t.replace("APCA-API-KEY-ID", ""), p
+        if p.name not in {"settings.py", "__main__.py"}:
+            assert "os.environ" not in t and "getenv" not in t, p
+    for p in (SRC / "settings.py", SRC / "__main__.py"):
+        for m in re.findall(r"""environ(?:\.get)?\(?\[?["']([A-Za-z_]+)""", text[p]):
+            assert m.startswith("QD_MD_"), (p, m)  # settings only; no key, secret or token name
+
+
+def test_settings_read_non_secret_values_with_a_floor_on_the_budget() -> None:
+    s = Settings.from_env({"QD_MD_BUDGET_PER_MIN": "600", "QD_MD_DATA_DIR": "/x", "QD_MD_TAPE_BUCKET": "qd-t"})
+    assert s.budget_per_min == 600 and s.tape_root == Path("/x/tape") and s.tape_bucket == "qd-t"
+    assert Settings.from_env({}).budget_per_min == 1000
+    for bad in ("3", "20000", "x"):
+        with pytest.raises(ValueError, match=r"BUDGET|invalid"):
+            Settings.from_env({"QD_MD_BUDGET_PER_MIN": bad})
+
+
+def test_the_vendored_contracts_match_their_lock() -> None:
+    assert len(assert_lock(vendored_contracts_dir())) == 64
+
+
+def test_the_vendored_contracts_are_byte_identical_to_the_pinned_cores() -> None:
+    mine, core = vendored_contracts_dir(), contracts_dir()
+    assert file_hashes(mine) == file_hashes(core)
+    assert (mine / "contracts.lock.json").read_bytes() == (core / "contracts.lock.json").read_bytes()
+
+
+def test_a_drifted_vendored_contract_is_detected(tmp_path: Path) -> None:
+    from quantdesk_core.contracts import ContractError
+
+    for f in vendored_contracts_dir().glob("*.json"):
+        (tmp_path / f.name).write_bytes(f.read_bytes())
+    (tmp_path / "health.schema.json").write_text('{"changed": true}')
+    with pytest.raises(ContractError, match="CONTRACT_MISMATCH"):
+        assert_lock(tmp_path)
+
+
+def test_core_is_pinned_by_commit() -> None:
+    sha = (ROOT / "CORE_SHA").read_text().strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", sha)
+    assert (ROOT / "requirements-core.txt").read_text().strip().endswith(f"@{sha}")
+
+
+def test_jobs_yaml_is_valid_and_has_the_two_scheduled_jobs() -> None:
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_jobs
+
+    doc = yaml.safe_load((ROOT / "jobs.yaml").read_text())
+    assert check_jobs.problems(doc) == []
+    by = {j["name"]: j for j in doc["jobs"]}
+    assert (
+        by["entitlement-probe"]["calendar"] == "Mon..Fri 06:30" and by["tape-archive"]["calendar"] == "Mon..Fri 17:00"
+    )
+    assert not any(z in j["calendar"] for j in doc["jobs"] for z in ("UTC", "America"))
+
+
+def test_jobs_yaml_that_breaks_the_rules_is_refused() -> None:
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_jobs
+
+    good = yaml.safe_load((ROOT / "jobs.yaml").read_text())
+    wrong_time = copy.deepcopy(good)
+    wrong_time["jobs"][0]["calendar"] = "Mon..Fri 07:30"
+    assert check_jobs.problems(wrong_time)
+    wrong_project = copy.deepcopy(good)
+    wrong_project["jobs"][1]["project"] = "execution"
+    assert check_jobs.problems(wrong_project)
+    with_zone = copy.deepcopy(good)
+    with_zone["jobs"][0]["calendar"] = "Mon..Fri 06:30 America/New_York"
+    assert check_jobs.problems(with_zone)

@@ -1,0 +1,417 @@
+"""One SIP stock stream and one OPRA option stream, each a single connection (Alpaca allows one per endpoint, per login).
+
+The rules, each with a named test:
+
+  * Exactly one connection per client, ever. A reconnect closes the old socket first; nothing opens a second.
+  * A 406 ("connection limit exceeded") means another holder has the login's connection. The client pages, closes,
+    and waits a long, doubling interval before a single new attempt. It never opens a parallel connection.
+  * Reconnects use exponential backoff with jitter; a session that stayed up resets it.
+  * Halts and LULD come from the `statuses` and `lulds` channels, subscribed to `*`. Coverage (and so any
+    "not halted" answer) exists only between a subscription acknowledgement and the next disconnect.
+  * The OPRA stream speaks msgpack only (412 otherwise), has no `*` for quotes (413), has no bars (410), and is
+    capped at 1,000 quote symbols (405): subscriptions are demand-driven with a least-recently-wanted eviction.
+  * The URL must be `/v2/sip` or `/v1beta1/opra`; any other feed (including IEX and indicative) is refused.
+  * Credentials are sent in the auth message, never in the URL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import datetime as dt
+import json
+import random
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any, ClassVar, Final, Protocol
+
+import msgpack
+import msgpack.exceptions
+import websockets.asyncio.client
+import websockets.exceptions
+from pydantic import SecretStr
+from quantdesk_core.config import Environment, Host, base_url_for
+
+from quantdesk_market_data.errors import StreamError
+from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED, require_stream_url
+from quantdesk_market_data.pages import Pages, page, recovered
+
+AUTH_TIMEOUT_S: Final = 10.0
+OPRA_MAX_QUOTE_SYMBOLS: Final = 1000
+SYMBOLS_PER_MESSAGE: Final = 200
+STABLE_AFTER_S: Final = 30.0
+BACKOFF_BASE_S: Final = 1.0
+BACKOFF_CAP_S: Final = 60.0
+LIMIT_BACKOFF_S: Final = 300.0
+LIMIT_BACKOFF_CAP_S: Final = 1800.0
+INCIDENT_CODES: Final = ("406", "402", "409", "405", "410", "412", "413", "internal")
+MAX_FRAME: Final = 8 * 1024 * 1024
+STOCK_CHANNELS: Final = ("trades", "quotes", "bars", "updatedBars", "dailyBars", "statuses", "lulds")
+OPTION_CHANNELS: Final = ("trades", "quotes")
+
+
+class Socket(Protocol):
+    async def send(self, message: str | bytes) -> None: ...
+    async def recv(self) -> str | bytes: ...
+    async def close(self) -> None: ...
+
+
+ConnectFn = Callable[[str, dict[str, str]], Awaitable[Socket]]
+
+
+async def connect_websocket(url: str, headers: dict[str, str]) -> Socket:
+    """The real connector. `proxy=True` (the library default) honours HTTPS_PROXY and NO_PROXY, which is how the
+    container reaches the stream host through the egress proxy."""
+    return await websockets.asyncio.client.connect(
+        url, additional_headers=headers, max_size=MAX_FRAME, open_timeout=15, proxy=True
+    )
+
+
+class Handler(Protocol):
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None: ...
+    def on_up(self, stream: str) -> None: ...
+    def on_down(self, stream: str, reason: str) -> None: ...
+    def on_subscription(self, stream: str, doc: dict[str, Any]) -> None: ...
+    def on_entitlement_lost(self, stream: str) -> None: ...
+
+
+def _plain(v: Any) -> Any:
+    """Msgpack may carry a time as its Timestamp extension (type -1) instead of an RFC 3339 string. Every consumer
+    (the quote parser, the tape) reads strings, so a Timestamp becomes the string Alpaca's JSON uses, nanoseconds
+    kept. Any other extension type becomes a marker string, and raw bytes hex: nothing but plain values moves on."""
+    if isinstance(v, msgpack.Timestamp):
+        base = dt.datetime.fromtimestamp(v.seconds, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        return f"{base}.{v.nanoseconds:09d}Z"
+    if isinstance(v, msgpack.ExtType):
+        return f"ext:{v.code}"
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_plain(x) for x in v]
+    if isinstance(v, bytes):
+        return v.hex()
+    return v
+
+
+class JsonCodec:
+    headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
+
+    def encode(self, msg: dict[str, Any]) -> str:
+        return json.dumps(msg)
+
+    def decode(self, frame: str | bytes) -> list[dict[str, Any]]:
+        out = json.loads(frame)
+        return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+
+
+class MsgpackCodec:
+    """The option stream is msgpack only: error 412 otherwise."""
+
+    headers: ClassVar[dict[str, str]] = {"Content-Type": "application/msgpack"}
+
+    def encode(self, msg: dict[str, Any]) -> bytes:
+        return bytes(msgpack.packb(msg))
+
+    def decode(self, frame: str | bytes) -> list[dict[str, Any]]:
+        raw = frame.encode() if isinstance(frame, str) else frame
+        out = _plain(msgpack.unpackb(raw, raw=False))
+        return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+
+
+class Backoff:
+    """Exponential with full jitter on the upper half; `rng` and the clock are injected for tests."""
+
+    def __init__(
+        self, base: float = BACKOFF_BASE_S, cap: float = BACKOFF_CAP_S, rng: Callable[[], float] = random.random
+    ) -> None:
+        self.base, self.cap, self._rng = base, cap, rng
+
+    def delay(self, attempt: int) -> float:
+        top = min(self.cap, self.base * (2 ** max(0, attempt)))
+        return float(top / 2 + self._rng() * top / 2)
+
+
+class _Fatal(Exception):
+    def __init__(self, reason: str, long_wait: bool) -> None:
+        super().__init__(reason)
+        self.reason, self.long_wait = reason, long_wait
+
+
+class StreamClient:
+    def __init__(
+        self,
+        *,
+        name: str,
+        url: str,
+        key_id: SecretStr,
+        secret_key: SecretStr,
+        codec: JsonCodec | MsgpackCodec,
+        handler: Handler,
+        channels: tuple[str, ...],
+        pages: Pages | None = None,
+        connect: ConnectFn = connect_websocket,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+        now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+        backoff: Backoff | None = None,
+        limit_backoff_s: float = LIMIT_BACKOFF_S,
+        max_quote_symbols: int | None = None,
+        always: dict[str, set[str]] | None = None,
+    ) -> None:
+        self.feed = require_stream_url(url)  # refuses iex, indicative, the test stream and any other host or path
+        self.name, self.url, self.codec, self.channels = name, url, codec, channels
+        self._key, self._secret = key_id, secret_key
+        self._handler, self._pages = handler, pages
+        self._connect, self._sleep, self._monotonic, self._now = connect, sleep, monotonic, now
+        self._backoff = backoff or Backoff()
+        self._limit_backoff_s = limit_backoff_s
+        self._max_quotes = max_quote_symbols
+        self._always = {c: set(s) for c, s in (always or {}).items()}
+        self._wanted: dict[str, collections.OrderedDict[str, None]] = {c: collections.OrderedDict() for c in channels}
+        self._ws: Socket | None = None
+        self._live = False  # authenticated and every wanted subscription sent
+        self._stop = False
+        self.state = "idle"
+        self.connects = 0
+        self.open_sockets = 0
+        self.max_open_sockets = 0
+        self.last_error: str | None = None
+        self.last_message_at: dt.datetime | None = None
+        self.subscribed: dict[str, list[str]] = {}
+
+    # ---- what is wanted ----
+    def desired(self) -> dict[str, list[str]]:
+        out = {c: sorted(s) for c, s in self._always.items() if s}
+        for c, syms in self._wanted.items():
+            if syms:
+                out[c] = sorted(set(out.get(c, [])) | set(syms))
+        return out
+
+    async def want(self, channel: str, symbols: Iterable[str]) -> list[str]:
+        """Add symbols to a channel (and send the change when connected). Returns symbols evicted to stay under the
+        symbol cap, which are unsubscribed. Touching a symbol again makes it the most recently wanted."""
+        if channel not in self._wanted:
+            raise ValueError(f"channel {channel} is not available on this stream")
+        syms = (
+            [s for s in symbols if s != "*"] if self._max_quotes is not None and channel == "quotes" else list(symbols)
+        )
+        book = self._wanted[channel]
+        new = [s for s in syms if s not in book]
+        for s in syms:
+            book[s] = None
+            book.move_to_end(s)
+        evicted: list[str] = []
+        if self._max_quotes is not None and channel == "quotes":
+            while len(book) > self._max_quotes:
+                old, _ = book.popitem(last=False)
+                evicted.append(old)
+        if self._live and self._ws is not None:
+            if evicted:
+                await self._send_chunks("unsubscribe", {channel: evicted})
+            if new:
+                await self._send_chunks("subscribe", {channel: [s for s in new if s not in evicted]})
+        return evicted
+
+    async def _send_chunks(self, action: str, by_channel: dict[str, list[str]]) -> None:
+        assert self._ws is not None
+        for channel, syms in by_channel.items():
+            for i in range(0, len(syms), SYMBOLS_PER_MESSAGE):
+                await self._ws.send(self.codec.encode({"action": action, channel: syms[i : i + SYMBOLS_PER_MESSAGE]}))
+
+    # ---- the loop ----
+    @property
+    def stopped(self) -> bool:
+        return self._stop
+
+    async def stop(self) -> None:
+        self._stop = True
+        await self._close()
+
+    async def _close(self) -> None:
+        ws, self._ws, self._live = self._ws, None, False
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001, S110 — closing a dead socket must not stop the loop
+                pass
+            finally:
+                self.open_sockets -= 1
+
+    async def run(self) -> None:
+        attempt = 0
+        limit_attempt = 0
+        while not self._stop:
+            started = self._monotonic()
+            long_wait = False
+            try:
+                await self._session()
+                reason = "STREAM_CLOSED"
+            except _Fatal as f:
+                reason, long_wait = f.reason, f.long_wait
+            except asyncio.CancelledError:
+                await self._close()
+                raise
+            except (
+                OSError,
+                websockets.exceptions.WebSocketException,
+                msgpack.exceptions.UnpackException,
+                TimeoutError,
+                ValueError,
+                StreamError,
+            ) as e:
+                reason = getattr(e, "codes", (e.__class__.__name__.upper(),))[0]
+            except Exception as e:  # noqa: BLE001 — an unexpected failure is a reconnect, never a dead stream
+                reason = f"STREAM_INTERNAL_{e.__class__.__name__.upper()}"[:32]
+                page(self._pages, f"md-stream-{self.name}-internal", "STREAM_INTERNAL_ERROR", 4)
+            await self._close()  # the old socket is closed before anything else can happen
+            self._handler.on_down(self.name, str(reason))
+            self.last_error = str(reason)
+            if self.stopped:
+                return
+            if self._monotonic() - started >= STABLE_AFTER_S:
+                attempt = limit_attempt = 0
+            if long_wait:
+                self.state = "blocked"
+                wait = min(LIMIT_BACKOFF_CAP_S, self._limit_backoff_s * (2**limit_attempt))
+                limit_attempt += 1
+            else:
+                self.state = "backoff"
+                wait = self._backoff.delay(attempt)
+                attempt += 1
+            await self._sleep(wait)
+
+    async def _recv(self) -> list[dict[str, Any]]:
+        assert self._ws is not None
+        frame = await asyncio.wait_for(self._ws.recv(), AUTH_TIMEOUT_S)
+        return self.codec.decode(frame)
+
+    async def _session(self) -> None:
+        if self._ws is not None:
+            await self._close()
+        self.state = "connecting"
+        ws = await self._connect(self.url, dict(self.codec.headers))
+        self._ws = ws
+        self.connects += 1
+        self.open_sockets += 1
+        self.max_open_sockets = max(self.max_open_sockets, self.open_sockets)
+        self.state = "authenticating"
+        self._check_errors(await self._recv(), expect="connected")
+        await ws.send(
+            self.codec.encode(
+                {"action": "auth", "key": self._key.get_secret_value(), "secret": self._secret.get_secret_value()}
+            )
+        )
+        self._check_errors(await self._recv(), expect="authenticated")
+        self.state = "subscribing"
+        want = self.desired()
+        await self._send_chunks("subscribe", want)
+        self._live = True
+        self.state = "live"
+        for c in INCIDENT_CODES:  # each incident that can clear by reconnecting is resolved, so the next one pages
+            recovered(self._pages, f"md-stream-{self.name}-{c}", f"STREAM_{c}_CLEARED")
+        self._handler.on_up(self.name)
+        while not self._stop:
+            try:
+                frame = await ws.recv()
+            except websockets.exceptions.ConnectionClosed:
+                return
+            self._on_frame(frame)
+
+    def _check_errors(self, docs: list[dict[str, Any]], expect: str) -> None:
+        ok = False
+        for d in docs:
+            if d.get("T") == "error":
+                self._raise_for_error(d)
+            if d.get("T") == "success" and d.get("msg") == expect:
+                ok = True
+        if not ok:
+            raise StreamError("STREAM_UNEXPECTED_FRAME", f"expected {expect}")
+
+    def _raise_for_error(self, d: dict[str, Any]) -> None:
+        code = d.get("code")
+        if code == 406:
+            page(self._pages, f"md-stream-{self.name}-406", "STREAM_406_CONNECTION_LIMIT", 5)
+            raise _Fatal("STREAM_406", True)  # another holder has the login's connection: wait, never a second one
+        if code == 402:
+            page(self._pages, f"md-stream-{self.name}-402", "STREAM_AUTH_FAILED", 5)
+            raise _Fatal("STREAM_402", True)
+        if code == 409:
+            page(self._pages, f"md-stream-{self.name}-409", "STREAM_NOT_ENTITLED", 5)
+            self._handler.on_entitlement_lost(self.name)
+            raise _Fatal("STREAM_409", True)
+        if code in (410, 412, 413):
+            page(self._pages, f"md-stream-{self.name}-{code}", "STREAM_PROTOCOL_ERROR", 5)
+            raise _Fatal(f"STREAM_{code}", True)
+        raise _Fatal(f"STREAM_{code}", False)
+
+    def _on_frame(self, frame: str | bytes) -> None:
+        recv = self._now()
+        docs = self.codec.decode(frame)
+        data: list[dict[str, Any]] = []
+        for d in docs:
+            t = d.get("T")
+            if t == "error":
+                if d.get("code") == 405:  # over the symbol limit: the subscriptions are unchanged, keep running
+                    page(self._pages, f"md-stream-{self.name}-405", "STREAM_SYMBOL_LIMIT", 4)
+                    continue
+                self._raise_for_error(d)
+            elif t == "subscription":
+                self.subscribed = {k: list(v) for k, v in d.items() if isinstance(v, list)}
+                self._handler.on_subscription(self.name, d)
+            elif t == "success":
+                continue
+            else:
+                data.append(d)
+        if data:
+            self.last_message_at = recv
+            self._handler.on_events(self.name, data, recv)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "connects": self.connects,
+            "open_sockets": self.open_sockets,
+            "last_error": self.last_error,
+            "last_message_at": self.last_message_at.isoformat() if self.last_message_at else None,
+            "quotes_subscribed": len(self.subscribed.get("quotes", [])),
+        }
+
+
+def sip_client(
+    key_id: SecretStr, secret_key: SecretStr, handler: Handler, pages: Pages | None = None, **kw: Any
+) -> StreamClient:
+    """The one SIP stock stream. `statuses` and `lulds` are always subscribed to `*` (halts for every symbol); trades
+    and quotes are added on demand."""
+    return StreamClient(
+        name="sip",
+        url=base_url_for(Environment.LIVE, Host.DATA_STREAM_SIP),
+        key_id=key_id,
+        secret_key=secret_key,
+        codec=JsonCodec(),
+        handler=handler,
+        channels=STOCK_CHANNELS,
+        pages=pages,
+        always={"statuses": {"*"}, "lulds": {"*"}},
+        **kw,
+    )
+
+
+def opra_client(
+    key_id: SecretStr, secret_key: SecretStr, handler: Handler, pages: Pages | None = None, **kw: Any
+) -> StreamClient:
+    """The one OPRA option stream: msgpack, quotes and trades by symbol (never `*` for quotes), 1,000 quote symbols."""
+    return StreamClient(
+        name="opra",
+        url=base_url_for(Environment.LIVE, Host.DATA_STREAM_OPRA),
+        key_id=key_id,
+        secret_key=secret_key,
+        codec=MsgpackCodec(),
+        handler=handler,
+        channels=OPTION_CHANNELS,
+        pages=pages,
+        max_quote_symbols=OPRA_MAX_QUOTE_SYMBOLS - 50,
+        **kw,
+    )
+
+
+__all__ = ["OPTION_FEED", "STOCK_FEED", "Backoff", "StreamClient", "opra_client", "sip_client"]

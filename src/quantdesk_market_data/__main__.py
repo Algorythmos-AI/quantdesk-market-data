@@ -1,0 +1,150 @@
+"""Entry points.
+
+python -m quantdesk_market_data serve      the service: streams, REST, HTTP API, tape (the container's command)
+python -m quantdesk_market_data probe      the entitlement probe job (06:30 NY): REST only, never a stream
+python -m quantdesk_market_data archive    the tape archive job (17:00 NY): seal due sessions, upload, verify
+python -m quantdesk_market_data healthcheck   the image HEALTHCHECK: GET /health on this container
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+
+from quantdesk_core.alerts import Alerts, Pager
+from quantdesk_core.config import SECRETS_DIR
+from quantdesk_core.errors import FailClosedError
+
+from quantdesk_market_data import logs
+from quantdesk_market_data.archive import bucket_of, upload_all
+from quantdesk_market_data.budget import RateBudget
+from quantdesk_market_data.entitlement import EntitlementGate
+from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
+from quantdesk_market_data.r2 import R2
+from quantdesk_market_data.rest import DataRest, DataSecrets
+from quantdesk_market_data.settings import Settings
+from quantdesk_market_data.tape import TapeRecorder, atomic_write
+
+
+def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
+    try:
+        return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
+    except FailClosedError:
+        return None  # no ntfy topic: the service still runs, and says so in its health and logs
+
+
+async def _serve(settings: Settings, secrets_dir: Path) -> int:
+    import uvicorn
+
+    from quantdesk_market_data.api import make_app
+    from quantdesk_market_data.service import build
+
+    log = logs.setup()
+    pages: Pages | None = _pager(settings, secrets_dir)
+    if pages is None:
+        log.warning("no pager: pages cannot be sent")
+    svc = build(settings, secrets_dir, pages)
+    await svc.start()
+    server = uvicorn.Server(uvicorn.Config(make_app(svc), host=settings.host, port=settings.port, log_config=None))
+    try:
+        await server.serve()
+    finally:
+        await svc.stop()
+    return 0
+
+
+async def _probe(settings: Settings, secrets_dir: Path) -> int:
+    log = logs.setup()
+    pages = _pager(settings, secrets_dir)
+    secrets = DataSecrets.load(secrets_dir)
+    rest = DataRest(
+        secrets.qd_data_key_id,
+        secrets.qd_data_secret_key,
+        RateBudget(settings.budget_per_min, pages=pages),
+        pages=pages,
+    )
+    gate = EntitlementGate(rest, pages)
+    try:
+        ok = await gate.probe()
+    finally:
+        await rest.aclose()
+    doc = gate.as_json()
+    out = settings.data_dir / "entitlement"
+    out.mkdir(parents=True, exist_ok=True)
+    atomic_write(out / f"{dt.datetime.now(dt.UTC):%Y-%m-%d}.json", (json.dumps(doc, indent=2) + "\n").encode())
+    log.info("entitlement probe", extra={"ok": ok})
+    if ok:
+        recovered(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED")
+    else:
+        page(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED", 5)
+    time.sleep(2 if pages is not None else 0)  # let the pager's thread send before the process exits
+    return 0 if ok else 1
+
+
+def _archive(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
+    import os
+
+    log = logs.setup()
+    pages = _pager(settings, secrets_dir)
+    rec = TapeRecorder(settings.tape_root, pages=pages)
+    rec.seal_due(dt.datetime.now(dt.UTC), grace_s=120.0)
+    try:
+        bucket = bucket_of({"QD_MD_TAPE_BUCKET": settings.tape_bucket or os.environ.get("QD_MD_TAPE_BUCKET", "")})
+        s = store or R2.from_secrets(secrets_dir)
+    except (ValueError, FailClosedError):
+        page(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED", 4)
+        log.error("archive not configured")
+        time.sleep(2 if pages is not None else 0)
+        return 2
+    recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
+    results = upload_all(settings.tape_root, s, bucket, time.monotonic() + 20 * 60)  # type: ignore[arg-type]
+    bad = [r for r in results if not r["verified"]]
+    log.info("archive", extra={"sessions": len(results), "failed": len(bad)})
+    if bad:
+        page(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED", 4)
+    else:
+        recovered(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED")
+    time.sleep(2 if pages is not None else 0)
+    return 1 if bad else 0
+
+
+def _healthcheck(settings: Settings) -> int:
+    """Liveness only: /health answered, 200 or 503. A 503 means a stream or the entitlement is down, which the service
+    reports by page and in /health; restarting it would skip the 406 backoff and could make that worse."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{settings.port}/health", timeout=4) as r:
+            return 0 if r.status in (200, 503) else 1
+    except urllib.error.HTTPError as e:
+        return 0 if e.code == 503 else 1
+    except Exception:  # noqa: BLE001 — no answer at all is an unhealthy container
+        return 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="quantdesk-market-data")
+    ap.add_argument("command", choices=("serve", "probe", "archive", "healthcheck"))
+    args = ap.parse_args(argv)
+    settings = Settings.from_env()
+    if args.command == "healthcheck":
+        return _healthcheck(settings)
+    try:
+        if args.command == "serve":
+            return asyncio.run(_serve(settings, SECRETS_DIR))
+        if args.command == "probe":
+            return asyncio.run(_probe(settings, SECRETS_DIR))
+        return _archive(settings, SECRETS_DIR)
+    except FailClosedError as e:
+        logs.setup().error("refused", extra={"codes": ",".join(e.codes)})
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
