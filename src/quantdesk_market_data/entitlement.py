@@ -45,11 +45,23 @@ class EntitlementGate:
     sip: ProbeResult | None = None
     opra: ProbeResult | None = None
     _lost: bool = field(default=False, repr=False)
+    page_hold: dt.timedelta = dt.timedelta(minutes=10)
+    _page_lost_until: dt.datetime | None = field(default=None, repr=False)
+
+    @property
+    def page_lost_active(self) -> bool:
+        """A priority-5 page was lost within the hold: the owner cannot be told, so nothing is served. A new loss
+        restarts the hold; with none, the gate may reopen once the hold has passed and the probes answer 200."""
+        return self._page_lost_until is not None and self.now() < self._page_lost_until
+
+    def page_lost(self) -> None:
+        self._page_lost_until = self.now() + self.page_hold
 
     @property
     def ok(self) -> bool:
         return (
             not self._lost
+            and not self.page_lost_active
             and self.sip is not None
             and self.opra is not None
             and self.sip.status == 200
@@ -82,12 +94,17 @@ class EntitlementGate:
         return self.ok
 
     def require(self) -> None:
+        if self.page_lost_active:
+            raise EntitlementError(
+                "PAGE_LOST", "a priority-5 page was lost: nothing is served until the owner can be told"
+            )
         if not self.ok:
             raise EntitlementError("ENTITLEMENT_NOT_VERIFIED", "SIP and OPRA have not both answered 200")
 
     def as_json(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
+            "page_lost": self.page_lost_active,
             "sip": self.sip.as_json() if self.sip else None,
             "opra": self.opra.as_json() if self.opra else None,
         }

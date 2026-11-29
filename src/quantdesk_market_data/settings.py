@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from quantdesk_market_data import API_KEY_ID
 from quantdesk_market_data.budget import DEFAULT_PER_MINUTE, FLOOR_PER_MINUTE
 
 
@@ -21,7 +22,7 @@ class Settings:
     contracts_url: str | None = None
     assets_url: str | None = None
     api_url: str = "http://api:8000"
-    api_key_id: str = "market-data-1"
+    api_key_id: str = API_KEY_ID
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
@@ -62,7 +63,7 @@ class Settings:
             contracts_url=e.get("QD_MD_CONTRACTS_URL") or None,
             assets_url=e.get("QD_MD_ASSETS_URL") or None,
             api_url=e.get("QD_API_URL", "http://api:8000"),
-            api_key_id=e.get("QD_API_KEY_ID", "market-data-1"),
+            api_key_id=e.get("QD_API_KEY_ID", API_KEY_ID),
             proxy_url=e.get("QD_PROXY_URL") or None,
             calendar_internal_hosts=tuple(
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h

@@ -6,3 +6,8 @@ to the trading host's order routes and holds no trading credential of its own.
 """
 
 __version__ = "0.1.0"
+
+# The one name this service goes by: the `service` field of its health document, the api's scopes and
+# `expected_services`, and the stem of its api key id (`market-data-1`).
+SERVICE_NAME = "market-data"
+API_KEY_ID = f"{SERVICE_NAME}-1"

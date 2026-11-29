@@ -11,7 +11,7 @@ is published on the host). No authentication: reachability is the control. Every
 2. **Never read "not halted" from silence.** `halt.state` is `halted`, `trading` or `unknown`. `unknown` means the
    service cannot prove the symbol is trading (no coverage yet, a reconnect, or no evidence). Do not enter and do not
    exit into `unknown` or `halted` (plan section 4: nothing exits into a halt; on resumption, collared limits).
-3. **A 503 means serve nothing.** The service refuses every data route (`/quote`, `/option/quote`, `/bars`,
+3. **A 503 means serve nothing.** (`PAGE_LOST` is one reason: a priority-5 page was lost, so the owner cannot be told; the gate stays closed for 10 minutes after the last loss and reopens only if the probes answer 200.) The service refuses every data route (`/quote`, `/option/quote`, `/bars`,
    `/halt`, `/calendar`) until SIP and OPRA have both answered 200 (`/entitlement`). Entitlement lost (a 403 anywhere,
    a stream 409) closes it again at once. Execution disarms on lost entitlement.
 4. **Quality codes are reasons, not warnings.** Any code in `quality.codes` means "not fit to trade on".

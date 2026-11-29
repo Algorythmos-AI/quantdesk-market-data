@@ -12,6 +12,7 @@ import pytest
 from pydantic import SecretStr
 from quantdesk_core.publish import verify
 
+from quantdesk_market_data import API_KEY_ID, SERVICE_NAME
 from quantdesk_market_data.heartbeat import HealthPublisher, check_api_url
 from tests.helpers import make_service
 
@@ -28,7 +29,7 @@ def publisher(
         return handler(r)
 
     c = httpx.AsyncClient(transport=httpx.MockTransport(h))
-    return HealthPublisher("http://api:8000", "market-data-1", KEY, client=c, clock=lambda: now), seen
+    return HealthPublisher("http://api:8000", API_KEY_ID, KEY, client=c, clock=lambda: now), seen
 
 
 async def test_the_health_document_is_posted_signed_to_ingest_health(tmp_path: Path) -> None:
@@ -37,11 +38,8 @@ async def test_the_health_document_is_posted_signed_to_ingest_health(tmp_path: P
     assert await pub.send(svc.health())
     r = seen[0]
     assert str(r.url) == "http://api:8000/ingest/health"
-    assert verify(r.content, dict(r.headers), {"market-data-1": KEY}, now=1_800_000_000.0) == "market-data-1"
-    assert (
-        json.loads(r.content)["schema"] == "quantdesk/health@1"
-        and json.loads(r.content)["service"] == "quantdesk-market-data"
-    )
+    assert verify(r.content, dict(r.headers), {API_KEY_ID: KEY}, now=1_800_000_000.0) == API_KEY_ID
+    assert json.loads(r.content)["schema"] == "quantdesk/health@1" and json.loads(r.content)["service"] == SERVICE_NAME
 
 
 async def test_each_send_has_its_own_second_so_the_api_never_sees_a_replay(tmp_path: Path) -> None:
@@ -95,7 +93,7 @@ async def test_a_hung_api_is_cut_off_and_the_service_start_does_not_wait_for_it(
         return httpx.Response(200)
 
     c = httpx.AsyncClient(transport=httpx.MockTransport(hang))
-    svc.heartbeat = HealthPublisher("http://api:8000", "market-data-1", KEY, client=c)
+    svc.heartbeat = HealthPublisher("http://api:8000", API_KEY_ID, KEY, client=c)
     await asyncio.wait_for(svc.start(), 5)  # start returns while the heartbeat hangs in its own task
     await asyncio.wait_for(started.wait(), 5)
     assert await svc.stock_quote("AAPL")  # the data path answers meanwhile

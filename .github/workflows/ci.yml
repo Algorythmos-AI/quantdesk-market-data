@@ -54,6 +54,8 @@ jobs:
         run: make contracts VENV=.venv
       - name: No test doubles in shipped source
         run: make doubles VENV=.venv
+      - name: No local paths in the requirements files
+        run: make lockpaths VENV=.venv
       - name: jobs.yaml
         run: make jobs VENV=.venv
 

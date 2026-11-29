@@ -23,10 +23,11 @@ from quantdesk_core.config import internal_label
 from quantdesk_core.ids import canonical_json
 from quantdesk_core.publish import KEY_ID_RE, signed_headers
 
+from quantdesk_market_data import API_KEY_ID  # noqa: F401 (the default key id lives next to the service name)
+
 log = logging.getLogger("qd")
 INTERVAL_S: Final = 60.0
 TIMEOUT_S: Final = 3.0
-DEFAULT_KEY_ID: Final = "market-data-1"
 
 
 def check_api_url(url: str) -> str:

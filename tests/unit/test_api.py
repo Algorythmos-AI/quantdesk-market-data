@@ -10,6 +10,7 @@ import httpx
 import pytest
 from quantdesk_core.contracts import errors as contract_errors
 
+from quantdesk_market_data import SERVICE_NAME
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.halts import HaltBook
 from quantdesk_market_data.service import Service
@@ -208,7 +209,7 @@ async def test_health_validates_against_the_vendored_health_contract(served: tup
     _, c = served
     doc: Any = (await c.get("/health")).json()
     assert contract_errors("health", doc) == []
-    assert doc["service"] == "quantdesk-market-data" and doc["schema"] == "quantdesk/health@1"
+    assert doc["service"] == SERVICE_NAME and doc["schema"] == "quantdesk/health@1"
     assert len(doc["contracts_sha256"]) == 64
     names = {k["name"]: k["status"] for k in doc["checks"]}
     assert names["entitlement"] == "ok" and names["calendar"] == "degraded"  # no calendar loaded: degraded, not down

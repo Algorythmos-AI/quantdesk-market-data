@@ -25,7 +25,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_core.ids import parse_intent_id
 from quantdesk_core.publish import PublishSecrets
 
-from quantdesk_market_data import __version__
+from quantdesk_market_data import SERVICE_NAME, __version__
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.calendar_source import CalendarStore
 from quantdesk_market_data.corpactions import SplitFactors, factor_series, suspect_split
@@ -36,7 +36,7 @@ from quantdesk_market_data.halts import HaltBook, HaltView
 from quantdesk_market_data.heartbeat import HealthPublisher
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
-from quantdesk_market_data.pages import Pages
+from quantdesk_market_data.pages import DatedPages, Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
 from quantdesk_market_data.relay import AssetsUnavailable, ContractsUnavailable, Relay, clock_url_of
 from quantdesk_market_data.rest import DataRest, DataSecrets
@@ -75,7 +75,6 @@ def _rfc3339(v: str) -> str:
         return dt.datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-SERVICE_NAME: Final = "quantdesk-market-data"
 TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60}
 ADJUSTMENTS: Final = ("raw", "split", "asof")
 
@@ -124,6 +123,7 @@ class Service:
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
             asyncio.create_task(self._tape_loop(), name="tape"),
+            asyncio.create_task(self._pager_loop(), name="pager"),
         ]
         if self.heartbeat is not None:  # its own task, so a slow or dead api never waits on, or holds up, the data path
             self._tasks.append(asyncio.create_task(self.heartbeat.run(self.health), name="heartbeat"))
@@ -158,6 +158,16 @@ class Service:
     def _failed(loop: str, e: Exception) -> None:
         """One bad iteration is logged (the class name only) and the loop goes on: a dead loop is a frozen service."""
         log.error("background loop iteration failed", extra={"loop": loop, "exc": e.__class__.__name__})
+
+    async def _pager_loop(self) -> None:
+        """Every 5 s, ask the pager whether a priority-5 page was lost; the gate closes if so (DatedPages.on_lost)."""
+        check = getattr(self._pages, "check", None)
+        while check is not None:
+            await asyncio.sleep(5.0)
+            try:
+                check()
+            except Exception as e:  # noqa: BLE001
+                self._failed("pager", e)
 
     async def _entitlement_loop(self) -> None:
         while True:
@@ -601,7 +611,8 @@ class Service:
         def add(name: str, status: str, code: str | None) -> None:
             checks.append({"name": name, "status": status, "code": code, "observed_at": ts})
 
-        add("entitlement", "ok" if self.gate.ok else "down", None if self.gate.ok else "ENTITLEMENT_NOT_VERIFIED")
+        why = "PAGE_LOST" if self.gate.page_lost_active else "ENTITLEMENT_NOT_VERIFIED"
+        add("entitlement", "ok" if self.gate.ok else "down", None if self.gate.ok else why)
         for c in (self.sip, self.opra):
             if c is not None:
                 up = self.state.up.get(c.name, False)
@@ -668,6 +679,8 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     )
     gate = EntitlementGate(rest, pages)
     holder["gate"] = gate
+    if isinstance(pages, DatedPages):
+        pages.on_lost = gate.page_lost  # a lost priority-5 page closes the gate: nothing is served
     recorder = TapeRecorder(settings.tape_root, pages=pages)
     state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
     sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)

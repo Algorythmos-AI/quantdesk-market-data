@@ -5,9 +5,9 @@ PY := $(BIN)/python
 IMAGE ?= quantdesk-market-data:local
 CORE_SHA := $(shell cat CORE_SHA)
 
-.PHONY: ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
+.PHONY: lockpaths ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
 
-ci: lint typecheck test contracts doubles jobs
+ci: lint typecheck test contracts doubles jobs lockpaths
 
 # Dependencies: the hash-locked set, then quantdesk-core at the pinned commit (git dependencies cannot carry hashes).
 # Locally the core clone must be checked out at CORE_SHA; CI installs from the repository at that commit.
@@ -41,6 +41,9 @@ contracts-write:
 
 doubles:
 	$(PY) scripts/check_no_test_doubles.py src/quantdesk_market_data
+
+lockpaths:
+	$(PY) scripts/check_requirements_paths.py .
 
 jobs:
 	$(PY) scripts/check_jobs.py jobs.yaml
