@@ -6,7 +6,7 @@
 #   container command           python -m quantdesk_market_data serve      (the compose service)
 #   scheduled jobs              docker compose run --rm job probe | archive   (arguments after the service)
 
-FROM python:3.12-slim AS build
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 WORKDIR /src
 COPY requirements-build.txt ./
 RUN pip install --no-cache-dir --require-hashes -r requirements-build.txt
@@ -17,7 +17,9 @@ COPY src ./src
 COPY contracts ./contracts
 RUN pip wheel --no-cache-dir --no-deps --no-build-isolation -w /wheels .
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+# Security updates for the final image (Trivy gate: libzstd1 CVE-2026-124851).
+RUN apt-get update && apt-get -y --no-install-recommends upgrade && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TZ=UTC
 COPY requirements.txt /tmp/requirements.txt
 COPY --from=build /wheels /tmp/wheels
