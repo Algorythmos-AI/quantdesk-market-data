@@ -20,6 +20,8 @@ class Settings:
     calendar_url: str | None = None
     contracts_url: str | None = None
     assets_url: str | None = None
+    api_url: str = "http://api:8000"
+    api_key_id: str = "market-data-1"
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
@@ -59,6 +61,8 @@ class Settings:
             calendar_url=e.get("QD_MD_CALENDAR_URL") or None,
             contracts_url=e.get("QD_MD_CONTRACTS_URL") or None,
             assets_url=e.get("QD_MD_ASSETS_URL") or None,
+            api_url=e.get("QD_API_URL", "http://api:8000"),
+            api_key_id=e.get("QD_API_KEY_ID", "market-data-1"),
             proxy_url=e.get("QD_PROXY_URL") or None,
             calendar_internal_hosts=tuple(
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h

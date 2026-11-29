@@ -21,7 +21,9 @@ from typing import Any, Final
 from quantdesk_core.clock import ET, CalendarError
 from quantdesk_core.contracts import ContractError, assert_lock, contracts_dir
 from quantdesk_core.contracts import validate as validate_contract
+from quantdesk_core.errors import FailClosedError
 from quantdesk_core.ids import parse_intent_id
+from quantdesk_core.publish import PublishSecrets
 
 from quantdesk_market_data import __version__
 from quantdesk_market_data.budget import RateBudget
@@ -31,6 +33,7 @@ from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import QuoteNotFound
 from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED
 from quantdesk_market_data.halts import HaltBook, HaltView
+from quantdesk_market_data.heartbeat import HealthPublisher
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
 from quantdesk_market_data.pages import Pages
@@ -96,6 +99,7 @@ class Service:
         opra: StreamClient | None,
         contracts_sha256: str | None,
         relay: Relay | None = None,
+        heartbeat: HealthPublisher | None = None,
         pages: Pages | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
@@ -104,6 +108,7 @@ class Service:
         self.sip, self.opra = sip, opra
         self.contracts_sha256 = contracts_sha256
         self.relay = relay
+        self.heartbeat = heartbeat
         self._pages, self._now = pages, now
         self._tasks: list[asyncio.Task[None]] = []
         self._streams_started = False
@@ -120,6 +125,8 @@ class Service:
             asyncio.create_task(self._calendar_loop(), name="calendar"),
             asyncio.create_task(self._tape_loop(), name="tape"),
         ]
+        if self.heartbeat is not None:  # its own task, so a slow or dead api never waits on, or holds up, the data path
+            self._tasks.append(asyncio.create_task(self.heartbeat.run(self.health), name="heartbeat"))
         self._ensure_streams()
 
     def _ensure_streams(self) -> None:
@@ -144,6 +151,8 @@ class Service:
         await self.calendar.aclose()
         if self.relay is not None:
             await self.relay.aclose()
+        if self.heartbeat is not None:
+            await self.heartbeat.aclose()
 
     @staticmethod
     def _failed(loop: str, e: Exception) -> None:
@@ -666,6 +675,13 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     calendar = CalendarStore(
         settings.calendar_cache, settings.calendar_url, internal_hosts=settings.calendar_internal_hosts
     )
+    heartbeat: HealthPublisher | None = None
+    try:
+        heartbeat = HealthPublisher(
+            settings.api_url, settings.api_key_id, PublishSecrets.load(secrets_dir).qd_publish_key
+        )
+    except (FailClosedError, ValueError):
+        log.error("no health heartbeat: qd_publish_key or QD_API_URL is unusable")  # the api will show us as down
     return Service(
         settings=settings,
         rest=rest,
@@ -677,6 +693,7 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
         sip=sip,
         opra=opra,
         contracts_sha256=digest,
+        heartbeat=heartbeat,
         relay=Relay(
             settings.contracts_url,
             clock_url_of(settings.calendar_url),
