@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
+import re
 from pathlib import Path
 from typing import Any
 
 import httpx
 from pydantic import SecretStr
 from quantdesk_core.alerts import Alerts
+from quantdesk_core.telegram import TelegramTarget
 
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.pages import DatedPages, page, recovered
@@ -33,20 +36,23 @@ AUTHED = [{"T": "success", "msg": "authenticated"}]
 E406 = [{"T": "error", "code": 406, "msg": "connection limit exceeded"}]
 
 
-class Ntfy:
-    """ntfy.sh as a transport double: every delivered page body."""
+TARGET = TelegramTarget.of(SecretStr("4242:fake-token-for-tests-only_x"), "-1007")  # test values
+
+
+class Phone:
+    """The Telegram Bot API as a transport double: the text of every delivered page, without core's
+    `QuantDesk <PRIORITY>: ` prefix (what this service wrote)."""
 
     def __init__(self, tmp_path: Path, day: dt.date = dt.date(2026, 11, 30)) -> None:
         self.bodies: list[str] = []
         self.day = day
 
         def handle(r: httpx.Request) -> httpx.Response:
-            self.bodies.append(r.content.decode())
-            return httpx.Response(200)
+            text = json.loads(r.content)["text"]
+            self.bodies.append(re.sub(r"^QuantDesk [A-Z]+(: )?", "", text))
+            return httpx.Response(200, json={"ok": True})
 
-        self.alerts = Alerts(
-            tmp_path / "alerts", SecretStr("topic"), client=httpx.Client(transport=httpx.MockTransport(handle))
-        )
+        self.alerts = Alerts(tmp_path / "alerts", TARGET, transport=httpx.MockTransport(handle))
         self.pages = DatedPages(self.alerts, today=lambda: self.day)
 
 
@@ -55,14 +61,14 @@ def test_without_a_resolve_core_sends_a_key_only_once() -> None:
     import tempfile
 
     with tempfile.TemporaryDirectory() as d:
-        n = Ntfy(Path(d))
+        n = Phone(Path(d))
         page(n.pages, "md-x", "SOME_INCIDENT")
         page(n.pages, "md-x", "SOME_INCIDENT")
         assert len(n.bodies) == 1
 
 
 def test_every_429_pages_because_each_halving_has_its_own_key(tmp_path: Path) -> None:
-    n = Ntfy(tmp_path)
+    n = Phone(tmp_path)
     b = RateBudget(1000, monotonic=Clock(), pages=n.pages)
     b.on_429()
     b.on_429()
@@ -71,7 +77,7 @@ def test_every_429_pages_because_each_halving_has_its_own_key(tmp_path: Path) ->
 
 
 def test_a_new_day_pages_again_for_the_same_incident(tmp_path: Path) -> None:
-    n = Ntfy(tmp_path)
+    n = Phone(tmp_path)
     page(n.pages, "md-entitlement", "ENTITLEMENT_LOST", 5)
     page(n.pages, "md-entitlement", "ENTITLEMENT_LOST", 5)
     assert len(n.bodies) == 1
@@ -81,7 +87,7 @@ def test_a_new_day_pages_again_for_the_same_incident(tmp_path: Path) -> None:
 
 
 def test_a_resolved_incident_pages_again_the_same_day(tmp_path: Path) -> None:
-    n = Ntfy(tmp_path)
+    n = Phone(tmp_path)
     page(n.pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED", 5)
     recovered(n.pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED")
     page(n.pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED", 5)
@@ -89,7 +95,7 @@ def test_a_resolved_incident_pages_again_the_same_day(tmp_path: Path) -> None:
 
 
 async def test_a_second_406_pages_after_the_stream_came_back_in_between(tmp_path: Path) -> None:
-    n = Ntfy(tmp_path)
+    n = Phone(tmp_path)
     socks = [
         FakeSocket([CONNECTED, AUTHED, E406]),
         FakeSocket([CONNECTED, AUTHED, [], "close"]),  # live for a moment, then closed
@@ -130,7 +136,7 @@ async def test_a_401_page_is_resolved_by_the_next_good_answer() -> None:
 
 
 def test_no_page_text_is_ever_anything_but_a_code(tmp_path: Path) -> None:
-    n = Ntfy(tmp_path)
+    n = Phone(tmp_path)
     for k, c in (("a", "REST_429_BUDGET_HALVED"), ("b", "STREAM_406_CONNECTION_LIMIT"), ("c", "TAPE_DISK_LOW")):
         page(n.pages, k, c)
     assert all(b == b.lower() and "$" not in b for b in n.bodies)
