@@ -85,7 +85,7 @@ Stock bars from the SIP feed, all pages.
 ```
 
 `quality.codes`: `SPLIT_SUSPECT` (a daily jump that looks like an unrecorded split, with no volume surge to explain it)
-and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session). `notes` explains skipped checks
+and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session) and `BARS_GAP_UNCHECKED` (intraday: the gap check could not run because no calendar covers the bars; `quality.ok` is false). `notes` explains skipped checks
 (`GAP_CHECK_SKIPPED_NO_CALENDAR`). Alpaca writes no bar for a minute with no trade, so single missing bars are normal.
 
 ## Routes added for the options clone
@@ -128,7 +128,12 @@ Where a shape differs from `quantdesk-options-clone/.../marketdata.py`, it is sa
   records a body from this route.
 - `GET /bars?symbols=A,B&timeframe=&start=&end=&adjustment=raw|split`: the clone's multi-symbol form,
   `{"bars": {SYM: [...]}, "next_page_token": null, "feed", "adjustment", "quality"}` (every page is read here, so the
-  token is always null; `adjustment` defaults to `raw`). The single-symbol form above is unchanged.
+  token is always null; `adjustment` defaults to `raw`). The single-symbol form above is unchanged. **Quality is now
+  checked per symbol with the single form's rules** (`SPLIT_SUSPECT` for `1Day`; `BARS_GAP` and `BARS_GAP_UNCHECKED`
+  for intraday): `quality` is `{"ok", "codes", "symbols": {SYM: {"ok", "codes"}}}`, where the top-level `ok` is false
+  if any symbol fails and `codes` is the union. When the gap check could not run (no calendar, or a day outside it)
+  every symbol with bars carries `BARS_GAP_UNCHECKED`. `notes` lists skipped checks. `symbols` and `notes` are new
+  keys; `ok` and `codes` keep their meaning, but `ok` is now false in cases it used to be true.
 - Extra fields on existing answers, for the clone: `/quote` and `/option/quote` add `bp`, `ap`, `t`; `/option/quote`
   adds `snapshots: {OCC: {latestQuote: {bp, ap, bs, as, t, c}}}` (latest quote only, no greeks: use the chain for
   those); `/halt` adds `halted` (true for halted **and** unknown), `halted_at` (while halted) and `resumed_at` (while

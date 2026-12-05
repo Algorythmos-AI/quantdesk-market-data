@@ -239,6 +239,35 @@ async def test_bars_with_symbols_is_the_clones_shape(tmp_path: Path) -> None:
     assert (await r.c.get("/bars?symbols=A&timeframe=1Day&start=a&end=b&adjustment=all")).status_code == 400
 
 
+async def test_multi_symbol_bars_are_gap_checked_per_symbol(tmp_path: Path) -> None:
+    def minute(h: int, m: int) -> dict[str, object]:
+        return {"t": f"2026-11-30T{h}:{m:02d}:00Z", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1, "n": 1, "vw": 1}
+
+    full = [minute(14, 30 + i) for i in range(30)]
+    holey = [minute(14, 30)] + [minute(14, 40 + i) for i in range(20)]  # 9 consecutive minutes missing
+    r = await rig(tmp_path)
+    inner = r.svc.rest._client
+
+    def handler(q: httpx.Request) -> httpx.Response:
+        if q.url.path == "/v2/stocks/bars":
+            return httpx.Response(200, json={"bars": {"AAA": full, "BBB": holey}, "next_page_token": None})
+        return httpx.Response(404)
+
+    r.svc.rest._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    url = "/bars?symbols=AAA,BBB&timeframe=1Min&start=2026-11-30T14:30:00Z&end=2026-11-30T15:30:00Z"
+    d = (await r.c.get(url)).json()
+    assert d["quality"]["symbols"] == {"AAA": {"ok": True, "codes": []}, "BBB": {"ok": False, "codes": ["BARS_GAP"]}}
+    assert d["quality"]["ok"] is False and d["quality"]["codes"] == ["BARS_GAP"]
+    from quantdesk_core.clock import Calendar
+
+    r.svc.calendar.calendar = Calendar([], dt.date(2026, 1, 1), dt.date(2026, 6, 1))  # no coverage of the day
+    unchecked = await r.svc.bars_multi("AAA,BBB", "1Min", "2026-11-30T14:30:00Z", "2026-11-30T15:30:00Z")
+    assert unchecked["quality"]["ok"] is False
+    assert all(v["codes"] == ["BARS_GAP_UNCHECKED"] for v in unchecked["quality"]["symbols"].values())
+    assert "GAP_CHECK_SKIPPED_DAY_NOT_COVERED" in unchecked["notes"]
+    r.svc.rest._client = inner
+
+
 async def test_quote_halt_option_quote_and_calendar_carry_the_clones_fields(tmp_path: Path) -> None:
     store = rows()
     cal_mock = MockData(lambda q: httpx.Response(200, json=store))
