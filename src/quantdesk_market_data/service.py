@@ -567,13 +567,26 @@ class Service:
         if timeframe != "1Day" and timeframe not in TIMEFRAME_STEP:
             raise ValueError("timeframe is 1Min, 5Min, 15Min, 30Min, 1Hour or 1Day")
         bars = await self.rest.stock_bars(syms, timeframe, start, end, adjustment, STOCK_FEED)
-        codes = ["SPLIT_SUSPECT"] if timeframe == "1Day" and any(suspect_split(b) for b in bars.values()) else []
+        per: dict[str, dict[str, Any]] = {}
+        notes: list[str] = []
+        for sym in syms:
+            rows = bars.get(sym, [])
+            c: list[str] = []
+            if timeframe == "1Day":
+                if suspect_split(rows):
+                    c.append("SPLIT_SUSPECT")
+            else:
+                c += self._gap_codes(rows, TIMEFRAME_STEP[timeframe], notes)
+            q = QualityResult.of(c)
+            per[sym] = {"ok": q.ok, "codes": list(q.codes)}
+        codes = list(dict.fromkeys(c for v in per.values() for c in v["codes"]))
         return {
             "bars": bars,
             "next_page_token": None,
             "feed": STOCK_FEED,
             "adjustment": adjustment,
-            "quality": {"ok": not codes, "codes": codes},
+            "quality": {"ok": not codes, "codes": codes, "symbols": per},
+            "notes": list(dict.fromkeys(notes)),
             "served_at": _iso(self._now()),
         }
 
