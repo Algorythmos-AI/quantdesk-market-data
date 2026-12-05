@@ -85,7 +85,7 @@ Stock bars from the SIP feed, all pages.
 ```
 
 `quality.codes`: `SPLIT_SUSPECT` (a daily jump that looks like an unrecorded split, with no volume surge to explain it)
-and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session). `notes` explains skipped checks
+and `BARS_GAP` (intraday: more than five consecutive bars missing inside a session) and `BARS_GAP_UNCHECKED` (intraday: the gap check could not run because no calendar covers the bars; `quality.ok` is false). `notes` explains skipped checks
 (`GAP_CHECK_SKIPPED_NO_CALENDAR`). Alpaca writes no bar for a minute with no trade, so single missing bars are normal.
 
 ## Routes added for the options clone

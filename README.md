@@ -63,6 +63,10 @@ near-the-money option contracts each, read from the OPRA chain on the data host)
 fixed 04:00-20:00 New York window on every date (no weekday guess), and each session folder written meanwhile has
 `"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar.
 
+So no data route serves while the calendar is absent. An intraday `/bars` answer whose gap check could not run (no calendar, or
+the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, which only matters between a calendar arriving
+and the first full gap check.
+
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
 `QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.

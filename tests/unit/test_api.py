@@ -140,6 +140,27 @@ async def test_bars_shape_and_split_check(served: tuple[Service, httpx.AsyncClie
     assert bad.status_code == 400 and bad.json()["error"]["codes"] == ["BAD_REQUEST"]
 
 
+async def test_intraday_bars_whose_gap_check_could_not_run_are_not_clean(
+    served: tuple[Service, httpx.AsyncClient],
+) -> None:
+    svc, _ = served
+    args = ("AMD", "1Min", "2026-11-30", "2026-11-30")
+    d = await svc.bars(*args)  # a loaded calendar covering the day: the check ran
+    assert "BARS_GAP_UNCHECKED" not in d["quality"]["codes"]
+    real = svc.calendar.calendar
+    assert real is not None
+    svc.calendar.calendar = None  # the gap check alone (the route gate refuses before this is reachable)
+    notes: list[str] = []
+    assert svc._gap_codes(d["bars"], 1, notes) == ["BARS_GAP_UNCHECKED"]
+    assert notes == ["GAP_CHECK_SKIPPED_NO_CALENDAR"]
+    from quantdesk_core.clock import Calendar
+
+    svc.calendar.calendar = Calendar([], dt.date(2026, 1, 1), dt.date(2026, 6, 1))  # does not cover the bars' day
+    d = await svc.bars(*args)
+    assert d["quality"]["ok"] is False and "BARS_GAP_UNCHECKED" in d["quality"]["codes"]
+    assert "GAP_CHECK_SKIPPED_DAY_NOT_COVERED" in d["notes"]
+
+
 async def test_budget_entitlement_and_health_need_no_entitlement_and_have_their_shapes(tmp_path: Path) -> None:
     svc, _, _ = make_service(tmp_path, data_handler(sip_status=403))
     await svc.gate.probe()

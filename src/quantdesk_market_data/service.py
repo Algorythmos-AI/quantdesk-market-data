@@ -620,7 +620,7 @@ class Service:
         cal = self.calendar.calendar
         if cal is None or not bars:
             notes.append("GAP_CHECK_SKIPPED_NO_CALENDAR" if cal is None else "GAP_CHECK_SKIPPED_NO_BARS")
-            return []
+            return ["BARS_GAP_UNCHECKED"] if cal is None else []  # unchecked is not clean
         step = dt.timedelta(minutes=step_min)
         starts = [dt.datetime.fromisoformat(str(b["t"]).replace("Z", "+00:00")) for b in bars]
         codes: list[str] = []
@@ -629,6 +629,8 @@ class Service:
                 sess = cal.session_for(day)
             except CalendarError:
                 notes.append("GAP_CHECK_SKIPPED_DAY_NOT_COVERED")
+                if "BARS_GAP_UNCHECKED" not in codes:
+                    codes.append("BARS_GAP_UNCHECKED")
                 continue
             if sess is None:
                 continue
