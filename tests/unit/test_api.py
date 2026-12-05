@@ -212,8 +212,8 @@ async def test_health_validates_against_the_vendored_health_contract(served: tup
     assert doc["service"] == SERVICE_NAME and doc["schema"] == "quantdesk/health@1"
     assert len(doc["contracts_sha256"]) == 64
     names = {k["name"]: k["status"] for k in doc["checks"]}
-    assert names["entitlement"] == "ok" and names["calendar"] == "degraded"  # no calendar loaded: degraded, not down
-    assert doc["status"] == "degraded"
+    assert names["entitlement"] == "ok" and names["calendar"] == "ok"
+    assert doc["status"] == "ok"
 
 
 async def test_arrival_appends_the_quote_row_under_the_engine_and_date(

@@ -5,7 +5,7 @@ PY := $(BIN)/python
 IMAGE ?= quantdesk-market-data:local
 CORE_SHA := $(shell cat CORE_SHA)
 
-.PHONY: lockpaths ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
+.PHONY: p2-report lockpaths ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
 
 ci: lint typecheck test contracts doubles jobs lockpaths
 
@@ -55,3 +55,9 @@ lock:
 	uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.12 -c constraints-core.txt -o requirements.txt
 	uv pip compile pyproject.toml --extra dev --generate-hashes --universal --python-version 3.12 -c constraints-core.txt -o requirements-dev.txt
 	uv pip compile requirements-build.in --generate-hashes --universal --python-version 3.12 -o requirements-build.txt
+
+# The numbers for the P2 session record: make p2-report DAY=2026-12-07
+# (on the host: docker compose -p qd-market-data run --rm job p2-report --day 2026-12-07)
+DAY ?= $(shell date +%Y-%m-%d)
+p2-report:
+	$(PY) -m quantdesk_market_data p2-report --day $(DAY)

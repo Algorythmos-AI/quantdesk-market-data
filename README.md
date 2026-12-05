@@ -46,9 +46,25 @@ The container (`python -m quantdesk_market_data <command>`):
 | `probe` | job `entitlement-probe`, 06:30 New York | REST probe of SIP and OPRA; pages and exits 1 on failure; never opens a stream |
 | `archive` | job `tape-archive`, 17:00 New York | seals closed tape sessions, uploads them write-once to R2, verifies |
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
+| `live` | job `liveness-ping`, every 5 min 04:00-20:00 New York | `GET /health` on the service (`QD_MD_SELF_URL`, default `http://market-data:8081`); 200 (ok or degraded) pings `qd-market-data-live`, anything else pings `/fail` |
+| `p2-report --day YYYY-MM-DD` | `make p2-report DAY=...` | prints numbers and codes only (entitlement results, stream uptime per feed, tape parts and sizes, 429 count, heartbeat count) for the P2 session record |
+
+`probe` and `archive` also ping `qd-market-data-probe` and `qd-market-data-archive` with their exit code (core's
+`HealthChecks`, key `qd_hc_ping_key`, proxy `QD_PROXY_URL`); a ping never changes an exit code.
+
+### calendar: degraded
+
+With no validated broker calendar (execution's relay is not deployed yet, or is down) the service does not stop: the
+entitlement probes, both streams, the tape, the archive job, the heartbeat and `/entitlement`, `/budget`, `/health`
+all run. Every engine-facing data route answers `503 CALENDAR_UNAVAILABLE`. `/health` is `degraded` (the `calendar`
+check is `down`, a `recording_window` check says the fixed window is in use). The streams subscribe the symbols in
+`QD_MD_P2_SYMBOLS` (default SPY, QQQ, IWM, TSLA, NVDA, AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT`
+near-the-money option contracts each, read from the OPRA chain on the data host). The tape and the report use a
+fixed 04:00-20:00 New York window on every date (no weekday guess), and each session folder written meanwhile has
+`"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar.
 
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
-`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
+`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
 Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
 `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
@@ -66,7 +82,7 @@ vendored in `contracts/` with `contracts.lock.json`; CI and startup both fail on
 
 ```
 src/quantdesk_market_data/   feeds budget rest streams halts quality state entitlement calendar_source
-                             corpactions tape archive r2 service api settings logs __main__
+                             corpactions tape archive r2 window ledger p2 p2_report pings service api settings logs __main__
 contracts/                   vendored from quantdesk-core, hash-locked
 docs/                        api.md  alpaca-facts.md
 tests/                       unit tests, recorded stream fixtures, test doubles (tests/ only)

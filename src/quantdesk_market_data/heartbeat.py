@@ -11,6 +11,7 @@ as delivered. Each send uses its own second, because the api treats an identical
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -51,7 +52,9 @@ class HealthPublisher:
         *,
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.time,
+        on_result: Callable[[bool, str], None] | None = None,
     ) -> None:
+        self.on_result = on_result
         if not KEY_ID_RE.fullmatch(key_id):
             raise ValueError("bad key id")
         self.url = check_api_url(api_url) + "/ingest/health"
@@ -66,6 +69,13 @@ class HealthPublisher:
 
     async def send(self, doc: dict[str, Any]) -> bool:
         """POST one health document. True when delivered; False (with `last_code`) otherwise. Never raises."""
+        ok = await self._send(doc)
+        if self.on_result is not None:
+            with contextlib.suppress(Exception):  # a counter must never reach the data path
+                self.on_result(ok, self.last_code)
+        return ok
+
+    async def _send(self, doc: dict[str, Any]) -> bool:
         try:
             body = canonical_json(doc).encode()
             ts = max(int(self._clock()), self._last_ts + 1)

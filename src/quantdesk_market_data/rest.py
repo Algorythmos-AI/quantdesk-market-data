@@ -51,6 +51,7 @@ class DataRest:
         client: httpx.AsyncClient | None = None,
         base_url: str | None = None,
         on_forbidden: Callable[[], None] | None = None,
+        on_rate_limited: Callable[[], None] | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
         self.base_url = (base_url or base_url_for(Environment.LIVE, Host.DATA)).rstrip("/")
@@ -63,6 +64,7 @@ class DataRest:
         self._pages = pages
         self._paged: set[str] = set()
         self._on_forbidden = on_forbidden
+        self._on_rate_limited = on_rate_limited
         self._now = now
         self._headers = {
             "APCA-API-KEY-ID": key_id.get_secret_value(),
@@ -91,6 +93,8 @@ class DataRest:
         if r.status_code == 429:
             ra = r.headers.get("retry-after", "")
             self.budget.on_429(float(ra) if ra.replace(".", "", 1).isdigit() else None)
+            if self._on_rate_limited is not None:
+                self._on_rate_limited()
             raise RateLimited("REST_429", "the data host answered 429; the budget was halved")
         if r.status_code == 401:
             self._paged.add("md-data-401")

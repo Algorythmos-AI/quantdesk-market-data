@@ -96,7 +96,7 @@ def test_core_is_pinned_by_commit() -> None:
     assert (ROOT / "requirements-core.txt").read_text().strip().endswith(f"@{sha}")
 
 
-def test_jobs_yaml_is_valid_and_has_the_two_scheduled_jobs() -> None:
+def test_jobs_yaml_is_valid_and_has_the_scheduled_jobs() -> None:
     import sys
 
     sys.path.insert(0, str(ROOT / "scripts"))

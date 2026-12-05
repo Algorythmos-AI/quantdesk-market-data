@@ -10,6 +10,11 @@ from pathlib import Path
 
 from quantdesk_market_data import API_KEY_ID
 from quantdesk_market_data.budget import DEFAULT_PER_MINUTE, FLOOR_PER_MINUTE
+from quantdesk_market_data.occ import is_stock_symbol
+
+# The ten most liquid option underlyings (stocks and ETFs; an index root has no SIP quote).
+DEFAULT_P2_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "TSLA", "NVDA", "AAPL", "AMD", "AMZN", "META", "MSFT")
+MAX_P2_QUOTES = 900  # roots * contracts per root stays under the OPRA quote cap (950 kept by the client)
 
 
 @dataclass(frozen=True)
@@ -27,10 +32,17 @@ class Settings:
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
     entitlement_recheck_s: float = 600.0
+    p2_symbols: tuple[str, ...] = DEFAULT_P2_SYMBOLS
+    p2_contracts_per_root: int = 40
+    self_url: str = "http://market-data:8081"  # where the liveness job reaches the service (not 127.0.0.1)
 
     @property
     def tape_root(self) -> Path:
         return self.data_dir / "tape"
+
+    @property
+    def p2_root(self) -> Path:
+        return self.data_dir / "p2"
 
     @property
     def assets_root(self) -> Path:
@@ -54,6 +66,13 @@ class Settings:
         budget = int(e.get("QD_MD_BUDGET_PER_MIN", DEFAULT_PER_MINUTE))
         if not FLOOR_PER_MINUTE <= budget <= 10_000:
             raise ValueError("QD_MD_BUDGET_PER_MIN must be between the floor and the login's limit")
+        syms = tuple(x.strip().upper() for x in e.get("QD_MD_P2_SYMBOLS", "").split(",") if x.strip())
+        syms = syms or DEFAULT_P2_SYMBOLS
+        per_root = int(e.get("QD_MD_P2_CONTRACTS_PER_ROOT", "40"))
+        if len(set(syms)) != len(syms) or not all(is_stock_symbol(x) for x in syms) or per_root < 1:
+            raise ValueError("QD_MD_P2_SYMBOLS must be distinct stock symbols")
+        if len(syms) * per_root > MAX_P2_QUOTES:
+            raise ValueError("QD_MD_P2_SYMBOLS times QD_MD_P2_CONTRACTS_PER_ROOT is over the OPRA quote cap")
         return cls(
             data_dir=Path(e.get("QD_MD_DATA_DIR", "/data")),
             host=e.get("QD_MD_HOST", "0.0.0.0"),  # noqa: S104
@@ -70,4 +89,7 @@ class Settings:
             ),
             tape_bucket=e.get("QD_MD_TAPE_BUCKET") or None,
             entitlement_recheck_s=float(e.get("QD_MD_ENTITLEMENT_RECHECK_S", "600")),
+            p2_symbols=syms,
+            p2_contracts_per_root=per_root,
+            self_url=e.get("QD_MD_SELF_URL", "http://market-data:8081").rstrip("/"),
         )

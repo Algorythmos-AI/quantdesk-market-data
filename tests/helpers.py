@@ -240,7 +240,9 @@ def make_service(
     handler: Callable[[httpx.Request], httpx.Response] | None = None,
     pages: RecordingPages | None = None,
     state_now: dt.datetime = T0,
+    calendar: bool = True,
 ) -> tuple[Service, MockData, RecordingPages]:
+    """`calendar=False` is the degraded state (no validated calendar); the default has a real one loaded."""
     pages = pages or RecordingPages()
     mock = MockData(handler or data_handler())
     holder: dict[str, EntitlementGate] = {}
@@ -250,6 +252,12 @@ def make_service(
     state = MarketState(now=lambda: state_now, on_entitlement_lost=gate.lost)
     cal_mock = MockData(lambda r: httpx.Response(404))
     cal = CalendarStore(tmp_path / "calendar.json", None, client=cal_mock.client, now=lambda: state_now)
+    if calendar:
+        from tests.unit.test_calendar import rows
+
+        today = state_now.date()
+        start, end = today - dt.timedelta(days=10), today + dt.timedelta(days=400)
+        cal.calendar = cal._build(rows(start, end), start, end, today)
     svc = Service(
         settings=Settings(data_dir=tmp_path),
         rest=rest,
@@ -257,7 +265,7 @@ def make_service(
         gate=gate,
         calendar=cal,
         state=state,
-        recorder=TapeRecorder(tmp_path / "tape", pages=pages),
+        recorder=TapeRecorder(tmp_path / "tape", pages=pages, calendar_degraded=lambda: cal.calendar is None),
         sip=None,
         opra=None,
         contracts_sha256=assert_lock(vendored_contracts_dir()),

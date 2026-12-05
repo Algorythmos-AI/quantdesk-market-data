@@ -11,8 +11,9 @@ is published on the host). No authentication: reachability is the control. Every
 2. **Never read "not halted" from silence.** `halt.state` is `halted`, `trading` or `unknown`. `unknown` means the
    service cannot prove the symbol is trading (no coverage yet, a reconnect, or no evidence). Do not enter and do not
    exit into `unknown` or `halted` (plan section 4: nothing exits into a halt; on resumption, collared limits).
-3. **A 503 means serve nothing.** (`PAGE_LOST` is one reason: a priority-5 page was lost, so the owner cannot be told; the gate stays closed for 10 minutes after the last loss and reopens only if the probes answer 200.) The service refuses every data route (`/quote`, `/option/quote`, `/bars`,
-   `/halt`, `/calendar`) until SIP and OPRA have both answered 200 (`/entitlement`). Entitlement lost (a 403 anywhere,
+3. **A 503 means serve nothing.** (`PAGE_LOST` is one reason: a priority-5 page was lost, so the owner cannot be told; the gate stays closed for 10 minutes after the last loss and reopens only if the probes answer 200.) The service refuses every data route (`/quote`, `/option/quote`, `/bars`, `/snapshots`, `/option/chain`,
+   `/halt`, `/news`, `/corporate_actions`, `/assets`, `/option/contracts`, `/calendar`) until SIP and OPRA have both
+   answered 200 (`/entitlement`) and a validated broker calendar is loaded (see "calendar: degraded" below). Entitlement lost (a 403 anywhere,
    a stream 409) closes it again at once. Execution disarms on lost entitlement.
 4. **Quality codes are reasons, not warnings.** Any code in `quality.codes` means "not fit to trade on".
 5. **`age_s` is computed by the service at `served_at`**, from the exchange timestamp. Stocks are fit up to 2.0 s,
@@ -224,6 +225,16 @@ owner.
 The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
 `degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
 `tape`, each `ok`, `degraded` or `down` with a reason code or null.
+
+### calendar: degraded
+
+With no validated calendar the `calendar` check is `down` (code `CALENDAR_UNAVAILABLE`, `CALENDAR_NO_SOURCE`, ...) and a
+`recording_window` check is `degraded` (`FIXED_WINDOW_0400_2000`), but the service status is only `degraded`
+(HTTP 200): it still streams, records and reports, and the heartbeat to the api carries this same document. Any other
+`down` check makes the service `down` as before. While degraded, every route in rule 3 above answers
+`503 CALENDAR_UNAVAILABLE` (after the entitlement check, so an unproven entitlement is still reported first), and
+`POST /arrival` writes nothing. `/entitlement`, `/budget` and `/health` always answer. A calendar that validates ends
+the state.
 
 ## Streams are not part of the API
 
