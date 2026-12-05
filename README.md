@@ -50,7 +50,7 @@ The container (`python -m quantdesk_market_data <command>`):
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
 `QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600).
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
-Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_ntfy_topic` (pages);
+Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
 `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
 
 ## Deployment

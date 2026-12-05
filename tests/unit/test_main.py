@@ -94,7 +94,7 @@ def test_the_pager_gets_the_explicit_proxy_from_settings(tmp_path: Path, monkeyp
 
     seen: dict[str, Any] = {}
 
-    def fake(root: Path, secrets_dir: Path = Path("/x"), server: str = "", proxy: str | None = None) -> object:
+    def fake(root: Path, secrets_dir: Path = Path("/x"), base: str = "", proxy: str | None = None) -> object:
         seen["proxy"] = proxy
         raise FileNotFoundError
 

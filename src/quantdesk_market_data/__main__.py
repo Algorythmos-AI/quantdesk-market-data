@@ -38,7 +38,7 @@ def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
     try:
         return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
     except FailClosedError:
-        return None  # no ntfy topic: the service still runs, and says so in its health and logs
+        return None  # no Telegram bot token or chat id: the service still runs, and says so in its health and logs
 
 
 async def _serve(settings: Settings, secrets_dir: Path) -> int:
