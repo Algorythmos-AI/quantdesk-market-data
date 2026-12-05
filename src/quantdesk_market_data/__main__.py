@@ -4,6 +4,8 @@ python -m quantdesk_market_data serve      the service: streams, REST, HTTP API,
 python -m quantdesk_market_data probe      the entitlement probe job (06:30 NY): REST only, never a stream
 python -m quantdesk_market_data archive    the tape archive job (17:00 NY): seal due sessions, upload, verify
 python -m quantdesk_market_data healthcheck   the image HEALTHCHECK: GET /health on this container
+python -m quantdesk_market_data live       the liveness job (every 5 min): GET /health on the service, then ping
+python -m quantdesk_market_data p2-report --day YYYY-MM-DD   numbers and codes for the P2 session record
 """
 
 from __future__ import annotations
@@ -16,17 +18,19 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import httpx
 from quantdesk_core.alerts import Alerts, Pager
 from quantdesk_core.config import SECRETS_DIR
 from quantdesk_core.errors import FailClosedError
 
-from quantdesk_market_data import logs
+from quantdesk_market_data import logs, pings
 from quantdesk_market_data.archive import bucket_of, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
+from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
@@ -128,19 +132,50 @@ def _healthcheck(settings: Settings) -> int:
         return 1
 
 
+def _live(settings: Settings) -> int:
+    """The liveness job: the service answered /health with 200 (ok or degraded). `down` (503) or silence is a failure."""
+    try:
+        r = httpx.get(f"{settings.self_url}/health", timeout=4.0, follow_redirects=False, trust_env=False)
+        return 0 if r.status_code == 200 else 1
+    except httpx.HTTPError:
+        return 1
+
+
+def _with_ping(code: Callable[[], int], slug: str, settings: Settings, secrets_dir: Path) -> int:
+    """Run a job, then ping healthchecks.io with its exit code (every exit path, a refusal included). A ping never
+    changes the exit code."""
+    try:
+        rc = code()
+    except FailClosedError as e:
+        logs.setup().error("refused", extra={"codes": ",".join(e.codes)})
+        rc = 2
+    pings.report(pings.make(secrets_dir, settings.proxy_url), slug, rc)
+    return rc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="quantdesk-market-data")
-    ap.add_argument("command", choices=("serve", "probe", "archive", "healthcheck"))
+    ap.add_argument("command", choices=("serve", "probe", "archive", "healthcheck", "live", "p2-report"))
+    ap.add_argument("--day", help="p2-report: the New York date, YYYY-MM-DD")
     args = ap.parse_args(argv)
     settings = Settings.from_env()
     if args.command == "healthcheck":
         return _healthcheck(settings)
+    if args.command == "p2-report":
+        try:
+            day = dt.date.fromisoformat(args.day or "")
+        except ValueError:
+            ap.error("p2-report needs --day YYYY-MM-DD")
+        print("\n".join(p2_report(settings.data_dir, day)))
+        return 0
+    if args.command == "live":
+        return _with_ping(lambda: _live(settings), pings.LIVE, settings, SECRETS_DIR)
+    if args.command == "probe":
+        return _with_ping(lambda: asyncio.run(_probe(settings, SECRETS_DIR)), pings.PROBE, settings, SECRETS_DIR)
+    if args.command == "archive":
+        return _with_ping(lambda: _archive(settings, SECRETS_DIR), pings.ARCHIVE, settings, SECRETS_DIR)
     try:
-        if args.command == "serve":
-            return asyncio.run(_serve(settings, SECRETS_DIR))
-        if args.command == "probe":
-            return asyncio.run(_probe(settings, SECRETS_DIR))
-        return _archive(settings, SECRETS_DIR)
+        return asyncio.run(_serve(settings, SECRETS_DIR))
     except FailClosedError as e:
         logs.setup().error("refused", extra={"codes": ",".join(e.codes)})
         return 2

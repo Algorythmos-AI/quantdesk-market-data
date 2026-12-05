@@ -29,9 +29,11 @@ from typing import Any, Final
 from quantdesk_core.clock import ET, et, require_aware
 
 from quantdesk_market_data.pages import Pages, page
+from quantdesk_market_data.window import fixed_window
 
 MANIFEST: Final = "manifest.json"
 HEAD: Final = "chain-head.json"
+DEGRADED_MARK: Final = "calendar-degraded.json"  # written beside the parts while no real calendar is loaded
 SESSION_ROLL_HHMM: Final = "17:00"
 MIN_FREE_BYTES: Final = 2 * 1024**3
 FLUSH_ROWS: Final = 5000
@@ -73,8 +75,10 @@ class TapeRecorder:
         min_free_bytes: int = MIN_FREE_BYTES,
         flush_rows: int = FLUSH_ROWS,
         free_bytes: Callable[[Path], int] | None = None,
+        calendar_degraded: Callable[[], bool] = lambda: False,
     ) -> None:
         self.root = root
+        self._degraded = calendar_degraded
         self._pages = pages
         self._min_free = min_free_bytes
         self._flush_rows = flush_rows
@@ -144,6 +148,7 @@ class TapeRecorder:
             try:
                 folder = self.root / session
                 folder.mkdir(parents=True, exist_ok=True)
+                self._mark_degraded(folder, session)
                 if self._free(self.root) < self._min_free:
                     self.stopped_for_disk = True
                     page(self._pages, "md-tape-disk", "TAPE_DISK_LOW", 5)
@@ -159,6 +164,23 @@ class TapeRecorder:
                 with self._lock:  # keep the rows for the next flush
                     self._buf.setdefault((session, stream), [])[:0] = lines
         return written
+
+    def _mark_degraded(self, folder: Path, session: str) -> None:
+        """While no real calendar is loaded, every session folder written to is stamped on disk, so whoever seals it
+        (this service or the archive job) puts `calendar: degraded` in the manifest."""
+        mark = folder / DEGRADED_MARK
+        if not self._degraded() or mark.exists():
+            return
+        w = fixed_window(dt.date.fromisoformat(session))
+        doc = {
+            "calendar": "degraded",
+            "window": {
+                "source": w.source,
+                "start": w.start.astimezone(dt.UTC).isoformat(),
+                "end": w.end.astimezone(dt.UTC).isoformat(),
+            },
+        }
+        atomic_write(mark, (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8"))
 
     # ---- sealing ----
     def previous_manifest_sha(self, session: str) -> str | None:
@@ -191,9 +213,17 @@ class TapeRecorder:
                 rows = sum(1 for _ in f)
             rows_total += rows
             parts.append({"file": p.name, "sha256": sha256_file(p), "rows": rows, "bytes": p.stat().st_size})
+        stamp: dict[str, Any] = {"calendar": "ok"}
+        try:
+            m = json.loads((folder / DEGRADED_MARK).read_text(encoding="utf-8"))
+            if isinstance(m, dict) and m.get("calendar") == "degraded":
+                stamp = {"calendar": "degraded", "window": m.get("window")}
+        except (OSError, ValueError):
+            pass
         doc = {
             "v": 1,
             "session": session,
+            **stamp,
             "parts": parts,
             "rows": rows_total,
             "previous_manifest_sha256": self.previous_manifest_sha(session),

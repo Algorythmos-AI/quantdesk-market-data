@@ -34,8 +34,10 @@ from quantdesk_market_data.errors import QuoteNotFound
 from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED
 from quantdesk_market_data.halts import HaltBook, HaltView
 from quantdesk_market_data.heartbeat import HealthPublisher
+from quantdesk_market_data.ledger import Ledger
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
+from quantdesk_market_data.p2 import P2Subscriber
 from quantdesk_market_data.pages import DatedPages, Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
 from quantdesk_market_data.relay import AssetsUnavailable, ContractsUnavailable, Relay, clock_url_of
@@ -44,6 +46,7 @@ from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.state import MarketState
 from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
 from quantdesk_market_data.tape import TapeRecorder
+from quantdesk_market_data.window import Window, recording_window
 
 log = logging.getLogger("qd")
 
@@ -100,6 +103,8 @@ class Service:
         relay: Relay | None = None,
         heartbeat: HealthPublisher | None = None,
         pages: Pages | None = None,
+        ledger: Ledger | None = None,
+        p2: P2Subscriber | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
         self.settings, self.rest, self.budget, self.gate = settings, rest, budget, gate
@@ -109,15 +114,19 @@ class Service:
         self.relay = relay
         self.heartbeat = heartbeat
         self._pages, self._now = pages, now
+        self.ledger, self.p2 = ledger, p2
         self._tasks: list[asyncio.Task[None]] = []
         self._streams_started = False
+        self._last_doc: dict[str, Any] | None = None
+        if heartbeat is not None:
+            heartbeat.on_result = self._on_heartbeat
 
     # ---- lifecycle ----
     async def start(self) -> None:
         """Probe the entitlement, load the calendar, and start the loops. Streams open only once it is proven."""
         if not self.calendar.load_cache():
             log.info("calendar cache not usable")
-        await self.gate.probe()
+        await self._probe_gate()
         log.info("entitlement probed", extra={"ok": self.gate.ok})
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
@@ -125,8 +134,10 @@ class Service:
             asyncio.create_task(self._tape_loop(), name="tape"),
             asyncio.create_task(self._pager_loop(), name="pager"),
         ]
+        if self.p2 is not None:
+            self._tasks.append(asyncio.create_task(self._p2_loop(), name="p2"))
         if self.heartbeat is not None:  # its own task, so a slow or dead api never waits on, or holds up, the data path
-            self._tasks.append(asyncio.create_task(self.heartbeat.run(self.health), name="heartbeat"))
+            self._tasks.append(asyncio.create_task(self.heartbeat.run(self.heartbeat_doc), name="heartbeat"))
         self._ensure_streams()
 
     def _ensure_streams(self) -> None:
@@ -169,11 +180,31 @@ class Service:
             except Exception as e:  # noqa: BLE001
                 self._failed("pager", e)
 
+    async def _probe_gate(self) -> bool:
+        ok = await self.gate.probe()
+        if self.ledger is not None:
+            g = self.gate
+            self.ledger.add("ent", sip=g.sip.status or 0 if g.sip else 0, opra=g.opra.status or 0 if g.opra else 0)
+        return ok
+
+    async def _p2_loop(self) -> None:
+        """While the calendar is degraded, keep the configured P2 symbols subscribed (hourly refresh of the option
+        contracts). A real calendar ends it: engines then drive the subscriptions on demand."""
+        while True:
+            wait = 60.0
+            if self.p2 is not None and self.calendar_degraded and self.gate.ok:
+                try:
+                    await self.p2.run_once()
+                    wait = 3600.0 if self.p2.failed_roots == 0 else 300.0
+                except Exception as e:  # noqa: BLE001
+                    self._failed("p2", e)
+            await asyncio.sleep(wait)
+
     async def _entitlement_loop(self) -> None:
         while True:
             await asyncio.sleep(60.0 if not self.gate.ok else self.settings.entitlement_recheck_s)
             try:
-                await self.gate.probe()
+                await self._probe_gate()
                 self._ensure_streams()
             except Exception as e:  # noqa: BLE001
                 self._failed("entitlement", e)
@@ -197,8 +228,42 @@ class Service:
                 self._failed("tape", e)
 
     # ---- gates ----
+    @property
+    def calendar_degraded(self) -> bool:
+        """True while there is no validated broker calendar. Nothing replaces it: no weekday guess, no bundled one."""
+        return self.calendar.calendar is None
+
+    def window(self, day: dt.date | None = None) -> Window | None:
+        """The recording window for a New York date: the real calendar's, or the fixed one while degraded."""
+        d = day or self._now().astimezone(ET).date()
+        return recording_window(d, self.calendar.calendar)
+
     def require_serving(self) -> None:
+        """Every engine-facing data route starts here: entitlement proven AND a real calendar loaded. In calendar:
+        degraded the service runs (streams, tape, probes, heartbeat) but serves no data."""
         self.gate.require()
+        if self.calendar_degraded:
+            raise CalendarError("CALENDAR_UNAVAILABLE", self.calendar.last_error or "no calendar loaded")
+
+    def heartbeat_doc(self) -> dict[str, Any]:
+        self._last_doc = self.health()
+        return self._last_doc
+
+    def _on_heartbeat(self, ok: bool, code: str) -> None:
+        if self.ledger is None or self._last_doc is None:
+            return
+        w = self.window()
+        now = self._now()
+        self.ledger.add(
+            "hb",
+            ok=ok,
+            code=code,
+            cal="degraded" if self.calendar_degraded else "ok",
+            iw=int(w is not None and w.contains(now)),
+            wm=0 if w is None else w.minutes,
+            st=self._last_doc["status"],
+            c={k["name"]: k["status"] for k in self._last_doc["checks"]},
+        )
 
     # ---- halts ----
     def _halt_json(self, v: HaltView) -> dict[str, Any]:
@@ -629,9 +694,11 @@ class Service:
         )
         add(
             "calendar",
-            "ok" if self.calendar.calendar is not None else "degraded",
-            None if self.calendar.calendar is not None else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
+            "ok" if not self.calendar_degraded else "down",
+            None if not self.calendar_degraded else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
         )
+        if self.calendar_degraded:  # the tape's window is the fixed one: say so
+            add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
         add(
             "tape",
@@ -639,7 +706,11 @@ class Service:
             ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED") if tape_bad else None,
         )
         rank = {"ok": 0, "degraded": 1, "down": 2}
-        worst = max((c["status"] for c in checks), key=lambda s: rank[s])
+        # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and
+        # reports. Any other check that is down makes the service down.
+        worst = max((c["status"] for c in checks if c["name"] != "calendar"), key=lambda s: rank[s])
+        if self.calendar_degraded:
+            worst = max(worst, "degraded", key=lambda s: rank[s])
         doc: dict[str, Any] = {
             "schema": "quantdesk/health@1",
             "service": SERVICE_NAME,
@@ -670,24 +741,26 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     secrets = DataSecrets.load(secrets_dir)
     budget = RateBudget(settings.budget_per_min, pages=pages)
     holder: dict[str, EntitlementGate] = {}
+    ledger = Ledger(settings.p2_root)
     rest = DataRest(
         secrets.qd_data_key_id,
         secrets.qd_data_secret_key,
         budget,
         pages=pages,
         on_forbidden=lambda: holder["gate"].lost(),  # noqa: PLW0108 — the gate does not exist yet
+        on_rate_limited=lambda: ledger.add("429"),
     )
     gate = EntitlementGate(rest, pages)
     holder["gate"] = gate
     if isinstance(pages, DatedPages):
         pages.on_lost = gate.page_lost  # a lost priority-5 page closes the gate: nothing is served
-    recorder = TapeRecorder(settings.tape_root, pages=pages)
-    state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
-    sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
-    opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
     calendar = CalendarStore(
         settings.calendar_cache, settings.calendar_url, internal_hosts=settings.calendar_internal_hosts
     )
+    recorder = TapeRecorder(settings.tape_root, pages=pages, calendar_degraded=lambda: calendar.calendar is None)
+    state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
+    sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
+    opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
     heartbeat: HealthPublisher | None = None
     try:
         heartbeat = HealthPublisher(
@@ -696,6 +769,8 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     except (FailClosedError, ValueError):
         log.error("no health heartbeat: qd_publish_key or QD_API_URL is unusable")  # the api will show us as down
     return Service(
+        ledger=ledger,
+        p2=P2Subscriber(settings.p2_symbols, settings.p2_contracts_per_root, rest, sip, opra),
         settings=settings,
         rest=rest,
         budget=budget,

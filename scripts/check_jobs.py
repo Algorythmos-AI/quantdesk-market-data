@@ -3,7 +3,7 @@
     python scripts/check_jobs.py jobs.yaml
 
 The schema is the renderer's own; here we also require project `market-data`, service `job`, arguments the image
-accepts, and the two jobs the plan names at their New York times (probe 06:30, archive 17:00).
+accepts, and the jobs the plan names at their New York times (probe 06:30, archive 17:00, liveness every 5 minutes 04:00-20:00).
 """
 
 from __future__ import annotations
@@ -17,8 +17,12 @@ import yaml
 from jsonschema import Draft202012Validator
 
 SCHEMA = Path(__file__).resolve().parent / "jobs.schema.json"
-COMMANDS = {"probe", "archive"}
-REQUIRED = {"entitlement-probe": ("Mon..Fri 06:30", "probe"), "tape-archive": ("Mon..Fri 17:00", "archive")}
+COMMANDS = {"probe", "archive", "live"}
+REQUIRED = {
+    "entitlement-probe": ("Mon..Fri 06:30", "probe"),
+    "tape-archive": ("Mon..Fri 17:00", "archive"),
+    "liveness-ping": ("Mon..Fri 04..19:00/5:00", "live"),
+}
 
 
 def problems(doc: Any) -> list[str]:

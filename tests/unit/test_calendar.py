@@ -164,7 +164,7 @@ async def test_the_api_view_lists_sessions_with_half_days(tmp_path: Path) -> Non
 
 
 async def test_calendar_unavailable_until_one_is_validated(tmp_path: Path) -> None:
-    svc, _, _ = make_service(tmp_path)
+    svc, _, _ = make_service(tmp_path, calendar=False)
     await svc.gate.probe()
     with pytest.raises(CalendarError, match="CALENDAR_UNAVAILABLE"):
         await svc.calendar_view(None, None)

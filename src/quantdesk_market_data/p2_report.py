@@ -1,0 +1,86 @@
+"""`p2-report --day YYYY-MM-DD`: the numbers and codes the P2 session record is filled from. Output is `key=value`
+lines of counts, percentages, HTTP statuses and reason codes: never a symbol, a price, a headline or an account.
+
+Sources, all under the data directory: the per-day ledger the service writes (`p2/<day>.jsonl`: heartbeats with the
+stream states, REST 429s, entitlement probes), the 06:30 probe job's `entitlement/<day>.json`, and the tape folders
+`tape/<day>` (17:00 the evening before to 17:00) and `tape/<day+1>` (17:00 to 20:00). Day = New York date."""
+
+from __future__ import annotations
+
+import datetime as dt
+import gzip
+import json
+from pathlib import Path
+from typing import Any
+
+from quantdesk_market_data import ledger
+from quantdesk_market_data.tape import MANIFEST
+
+FEEDS = ("sip", "opra")
+WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
+
+
+def _tape(root: Path, session: str) -> list[str]:
+    folder = root / session
+    if not folder.is_dir():
+        return [f"tape session={session} present=no"]
+    try:
+        man: Any = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        man = None
+    out = [f"tape session={session} present=yes sealed={'yes' if man else 'no'}"]
+    if isinstance(man, dict):
+        out.append(f"tape session={session} calendar={man.get('calendar', 'unknown')} rows={man.get('rows', 0)}")
+    for feed in FEEDS:
+        parts = sorted(folder.glob(f"{feed}-*.jsonl.gz"))
+        rows = 0
+        for p in parts:
+            try:
+                with gzip.open(p, "rb") as f:
+                    rows += sum(1 for _ in f)
+            except OSError:
+                pass
+        size = sum(p.stat().st_size for p in parts)
+        out.append(f"tape session={session} feed={feed} parts={len(parts)} bytes={size} rows={rows}")
+    return out
+
+
+def report(data_dir: Path, day: dt.date) -> list[str]:
+    rows = ledger.read(data_dir / "p2", day)
+    hb = [r for r in rows if r.get("k") == "hb"]
+    out = [f"p2-report day={day.isoformat()}"]
+    # entitlement
+    try:
+        job = json.loads((data_dir / "entitlement" / f"{day.isoformat()}.json").read_text(encoding="utf-8"))
+        for feed in FEEDS:
+            r = job.get(feed) or {}
+            out.append(f"entitlement job feed={feed} status={r.get('status')} code={r.get('code')}")
+    except (OSError, ValueError, AttributeError):
+        out.append("entitlement job present=no")
+    ent = [r for r in rows if r.get("k") == "ent"]
+    bad = sum(1 for r in ent if r.get("sip") != 200 or r.get("opra") != 200)
+    last = ent[-1] if ent else {}
+    out.append(
+        f"entitlement service probes={len(ent)} not_200={bad} last_sip={last.get('sip')} last_opra={last.get('opra')}"
+    )
+    # calendar mode and streams, from the heartbeat ticks inside the window
+    modes = {m: sum(1 for r in hb if r.get("cal") == m) for m in ("degraded", "ok")}
+    out.append(f"calendar ticks_degraded={modes['degraded']} ticks_ok={modes['ok']}")
+    inside = [r for r in hb if r.get("iw") == 1]
+    expected = max([int(r.get("wm") or 0) for r in inside], default=WINDOW_MINUTES) or WINDOW_MINUTES
+    for feed in FEEDS:
+        up = sum(1 for r in inside if (r.get("c") or {}).get(f"stream_{feed}") == "ok")
+        pct = round(100 * up / expected, 1)
+        out.append(
+            f"stream feed={feed} window_minutes={expected} ticks_in_window={len(inside)} ticks_up={up} uptime_pct={pct}"
+        )
+    # tape
+    for i in (0, 1):
+        out += _tape(data_dir / "tape", (day + dt.timedelta(days=i)).isoformat())
+    out.append(f"rest_429 count={sum(1 for r in rows if r.get('k') == '429')}")
+    delivered = sum(1 for r in hb if r.get("ok"))
+    codes = sorted({str(r.get("code")) for r in hb if not r.get("ok")})
+    out.append(
+        f"heartbeat delivered={delivered} failed={len(hb) - delivered} failure_codes={','.join(codes) or 'none'}"
+    )
+    return out
