@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # quantdesk-market-data image. Multi-stage: wheels are built in `build`; the final stage has no compiler, no git, no pip,
 # no tests and runs as a non-root user. quantdesk-core comes from `.core/`, a checkout of the repository at CORE_SHA
-# placed there by CI (the repository is private, and a git dependency cannot carry a hash).
+# placed there by CI (a git dependency cannot carry a hash).
 #
 #   container command           python -m quantdesk_market_data serve      (the compose service)
 #   scheduled jobs              docker compose run --rm job probe | archive   (arguments after the service)

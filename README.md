@@ -11,25 +11,28 @@ broker's session calendar, its entitlement, its request budget and its health, o
 ## What it enforces
 
 - **Feeds.** SIP for stocks, OPRA for options, always named. `PAUSED_FEEDS = ("iex", "indicative")` raises before any
-  request, for stocks and options, with no fallback (#718, #720). A data request that names no feed is refused.
+  request, for stocks and options, with no fallback (lab rules carried from trading-lab-research). A data request
+  that names no feed is refused.
 - **One connection each.** One SIP stream client and one OPRA stream client. A 406 (connection limit) pages, closes,
   and backs off for minutes; a second connection is never opened.
 - **Entitlement.** At startup (and at 06:30 New York by job) SIP and OPRA must each answer 200 over REST. Otherwise the
   service pages and answers every data route 503, and opens no stream.
 - **Budget.** A token bucket at 1,000 calls a minute (configurable). Any 429 halves it, pages, and is not retried;
   nothing raises it again except the owner's configuration.
-- **Quality.** Stale (stocks 2 s, options 5 s), future-dated (#725), crossed, locked, one-sided, bad tick by SIP
+- **Quality.** Stale (stocks 2 s, options 5 s), future-dated, crossed, locked, one-sided, bad tick by SIP
   condition code, and gaps. A failing check means no entries.
 - **Halts.** Three-valued (`halted`, `trading`, `unknown`) from the `statuses` and `lulds` channels; silence is never
   "not halted". Market-wide circuit breakers are flagged.
 - **Calendar.** Validated through core's `Calendar`; no weekday fallback. The broker's calendar route is on the trading host, which this service cannot reach, so it has no calendar source until the owner names one (docs/alpaca-facts.md, "Open").
-- **Credentials** come only from `/run/secrets/qd_data_key_id` and `/run/secrets/qd_data_secret_key`.
+- **Credentials** come only from secret files under `/run/secrets/` (listed below). The only broker credential is
+  `qd_data_key_id` and `qd_data_secret_key`, a paper-account key pair used for data only: the trading host is
+  unreachable by egress and refused in code (`rest.py` accepts no REST base but `https://data.alpaca.markets`).
 
 ## What it never does
 
-It never places, previews or cancels an order, never reads an account, holds no trading key, never opens a stream from
-a job, never falls back to another feed, never guesses a session, never prints a secret, and never carries a symbol,
-price or account number in a page.
+It never places, previews or cancels an order, never reads an account, never reaches the trading host (its one broker
+key pair is used for data only), never opens a stream from a job, never falls back to another feed, never guesses a
+session, never prints a secret, and never carries a symbol, price or account number in a page.
 
 ## Run
 
@@ -67,26 +70,52 @@ So no data route serves while the calendar is absent. An intraday `/bars` answer
 the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, which only matters between a calendar arriving
 and the first full gap check.
 
-Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
+Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_HOST` (bind address, `0.0.0.0`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
 `QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
 Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
-`qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
+`qd_hc_ping_key` (healthchecks pings); `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
 
 ## Deployment
 
 Built by CI (`.github/workflows/ci.yml`) into `ghcr.io/algorythmos-ai/quantdesk-market-data` and deployed by the
 owner with `qd-deploy market-data <digest>` (quantdesk-infra). Its egress is the proxy, which lets it reach
-`data.alpaca.markets` and `stream.data.alpaca.markets` on 443 and nothing else. Scheduled work is `jobs.yaml`.
+`data.alpaca.markets`, `stream.data.alpaca.markets`, R2 (the tape), `api.telegram.org` and `hc-ping.com`, on 443 only;
+the trading host is denied (quantdesk-infra `compose/qd-market-data.yaml`). Inside the host it talks plain http only to
+the allow-listed qd-internal services `api` (heartbeat) and `execution` (calendar, clock and contracts relays).
+Scheduled work is `jobs.yaml`.
 
 Pinned dependencies: quantdesk-core at the commit in `CORE_SHA` (`requirements-core.txt`), and the core contracts
 vendored in `contracts/` with `contracts.lock.json`; CI and startup both fail on drift.
+
+## Status
+
+- Deployed on the host since 2026-12-05 (desk feed).
+- Calendar: degraded until a validated broker calendar is served to it (execution's relay; see "calendar: degraded"
+  above).
+- P2 acceptance ("5 sessions with entitlement verified and no 429s"): pending, 0 of 5. Sessions start Monday
+  2026-12-07.
+
+## Branches and releases
+
+`integration` is the default branch: branch from `origin/integration`, open the PR into `integration`, let the `ci`
+checks (`test`, `image`) pass, squash-merge. `main` is the release branch: it takes only a release PR from
+`integration`, merged by the owner with a merge commit, never squashed. No release has been cut yet (`main` holds the
+initial commit). The host deploys by image digest from the integration `ci` run, so `main` does not change what runs;
+the first release waits on the `qd-deploy-notify` decision in quantdesk-infra (it compares the host against the `:main`
+tag).
 
 ## Layout
 
 ```
 src/quantdesk_market_data/   feeds budget rest streams halts quality state entitlement calendar_source
                              corpactions tape archive r2 window ledger p2 p2_report pings service api settings logs __main__
+                             relay       read-only relays from execution on qd-internal (option contracts, broker clock)
+                             occ         OCC option symbols and the small parsers the quote paths share
+                             pages       pages to the owner: a reason code only, no symbol, price or account number
+                             heartbeat   the 60 s health@1 heartbeat to the api, signed with qd_publish_key
+                             models      quotes and trades as the service keeps them, parsed from stream and REST shapes
+                             errors      market-data refusals, each a core FailClosedError
 contracts/                   vendored from quantdesk-core, hash-locked
 docs/                        api.md  alpaca-facts.md
 tests/                       unit tests, recorded stream fixtures, test doubles (tests/ only)
