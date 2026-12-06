@@ -1,4 +1,6 @@
 # quantdesk-core's own pins (its requirements-dev.txt at CORE_SHA, without hashes): no pin may move when this repo is locked.
+# Exception, 2026-12-06: pytest is ahead of CORE_SHA (9.2.0, core has 8.4.2) for GHSA-6w46-j5rx-g56g; it rejoins core's
+# pin at the next CORE_SHA bump (after P2 session 1).
 annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.1.0
@@ -22,7 +24,7 @@ pydantic==2.14.4
 pydantic-core==2.50.5
 pydantic-settings==2.16.3
 pygments==2.21.0
-pytest==8.4.2
+pytest==9.2.0
 python-dotenv==1.2.4
 referencing==0.37.0
 rpds-py==2026.9.1
