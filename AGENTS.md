@@ -36,9 +36,9 @@ Agents never see a key, reach the host or the cloud project, arm trading, or pla
 6. **Branches and releases.** Branch from `origin/integration`, open the PR into `integration` only when `make ci`
    passes and your own review found nothing; the `ci` checks (`test`, `image`) must pass; it is squash-merged. The owner
    merges. `main` is the release branch: it takes only a release PR from `integration`, merged by the owner with a merge
-   commit, never squashed. No release has been cut yet; the host deploys by image digest from the integration `ci` run,
-   so `main` does not change what runs, and the first release waits on the `qd-deploy-notify` decision in
-   quantdesk-infra.
+   commit, never squashed. The first release (#7, 2026-12-06) is on `main`. The host deploys by image digest, so a merge
+   to `main` changes nothing that runs until the owner's `qd-deploy`; `qd-deploy-notify` in quantdesk-infra pages when
+   `main`'s image is newer than the host's.
 7. **Contracts** are vendored from quantdesk-core with `contracts.lock.json`. Never edit them here; change core.
 8. **Fail closed.** A check that cannot prove it is safe raises a `FailClosedError` with reason codes, or answers
    `unknown`/503. Never add a fallback: not another feed, not a weekday calendar, not "assume not halted".
