@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/order_event.schema.json",
+  "title": "Order event",
+  "description": "One step in an order's life, from the execution gateway to the journal and the api. Broker statuses are kept exactly as the broker gave them (M2). raw is the broker's answer as a JSON-encoded string, so the event stays a closed object.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "event",
+    "seq",
+    "intent_id",
+    "engine",
+    "account_ref",
+    "client_order_id",
+    "broker_order_id",
+    "broker_status",
+    "qty_filled",
+    "avg_price",
+    "reason_code",
+    "raw",
+    "ts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "quantdesk/order_event@1"
+    },
+    "event": {
+      "enum": [
+        "intent_received",
+        "sent",
+        "broker_response",
+        "fill",
+        "partial_fill",
+        "cancel_requested",
+        "cancel_confirmed",
+        "cancel_refused",
+        "protected",
+        "protect_missing",
+        "rerested",
+        "rejected",
+        "pending_unresolved",
+        "resolved"
+      ]
+    },
+    "seq": {
+      "description": "Position of this event in the gateway's journal.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "intent_id": {
+      "$ref": "#/$defs/intent_id"
+    },
+    "engine": {
+      "$ref": "#/$defs/engine"
+    },
+    "account_ref": {
+      "$ref": "#/$defs/account_ref"
+    },
+    "client_order_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/client_order_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "broker_order_id": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]{1,64}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "broker_status": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z_]{1,32}(?![\\s\\S])"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "qty_filled": {
+      "oneOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "avg_price": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/price"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reason_code": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/reason_code"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "raw": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 65536
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ts": {
+      "$ref": "#/$defs/ts"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "enum": [
+              "fill",
+              "partial_fill"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "qty_filled": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "avg_price": {
+            "$ref": "#/$defs/price"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "enum": [
+              "rejected",
+              "protect_missing",
+              "pending_unresolved",
+              "cancel_refused"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason_code": {
+            "$ref": "#/$defs/reason_code"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "ts": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "engine": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,23}(?![\\s\\S])"
+    },
+    "account_ref": {
+      "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.",
+      "type": "string",
+      "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}(?![\\s\\S])"
+    },
+    "intent_id": {
+      "type": "string",
+      "pattern": "^qd-[a-z][a-z0-9_]{1,23}-[0-9]{8}-[0-9a-f]{16}(?![\\s\\S])"
+    },
+    "client_order_id": {
+      "description": "The intent id plus a leg letter and a sequence number (quantdesk_core.ids.client_order_id).",
+      "type": "string",
+      "pattern": "^qd-[a-z][a-z0-9_]{1,23}-[0-9]{8}-[0-9a-f]{16}-[epxf][0-9]{1,3}(?![\\s\\S])"
+    },
+    "price": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1000000
+    },
+    "reason_code": {
+      "type": "string",
+      "pattern": "^[A-Z0-9_]{2,32}(?![\\s\\S])"
+    }
+  }
+}

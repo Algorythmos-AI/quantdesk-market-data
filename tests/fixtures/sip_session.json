@@ -1,0 +1,150 @@
+{
+ "note": "Frames shaped exactly like the examples in Alpaca's stream docs (docs/alpaca-facts.md); times moved to 2026-11-30.",
+ "frames": [
+  [
+   {
+    "T": "success",
+    "msg": "connected"
+   }
+  ],
+  [
+   {
+    "T": "success",
+    "msg": "authenticated"
+   }
+  ],
+  [
+   {
+    "T": "subscription",
+    "trades": [
+     "AMD"
+    ],
+    "quotes": [
+     "AMD"
+    ],
+    "bars": [],
+    "updatedBars": [],
+    "dailyBars": [],
+    "statuses": [
+     "*"
+    ],
+    "lulds": [
+     "*"
+    ],
+    "corrections": [
+     "AMD"
+    ],
+    "cancelErrors": [
+     "AMD"
+    ]
+   }
+  ],
+  [
+   {
+    "T": "q",
+    "S": "AMD",
+    "bx": "K",
+    "bp": 91.95,
+    "bs": 2,
+    "ax": "Q",
+    "ap": 91.98,
+    "as": 1,
+    "c": [
+     "R"
+    ],
+    "z": "C",
+    "t": "2026-11-30T15:00:00.670905508Z"
+   }
+  ],
+  [
+   {
+    "T": "t",
+    "S": "AMD",
+    "i": 628,
+    "x": "K",
+    "p": 91.96,
+    "s": 3,
+    "c": [
+     "@",
+     "F",
+     "T",
+     "I"
+    ],
+    "z": "C",
+    "t": "2026-11-30T15:00:00.838232225Z"
+   },
+   {
+    "T": "t",
+    "S": "AMD",
+    "i": 629,
+    "x": "Z",
+    "p": 88.0,
+    "s": 3,
+    "c": [
+     "Z"
+    ],
+    "z": "C",
+    "t": "2026-11-30T15:00:00.838562809Z"
+   }
+  ],
+  [
+   {
+    "T": "s",
+    "S": "ZZZZ",
+    "sc": "H",
+    "sm": "Trading Halt",
+    "rc": "T12",
+    "rm": "Trading Halted; For information requested by NASDAQ",
+    "t": "2026-11-30T15:00:01Z",
+    "z": "C"
+   }
+  ],
+  [
+   {
+    "T": "l",
+    "S": "AMD",
+    "u": 96.5,
+    "d": 87.4,
+    "i": "B",
+    "t": "2026-11-30T15:00:01.565004401Z",
+    "z": "C"
+   }
+  ],
+  [
+   {
+    "T": "s",
+    "S": "ZZZZ",
+    "sc": "Q",
+    "sm": "Quotation Resumption",
+    "rc": "R",
+    "rm": "Issue Available",
+    "t": "2026-11-30T15:05:00Z",
+    "z": "C"
+   }
+  ],
+  [
+   {
+    "T": "s",
+    "S": "ZZZZ",
+    "sc": "T",
+    "sm": "Trading Resumption",
+    "rc": "R",
+    "rm": "Issue Available",
+    "t": "2026-11-30T15:10:00Z",
+    "z": "C"
+   }
+  ],
+  [
+   {
+    "T": "s",
+    "S": "SPY",
+    "sc": "2",
+    "sm": "Trading Halt",
+    "rc": "1",
+    "rm": "Market-Wide Circuit Breaker Level 1 - Breached",
+    "t": "2026-11-30T15:20:00Z",
+    "z": "B"
+   }
+  ]
+ ]
+}

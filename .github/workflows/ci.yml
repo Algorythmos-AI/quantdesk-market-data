@@ -1,0 +1,144 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [integration, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# quantdesk-core is pinned by commit in CORE_SHA. QD_CORE_READ_TOKEN is optional while core is public (empty or unset:
+# plain https, no credential); once core is private again the owner adds it as a read-only repository secret.
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: quantdesk-market-data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: quantdesk-market-data
+      - name: Fetch quantdesk-core at CORE_SHA (token optional)
+        env:
+          QD_CORE_READ_TOKEN: ${{ secrets.QD_CORE_READ_TOKEN }}
+        run: |
+          # Optional token: empty/unset while quantdesk-core is public (plain https, no credential); set once it is private.
+          set -euo pipefail
+          sha="$(tr -d '[:space:]' < CORE_SHA)"
+          auth=()
+          if [ -n "${QD_CORE_READ_TOKEN:-}" ]; then
+            auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$QD_CORE_READ_TOKEN" | base64 | tr -d '\n')")
+          fi
+          rm -rf ../quantdesk-core
+          git init -q ../quantdesk-core
+          git -C ../quantdesk-core "${auth[@]}" fetch -q --depth 1 https://github.com/Algorythmos-AI/quantdesk-core.git "$sha"
+          git -C ../quantdesk-core checkout -q FETCH_HEAD
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Install (hash-locked, then core at its pinned commit)
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          make core VENV=.venv
+      - name: Lint
+        run: make lint VENV=.venv
+      - name: Typecheck (mypy --strict)
+        run: make typecheck VENV=.venv
+      - name: Test (network blocked by tests/conftest.py)
+        run: make test VENV=.venv
+      - name: Contract hash check
+        run: make contracts VENV=.venv
+      - name: No test doubles in shipped source
+        run: make doubles VENV=.venv
+      - name: No local paths in the requirements files
+        run: make lockpaths VENV=.venv
+      - name: jobs.yaml
+        run: make jobs VENV=.venv
+
+  image:
+    name: image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/algorythmos-ai/quantdesk-market-data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Fetch quantdesk-core at CORE_SHA (token optional)
+        env:
+          QD_CORE_READ_TOKEN: ${{ secrets.QD_CORE_READ_TOKEN }}
+        run: |
+          # Optional token: empty/unset while quantdesk-core is public (plain https, no credential); set once it is private.
+          set -euo pipefail
+          sha="$(tr -d '[:space:]' < CORE_SHA)"
+          auth=()
+          if [ -n "${QD_CORE_READ_TOKEN:-}" ]; then
+            auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$QD_CORE_READ_TOKEN" | base64 | tr -d '\n')")
+          fi
+          rm -rf .core
+          git init -q .core
+          git -C .core "${auth[@]}" fetch -q --depth 1 https://github.com/Algorythmos-AI/quantdesk-core.git "$sha"
+          git -C .core checkout -q FETCH_HEAD
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: quantdesk-market-data:ci
+      - name: No tests and no test doubles in the image
+        run: |
+          site=$(docker run --rm --entrypoint python quantdesk-market-data:ci -I -c "import quantdesk_market_data, os; print(os.path.dirname(quantdesk_market_data.__file__))")
+          docker run --rm --entrypoint python -v "$PWD/scripts:/chk:ro" quantdesk-market-data:ci -I /chk/check_no_test_doubles.py "$site"
+          if docker run --rm --entrypoint python quantdesk-market-data:ci -I -c "import tests" 2>/dev/null; then
+            echo "a tests package is importable in the image" >&2; exit 1
+          fi
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: quantdesk-market-data:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: SBOM (syft)
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: quantdesk-market-data:ci
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push, pinned by digest
+        if: github.event_name == 'push'
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+      - name: Digest in the job summary
+        if: github.event_name == 'push'
+        run: |
+          echo "### Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${IMAGE}@${{ steps.push.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
