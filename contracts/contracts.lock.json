@@ -1,7 +1,8 @@
 {
   "algorithm": "sha256",
-  "bundle_sha256": "24e9e5c9490ead35ef8b39804b816ea20e4569b87e9e1032abd106f5dad13634",
+  "bundle_sha256": "8d836a10086952a1232e01ff36792bac78b25bcb45a49bf4140dee95ddd9f03f",
   "files": {
+    "calendar.schema.json": "c2a8c66796397311d4167d3ed5098523118b1818f834b4f5aaa30fa1cee4ce43",
     "control.schema.json": "f4bce424d2c7c6d7a4b9f8f68ed7a3b56b94c5806d4bdb99d215946ad727d4b8",
     "health.schema.json": "ae4ac475ef20d6539f1944f78c2c4013a5b2637905b0baa316606850ab7a99ce",
     "ingest_journal.schema.json": "4c63e9b10af1a08733d0ba0b4cad3d54e62721f6bf79daf0513f1b667a1688a6",
@@ -9,6 +10,7 @@
     "ingest_radar.schema.json": "dfd69adc53f04b26fba9aac0131edd0aff1a0746d587b371cda9d1bdd4d255a9",
     "intent.schema.json": "05f2c67475ac336c3513bb31df40fe5f99da610f9d38dbdec20bf019bb6b3d14",
     "order_event.schema.json": "7824dbe1c8c43203d703e286b276fef2f92604f816597d36cb4ad04de151af3b",
-    "snapshot.schema.json": "3fe0135761f84ea46d8c782d9c3945959e359d0e0bc6f11f9b2f36ca812b7e12"
+    "readiness.schema.json": "62459535424a4d93e18b83fc29c370330fb651f3495c86f91830ab54ebc174a8",
+    "snapshot.schema.json": "ff42265cbc60c9187058e139d222a9c70e92affc895b3c18eb94526a5797e3f0"
   }
 }

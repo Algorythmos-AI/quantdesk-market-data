@@ -13,7 +13,10 @@
     "armed": { "type": "boolean" },
     "arm_expires_at": { "oneOf": [{ "$ref": "#/$defs/ts" }, { "type": "null" }] },
     "kill_state": { "$ref": "#/$defs/kill_state" },
-    "engines": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/engine_state" } }
+    "engines": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/engine_state" } },
+    "gross_usd": { "description": "Optional. Gross exposure in dollars over every position at the broker (all engines and any delivery), from the positions read of this poll.", "$ref": "#/$defs/usd" },
+    "broker_position_count": { "description": "Optional. How many positions the broker holds on the account, from the same read.", "type": "integer", "minimum": 0, "maximum": 10000 },
+    "deliveries": { "description": "Optional. Stock delivered by an option exercise or assignment, by id only: the symbol stays in execution's journal.", "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/delivery" } }
   },
   "$defs": {
     "engine_state": {
@@ -30,6 +33,8 @@
         "latches": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/reason_code" } },
         "positions": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/position" } },
         "working_orders": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/working_order" } },
+        "entries_off_codes": { "description": "Optional. Why this engine's entries are off now (empty when they are on).", "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/reason_code" } },
+        "disarmed_codes": { "description": "Optional. Why the desk was last disarmed this session (empty when it was not).", "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/reason_code" } },
         "health": {
           "type": "object",
           "additionalProperties": false,
@@ -63,7 +68,22 @@
         "qty": { "type": "number", "minimum": -100000, "maximum": 100000 },
         "avg_price": { "oneOf": [{ "$ref": "#/$defs/price" }, { "type": "null" }] },
         "protected_at_broker": { "description": "True only when a resting protective stop for the whole quantity was seen at the broker on the last poll.", "type": "boolean" },
-        "stop_order_ids": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/broker_order_id" } }
+        "stop_order_ids": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/broker_order_id" } },
+        "mark_price": { "description": "Optional. The price of the last quote the gateway used for this position (an option's mid may be 0); null when it has none.", "oneOf": [{ "type": "number", "minimum": 0, "maximum": 1000000 }, { "type": "null" }] },
+        "mark_at": { "description": "Optional. When that quote was stamped; null with a null mark.", "oneOf": [{ "$ref": "#/$defs/ts" }, { "type": "null" }] }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "symbol_ref_only", "qty", "kind", "date", "closed"],
+      "properties": {
+        "id": { "description": "The handle the owner's close_delivery control names.", "type": "string", "pattern": "^dlv-[0-9]{8}-[0-9]{4}(?![\\s\\S])" },
+        "symbol_ref_only": { "description": "Always false: the entry carries neither the symbol nor a reference that decodes to it; the id is the only handle.", "const": false },
+        "qty": { "description": "Shares delivered; negative for a short delivery.", "type": "integer", "minimum": -1000000, "maximum": 1000000 },
+        "kind": { "description": "exercise or assignment, from the day's option activities; null when they did not say which.", "enum": ["exercise", "assignment", null] },
+        "date": { "description": "The New York session date of the delivery.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\\s\\S])" },
+        "closed": { "description": "True once the delivered position is flat.", "type": "boolean" }
       }
     },
     "working_order": {
