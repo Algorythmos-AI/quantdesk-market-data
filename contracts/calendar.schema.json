@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/calendar.schema.json",
+  "title": "Market calendar",
+  "description": "Every New York date from `from` to `to`, relayed by quantdesk-api from quantdesk-market-data's validated broker calendar. A closed day has open and close null; a date the calendar does not cover is never in the document (the api answers 503 instead).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "as_of", "from", "to", "days"],
+  "properties": {
+    "schema": { "const": "quantdesk/calendar@1" },
+    "as_of": { "description": "When market-data fetched the calendar.", "$ref": "#/$defs/ts" },
+    "from": { "$ref": "#/$defs/date" },
+    "to": { "$ref": "#/$defs/date" },
+    "days": { "type": "array", "maxItems": 400, "items": { "$ref": "#/$defs/day" } }
+  },
+  "$defs": {
+    "day": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["date", "open", "close", "half_day"],
+      "properties": {
+        "date": { "$ref": "#/$defs/date" },
+        "open": { "description": "The session's open with its New York offset; null on a closed day.", "oneOf": [{ "$ref": "#/$defs/ts" }, { "type": "null" }] },
+        "close": { "description": "The session's close with its New York offset; null on a closed day.", "oneOf": [{ "$ref": "#/$defs/ts" }, { "type": "null" }] },
+        "half_day": { "type": "boolean" }
+      }
+    },
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\\s\\S])" },
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])" }
+  }
+}
