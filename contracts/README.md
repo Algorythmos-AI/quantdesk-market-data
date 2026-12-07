@@ -8,7 +8,9 @@ TypeScript types are generated from these files; nothing is hand-copied.
 | `intent.schema.json` | an engine → quantdesk-execution. An order intent; its `intent_id` is derived from its terms (`quantdesk_core.ids`). |
 | `order_event.schema.json` | quantdesk-execution → journal and quantdesk-api. One step of an order's life; `raw` is the broker's answer as a JSON string. |
 | `control.schema.json` | owner and services → quantdesk-execution. `arm`, `disarm`, `kill`, `kill_clear`, `lease`. |
-| `snapshot.schema.json` | quantdesk-execution → quantdesk-api → console. Per-engine state; numbers and codes only. |
+| `snapshot.schema.json` | quantdesk-execution → quantdesk-api → console. Per-engine state; numbers and codes only. 0.2.0 adds optional `mark_price`/`mark_at` per position, `entries_off_codes`/`disarmed_codes` per engine, and `gross_usd`, `broker_position_count`, `deliveries[]` (ids only, never a symbol) on the account. |
+| `readiness.schema.json` | owner (`/data/config/readiness.json`) → quantdesk-api `GET /readiness` → console. Phase table and go-live checklist; short printable-ASCII text, bounded. |
+| `calendar.schema.json` | quantdesk-market-data `/calendar` → quantdesk-api `GET /calendar` → console. Every date in the range; a closed day has `open`/`close` null. |
 | `health.schema.json` | every service → quantdesk-api. Codes only. |
 | `ingest_radar.schema.json` | cloud routine → quantdesk-api. A copy of the production dashboard's radar edition schema. |
 | `ingest_options_edition.schema.json` | cloud routine → quantdesk-api. A copy of the production options edition schema. |
@@ -31,6 +33,9 @@ TypeScript types are generated from these files; nothing is hand-copied.
   only `$schema`, `$id`, `definitions` → `$defs` and the pattern spelling above (same accept set under ajv) changed, so the routines can send the same document to both
   targets unchanged. Their `schema` consts (`stocksdelta/...`) are the production ones. Do not add fields to them.
 - A breaking change bumps the document's `schema` const (`quantdesk/intent@1` → `@2`).
+- An optional field added to a closed object is not breaking for readers: every earlier document still validates, so
+  the const stays. It is breaking for a reader still on the old bundle, which refuses the new field: deploy the
+  readers (quantdesk-api, the console) before the producer starts sending it.
 
 ## The lock
 
