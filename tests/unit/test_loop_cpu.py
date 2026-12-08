@@ -498,6 +498,97 @@ def test_a_stale_held_mark_does_not_keep_a_session_open(tmp_path: Path) -> None:
     assert not mark.exists() and tape.verify(folder) == []
 
 
+def _age_marks(root: Path) -> None:
+    for m in (root / "2026-11-30").glob("*.held"):
+        old = m.stat().st_mtime - tape.HELD_MARK_TTL_S - 1
+        os.utime(m, (old, old))
+
+
+AFTER_CLOSE = tape.session_end("2026-11-30") + dt.timedelta(minutes=5)
+
+
+def test_rows_held_by_a_process_that_died_are_counted_when_the_archive_seals(tmp_path: Path, disk: Disk) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)  # the write fails: held, and the mark says so
+    del r  # killed: close() never runs
+    disk.broken = False
+    _age_marks(tmp_path)
+    sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    assert sealer.seal_due(AFTER_CLOSE) == ["2026-11-30"]
+    man = json.loads((tmp_path / "2026-11-30" / tape.MANIFEST).read_text())
+    assert man["dropped_rows"] == {"stop": 10}
+    assert any(x.endswith("complete=no") for x in _tape(tmp_path, "2026-11-30"))
+    assert list((tmp_path / "2026-11-30").glob("*.held")) == []
+
+
+def test_a_clean_close_counts_its_lost_rows_once(tmp_path: Path, disk: Disk) -> None:
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)
+    r.close()  # parts still fail; the dropped file is written; the mark is no longer needed
+    assert list((tmp_path / "2026-11-30").glob("*.held")) == []
+    disk.broken = False
+    _age_marks(tmp_path)
+    TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE)
+    man = json.loads((tmp_path / "2026-11-30" / tape.MANIFEST).read_text())
+    assert man["dropped_rows"] == {"late": 0, "stop": 10, "write": 0}
+
+
+def test_a_close_that_cannot_record_its_loss_leaves_the_mark_to_count_it(tmp_path: Path, disk: Disk) -> None:
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)  # mark written (only parts fail)
+    disk.parts_only = False  # now nothing can be written: not the dropped file either
+    r.close()
+    assert not tape.dropped_path(tmp_path, "2026-11-30").exists()
+    disk.broken = False
+    _age_marks(tmp_path)
+    TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE)
+    man = json.loads((tmp_path / "2026-11-30" / tape.MANIFEST).read_text())
+    assert man["dropped_rows"] == {"stop": 10}
+
+
+def test_a_session_whose_loss_cannot_be_recorded_is_not_sealed(tmp_path: Path, disk: Disk) -> None:
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)
+    del r
+    _age_marks(tmp_path)
+    disk.parts_only = False  # the dropped file cannot be written
+    assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE) == []
+    assert not (tmp_path / "2026-11-30" / tape.MANIFEST).exists()
+
+
+def test_a_restarted_process_adds_to_the_dropped_counts_of_the_session(tmp_path: Path, disk: Disk) -> None:
+    for _ in range(2):  # two processes in one session, each stopped with 10 rows it could not write
+        r = failing_recorder(tmp_path, {"t": 0.0})
+        opra_rows(r, 0, 10)
+        r.close()
+    assert json.loads(tape.dropped_path(tmp_path, "2026-11-30").read_text()) == {"late": 0, "stop": 20, "write": 0}
+
+
+def test_the_mark_counts_parts_held_in_the_backoff(tmp_path: Path, disk: Disk) -> None:
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)  # failed write: the mark says 10
+    opra_rows(r, 10, 10)  # in the backoff: compressed and held, not written
+    assert r.held_rows() == 20
+    assert json.loads((tmp_path / "2026-11-30" / "opra.held").read_text()) == {"rows": 20}
+
+
+def test_a_live_holder_keeps_its_mark_fresh_past_the_ttl(tmp_path: Path, disk: Disk) -> None:
+    clock = {"t": 0.0}
+    r = failing_recorder(tmp_path, clock)
+    opra_rows(r, 0, 10)
+    _age_marks(tmp_path)  # 15 minutes with no new event (the 30 s tape loop still flushes)
+    clock["t"] += tape.WRITE_RETRY_MAX_S
+    r.flush()  # the retry fails again and rewrites the mark
+    assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE) == []
+
+
 def test_seal_due_does_not_seal_a_session_this_recorder_holds_rows_for(tmp_path: Path, disk: Disk) -> None:
     clock = {"t": 0.0}
     r = failing_recorder(tmp_path, clock)
@@ -566,6 +657,33 @@ def test_a_session_sealed_elsewhere_is_never_compressed(tmp_path: Path, monkeypa
 
 
 # ---- the memory bound is in bytes ----
+def test_a_large_batch_is_written_as_parts_of_flush_rows_with_each_events_released(
+    tmp_path: Path, disk: Disk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk.broken = False
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, flush_rows=10)
+    r._writer = object()  # type: ignore[assignment]  # a stalled writer: full buffers only wake it
+    for i in range(35):  # one event per frame (a frame is never split across parts)
+        opra_rows(r, i, 1)
+    r._writer = None
+    sizes: list[int] = []
+    real = gzip.compress
+
+    def counting(data: bytes, *a: Any, **k: Any) -> bytes:
+        sizes.append(data.count(b"\n"))
+        sizes.append(-r._inflight)  # what is still counted in flight once this part is encoded
+        return real(data, *a, **k)
+
+    monkeypatch.setattr(gzip, "compress", counting)
+    assert r.flush() == 35
+    # four parts (10, 10, 10, 5), and the in-flight count falls as each part is encoded
+    assert sizes == [10, -35, 10, -25, 10, -15, 5, -5]
+    parts = sorted((tmp_path / "2026-11-30").glob("opra-*.jsonl.gz"))
+    assert [p.name for p in parts] == [f"opra-000{i}.jsonl.gz" for i in range(1, 5)]
+    rows = [json.loads(x)["ev"]["n"] for p in parts for x in gzip.decompress(p.read_bytes()).splitlines()]
+    assert rows == list(range(35))
+
+
 def test_the_memory_bound_counts_buffered_in_flight_and_held_bytes(tmp_path: Path, disk: Disk) -> None:
     clock = {"t": 0.0}
     r = failing_recorder(tmp_path, clock, flush_rows=10**6, max_buffer_bytes=100 * tape.ROW_BYTES)
