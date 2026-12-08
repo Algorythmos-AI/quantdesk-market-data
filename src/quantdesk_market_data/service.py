@@ -701,6 +701,7 @@ class Service:
         s = self.budget.snapshot()
         s["last_rate_headers"] = dict(self.rest.last_rate_headers)
         s["requests_sent"] = self.rest.requests_sent
+        s["forbidden_by_route"] = dict(self.rest.forbidden_by_route)
         return s
 
     # ---- health (contract: health.schema.json) ----
