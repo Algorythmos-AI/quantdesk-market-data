@@ -735,6 +735,8 @@ class Service:
             "ok" if not self.calendar_degraded else "down",
             None if not self.calendar_degraded else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
         )
+        for cls in sorted(self.rest.routes_forbidden):  # a route the desk can do without: degraded, never down
+            add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None

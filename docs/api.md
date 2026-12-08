@@ -16,7 +16,10 @@ is published on the host). No authentication: reachability is the control. Every
    answered 200 (`/entitlement`) and a validated broker calendar is loaded (see "calendar: degraded" below). Entitlement lost (a 403 on any
    data-host route except the news and corporate-actions routes, or a stream 409) closes it again at once. A 403 on the
    news or corporate-actions route makes only that route answer `503 DATA_ROUTE_FORBIDDEN_403`; quote, bar and
-   snapshot routes go on being served. Execution disarms on lost entitlement.
+   snapshot routes go on being served. For 5 minutes after such a 403 the route answers the same 503 without asking
+   the data host (no budget token, no further log line); then it is asked again. The owner gets one priority-2 page
+   per route class per New York day (resolved by the next 200 on that route), and `/health` carries a `degraded`
+   check `route_news` or `route_corporate_actions` until that 200. Execution disarms on lost entitlement.
 4. **Quality codes are reasons, not warnings.** Any code in `quality.codes` means "not fit to trade on".
 5. **`age_s` is computed by the service at `served_at`**, from the exchange timestamp. Stocks are fit up to 2.0 s,
    options up to 5.0 s; a quote stamped more than 2 s ahead of the host clock is `QUOTE_FUTURE` (#725), never fresh.
@@ -227,14 +230,18 @@ metadata request since has been refused with a 403 (a 403 on the news or corpora
 ```
 
 `rate_per_min` is halved by any 429 and never raised automatically; `halvings` counts them. A halved budget pages the
-owner. `forbidden_by_route` counts the 403 answers on the routes that do not close the
-entitlement gate, by route class (`news`, `corporate_actions`), since the service started.
+owner. `forbidden_by_route` counts the 403 answers of the data host on the routes that do not close the
+entitlement gate, by route class (`news`, `corporate_actions`), since the service started. A 503 answered from the
+5-minute cache is not a data-host answer and is not counted.
 
 ## `GET /health`
 
 The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
 `degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
-`tape`, each `ok`, `degraded` or `down` with a reason code or null.
+`tape`, each `ok`, `degraded` or `down` with a reason code or null. While the last answer of the news or the
+corporate-actions route was a 403, a check `route_news` or `route_corporate_actions` is added: `degraded`, code
+`DATA_ROUTE_FORBIDDEN_403`. It is never `down`, so it cannot make the service `down`, and it goes with the next 200 on
+that route.
 
 Two response headers carry the event-loop lag since the service started (`looplag.LoopLag`: a task that sleeps one
 second and records how late it woke): `x-qd-loop-lag-max-ms` and `x-qd-loop-lag-p99-ms`. The body is the contract and
