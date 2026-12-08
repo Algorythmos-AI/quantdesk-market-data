@@ -624,7 +624,15 @@ def test_a_restarted_process_still_reports_the_sessions_drops(tmp_path: Path) ->
     (tmp_path / tape.DROPPED_DIR).mkdir()
     tape.dropped_path(tmp_path, "2026-11-30").write_text('{"late":2,"stop":0,"write":0}\n')
     r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # a new process, nothing dropped yet
+    r.refresh_drops()  # the service does this at start and on every tape-loop pass, off the loop
     assert r.dropped_in("2026-11-30") == 2 and r.dropped_in("2026-11-29") == 0
+
+
+async def _tape_check(svc: Any) -> tuple[str, str | None]:
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
+    doc = (await c.get("/health")).json()
+    check = next(x for x in doc["checks"] if x["name"] == "tape")
+    return check["status"], check.get("code")
 
 
 async def test_health_stays_degraded_across_a_restart(tmp_path: Path) -> None:
@@ -633,8 +641,34 @@ async def test_health_stays_degraded_across_a_restart(tmp_path: Path) -> None:
     (root / tape.DROPPED_DIR).mkdir(parents=True)
     tape.dropped_path(root, "2026-11-30").write_text('{"late":0,"stop":3,"write":0}\n')  # T0 is in 2026-11-30
     assert await svc.gate.probe()
-    tape_check = next(c for c in svc.health()["checks"] if c["name"] == "tape")
-    assert (tape_check["status"], tape_check["code"]) == ("degraded", "TAPE_ROWS_DROPPED")
+    await svc.start()  # reads the dropped files off the loop
+    try:
+        assert await _tape_check(svc) == ("degraded", "TAPE_ROWS_DROPPED")
+    finally:
+        await svc.stop()
+
+
+async def test_health_shows_drops_the_archive_counts_for_the_previous_unsealed_session(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path)
+    root = svc.recorder.root
+    assert await svc.gate.probe()
+    assert await _tape_check(svc) == ("ok", None)
+    (root / "2026-11-27").mkdir(parents=True)  # the previous session, past its close, held open by a hold
+    tape.add_dropped(root, "2026-11-27", {"stop": 4})  # the archive counts a dead process's rows there
+    await asyncio.to_thread(svc.recorder.refresh_drops)  # the tape loop's pass
+    assert await _tape_check(svc) == ("degraded", "TAPE_ROWS_DROPPED")
+    TapeRecorder(root, free_bytes=lambda p: 10**12).seal("2026-11-27")  # once sealed it is the manifest's to say
+    await asyncio.to_thread(svc.recorder.refresh_drops)
+    assert await _tape_check(svc) == ("ok", None)
+
+
+def test_a_reading_never_lowers_a_sessions_drop_count(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    r._drop("2026-11-30", "late", 5)
+    r.flush()  # the file says 5, and so does the recorder
+    tape.dropped_path(tmp_path, "2026-11-30").write_text('{"late":1}\n')  # an older total read back (a race)
+    r.refresh_drops()
+    assert r.dropped_in("2026-11-30") == 5
 
 
 def test_two_processes_add_to_the_dropped_file_and_never_lose_counts(tmp_path: Path) -> None:
@@ -801,13 +835,23 @@ def test_a_stuck_writer_never_makes_the_caller_wait_at_the_byte_bound(tmp_path: 
     assert r.dropped_in("2026-11-30") == 10
 
 
-def test_a_writer_that_does_not_flush_makes_the_caller_flush_at_the_bound(tmp_path: Path) -> None:
+def test_with_a_writer_the_caller_never_flushes_even_with_the_io_lock_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     r = TapeRecorder(tmp_path, flush_rows=10, max_buffer_bytes=20 * tape.ROW_BYTES, free_bytes=lambda p: 10**12)
     r._writer = object()  # type: ignore[assignment]  # woken, never runs; the io lock is free
+    called: list[str] = []
+
+    def no_flush(force: bool = False) -> int:
+        called.append("flush")
+        return 0
+
+    monkeypatch.setattr(r, "_flush", no_flush)
     opra_rows(r, 0, 10)
     opra_rows(r, 10, 10)
-    opra_rows(r, 20, 10)  # at the bound: the caller takes the free io lock and flushes
-    assert r.inline_flushes == 1 and r.backlog_dropped == 0 and r.pending_rows() == 0
+    opra_rows(r, 20, 10)  # at the bound: the writer is woken, the frame is counted and dropped, the loop goes on
+    assert called == [] and r.inline_flushes == 0 and r.backlog_dropped == 10 and r._wake.is_set()
+    assert r.pending_rows() == 20
     r._writer = None
 
 
@@ -885,7 +929,7 @@ def test_seal_waits_for_a_part_being_written(tmp_path: Path) -> None:
     assert done.wait(5.0) and (tmp_path / "2026-11-30" / tape.MANIFEST).exists()
 
 
-@pytest.mark.parametrize(("ahead", "sealed"), [(250.0, False), (350.0, True)])
+@pytest.mark.parametrize(("ahead", "sealed"), [(301.0, False), (850.0, False), (950.0, True)])
 def test_a_mark_slightly_in_the_future_is_fresh_and_far_ahead_is_stale(
     tmp_path: Path, disk: Disk, ahead: float, sealed: bool
 ) -> None:
@@ -899,15 +943,11 @@ def test_a_mark_slightly_in_the_future_is_fresh_and_far_ahead_is_stale(
     assert out == (["2026-11-30"] if sealed else [])
 
 
-def test_drops_written_by_another_process_show_within_a_minute(tmp_path: Path) -> None:
-    clock = {"t": 0.0}
-    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, monotonic=lambda: clock["t"])
-    assert r.dropped_in("2026-11-30") == 0
-    tape.add_dropped(tmp_path, "2026-11-30", {"stop": 4})  # the archive counts a dead process's rows
-    clock["t"] += 30.0
-    assert r.dropped_in("2026-11-30") == 0
-    clock["t"] += 31.0
-    assert r.dropped_in("2026-11-30") == 4
+def test_dropped_in_never_reads_the_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    tape.add_dropped(tmp_path, "2026-11-30", {"stop": 4})
+    monkeypatch.setattr(tape, "read_dropped", lambda *a: pytest.fail("read on the caller (the event loop)"))
+    assert r.dropped_in("2026-11-30") == 0  # until the tape loop's pass reads it, off the loop
 
 
 def test_p2_report_says_unknown_for_a_session_sealed_before_drops_were_counted(tmp_path: Path) -> None:
@@ -921,6 +961,46 @@ def test_p2_report_says_unknown_for_a_session_sealed_before_drops_were_counted(t
     old = {k: v for k, v in doc.items() if k != "dropped_rows"}  # a manifest from before this change
     (folder / tape.MANIFEST).write_text(json.dumps(old))
     assert any(x.endswith("complete=unknown") for x in _tape(tmp_path, "2026-11-30"))
+
+
+def test_late_rows_after_the_seal_are_counted_and_p2_report_says_incomplete(tmp_path: Path) -> None:
+    """The review's case: rows buffered, the archive seals, then the service flushes."""
+    from quantdesk_market_data.p2_report import _tape
+
+    svc = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, flush_rows=10)
+    opra_rows(svc, 0, 5)  # buffered, not yet written
+    (tmp_path / "2026-11-30").mkdir()
+    other = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    opra_rows(other, 100, 3)
+    other.flush()  # a part exists
+    doc = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal("2026-11-30")
+    assert doc is not None and doc["dropped_rows"] == {}
+    svc.flush()
+    assert svc.late_dropped == 5 and tape.read_dropped(tmp_path, "2026-11-30")["late"] == 5
+    assert [p.name for p in (tmp_path / "2026-11-30").glob("*.jsonl.gz")] == ["opra-0001.jsonl.gz"]  # no new part
+    line = next(x for x in _tape(tmp_path, "2026-11-30") if "complete=" in x)
+    assert "dropped_late=5" in line and line.endswith("complete=no")
+
+
+def test_a_low_disk_marks_the_held_rows_so_the_archive_does_not_seal_over_them(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 0, flush_rows=10)
+    opra_rows(r, 0, 10)  # latched: the 10 rows stay held
+    assert r.stopped_for_disk and r.held_rows() == 10
+    assert json.loads((tmp_path / "2026-11-30" / "opra.held").read_text()) == {"rows": 10}
+    assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE) == []
+
+
+def test_one_unreadable_dropped_file_does_not_stop_the_other_seals_or_the_page(tmp_path: Path) -> None:
+    for s in ("2026-11-26", "2026-11-27"):
+        (tmp_path / s).mkdir()
+        (tmp_path / s / "opra-0001.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    (tmp_path / tape.DROPPED_DIR / "2026-11-26.json").mkdir(parents=True)  # unreadable: a directory
+    pages = RecordingPages()
+    sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, pages=pages)
+    late = tape.session_end("2026-11-27") + dt.timedelta(hours=2)
+    assert sealer.seal_due(late) == ["2026-11-27"]
+    assert "md-tape-seal-failed-2026-11-26" in pages.fired_keys()
+    assert "md-tape-unsealed-2026-11-26" in pages.fired_keys()
 
 
 # ---- mutants the review found alive ----

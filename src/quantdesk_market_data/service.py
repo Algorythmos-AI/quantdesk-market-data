@@ -147,6 +147,7 @@ class Service:
         await self._probe_gate()
         log.info("entitlement probed", extra={"ok": self.gate.ok})
         self.recorder.start_writer()  # full tape buffers are written on the recorder's thread, never on the loop
+        await asyncio.to_thread(self.recorder.refresh_drops)  # drop counts of open sessions, read off the loop
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
@@ -244,6 +245,7 @@ class Service:
             try:
                 await asyncio.to_thread(self.recorder.flush)
                 await asyncio.to_thread(self.recorder.seal_due, self._now())
+                await asyncio.to_thread(self.recorder.refresh_drops)
             except Exception as e:  # noqa: BLE001
                 self._failed("tape", e)
 
@@ -735,8 +737,8 @@ class Service:
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
-        # rows of the current session that were dropped (late, a failing disk): the session's tape is not complete
-        dropped = self.recorder.dropped_in(session_key(now)) > 0
+        # rows dropped from the current session or one not sealed yet: that session's tape is not complete
+        dropped = self.recorder.open_dropped(session_key(now)) > 0
         add(
             "tape",
             "down" if tape_bad else "degraded" if dropped else "ok",

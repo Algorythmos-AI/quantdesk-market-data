@@ -26,7 +26,8 @@ session key is cached until the session's 17:00 boundary, and whether a session 
 once a second per session (this recorder's own `seal` marks it at once). Before every part the writer takes the
 session's flock (`<root>/locks/<session>.lock`, outside the session folder), asks for the manifest and writes the part
 under it; `seal` writes the manifest under the same flock. So in any process a part lands before the manifest (and is
-listed in it) or not at all (its rows are counted late).
+listed in it) or not at all (its rows are counted late). The lock files are kept (empty, one per session): removing a
+flock file safely needs every user of it to agree, and #17's prune is the place to delete it with its session.
 
 Backpressure is bounded and explicit. With `MAX_PENDING_PARTS` parts' worth of rows waiting the writer is behind:
 the caller still only wakes it, and `behind` counts it. Memory is bounded in bytes, by one total: each buffered frame
@@ -34,8 +35,9 @@ is charged `WIRE_FACTOR` times its length on the wire, at least `ROW_BYTES` a ro
 times the wire size: about 990 B a SIP event, 460-600 B an OPRA one; a large event costs less per byte, so it is
 never under-counted), rows the writer is encoding at `INFLIGHT_FACTOR` times their charge, and the compressed parts
 held. Once the total reaches `MAX_BUFFER_BYTES` (checked before each frame, so at most one frame past it) and the
-writer has not caught up, the caller flushes if the io lock is free (`inline_flushes`); if the writer holds it (stuck
-in a write) the caller never waits: the frame's rows are dropped and counted (`backlog`) and the loop goes on.
+writer has not caught up, the caller never flushes (no encoding, gzip, fsync or lock wait on the loop): it wakes the
+writer, and the frame's rows are dropped and counted (`backlog`). Only a recorder with no writer (the archive job)
+flushes on the caller.
 Measured (tracemalloc, writes failing, a stalled writer, the bound reached): 253 MiB peak for SIP rows of a 1 GiB
 container.
 
@@ -52,12 +54,15 @@ in `stop_dropped`.
 
 Every dropped row (late for a sealed session, a failing disk, a stop, the disk-low latch, a stuck writer at the
 bound) is counted per session and written to `<root>/dropped/<session>.json` (outside the session folder: nothing
-sealed changes). Every process adds to it by read, add, write under one flock (`dropped/.lock`), and `dropped_in`
-reads it again at most every `DROPPED_RECHECK_S`, so a restart, or a count the archive job adds, still shows. A
-`.held` mark more than `HELD_MARK_SKEW_S` in the future counts as stale. A session still unsealed `UNSEALED_PAGE_S`
-after its close (plus grace) pages once (`TAPE_SESSION_UNSEALED`). `seal` always copies the counts into the manifest
-as `dropped_rows` ({} for none), so a session with missing rows never looks complete; p2-report prints
-`complete=unknown` for a manifest without the key (sealed before drops were counted). Not counted: rows still
+sealed changes). Every process adds to it by read, add, write under one flock (`dropped/.lock`). `refresh_drops`
+(off the loop: at start and every tape-loop pass) reads the files of every session not sealed yet, never lowering a
+count, and `/health` reports drops of the current session and of any unsealed one (`open_dropped`), so a restart, or
+a count the archive job adds to a past session, still shows. A `.held` mark more than `HELD_MARK_SKEW_S` in the
+future counts as stale. A session still unsealed `UNSEALED_PAGE_S` after its close (plus grace) pages once
+(`TAPE_SESSION_UNSEALED`); a seal that fails for one session pages (`TAPE_SEAL_FAILED`) and the others go on. `seal` always copies the counts into the manifest
+as `dropped_rows` ({} for none), so a session with missing rows never looks complete; rows counted after the seal (a
+late part) stay in the dropped file, and p2-report takes the larger of the two per cause. It prints
+`complete=unknown` for a manifest without the key (sealed before drops were counted) and no drops in the file. Not counted: rows still
 buffered when the process is killed (at most one in-flight batch).
 """
 
@@ -101,8 +106,7 @@ WRITE_RETRY_S: Final = 5.0  # after a failed part write, the next try; doubling 
 WRITE_RETRY_MAX_S: Final = 300.0
 MAX_HELD_BYTES: Final = MAX_BUFFER_BYTES // 2  # compressed parts held while writes fail; beyond, new rows are dropped
 UNSEALED_PAGE_S: Final = 1800.0  # a session still unsealed this long after its close (plus grace) pages
-HELD_MARK_SKEW_S: Final = 300.0  # a mark up to this far in the future is fresh (an NTP step back)
-DROPPED_RECHECK_S: Final = 60.0  # how often `dropped_in` reads the dropped file again
+HELD_MARK_SKEW_S: Final = 900.0  # a mark up to this far in the future is fresh (a clock step back, with margin)
 LOCK_DIR: Final = "locks"  # <root>/locks/<session>.lock: one flock per session, shared by every process
 HELD_MARK_SUFFIX: Final = ".held"  # `<stream>.held` in a session folder: another process holds rows for it
 HELD_MARK_TTL_S: Final = 900.0  # a `.held` file older than this is from a process that is gone
@@ -243,7 +247,8 @@ class TapeRecorder:
         self._marked: set[tuple[str, str]] = set()  # (session, stream) with a `.held` file written by this recorder
         self._dropped: dict[str, dict[str, int]] = {}  # session -> {"late", "write", "stop"} rows not yet on disk
         self._dropped_dirty: set[str] = set()  # sessions whose dropped file is behind
-        self._dropped_seen: dict[str, tuple[int, float]] = {}  # session -> (rows in its dropped file, when read)
+        self._dropped_seen: dict[str, int] = {}  # session -> rows in its dropped file, as read or written (never lower)
+        self._open_sessions: set[str] = set()  # unsealed sessions found by the last `refresh_drops`
         self._unsealed_paged: set[str] = set()
         self._write_failures = 0
         self._retry_at = 0.0  # monotonic time before which no write is tried again
@@ -258,7 +263,7 @@ class TapeRecorder:
         self.write_dropped = 0  # rows dropped because writes failed until the memory bound was reached
         self.stop_dropped = 0  # rows still held, unwritable, when the recorder was closed
         self.rows_recorded = 0
-        self.inline_flushes = 0  # full buffers flushed on the caller's thread because the writer was stuck
+        self.inline_flushes = 0  # kept for the ledger row: with a writer the caller never flushes, so it stays 0
         self.behind = 0  # full buffers that found the writer past its high-water mark (the caller only woke it)
         self.writer_flushes = 0
         self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
@@ -338,21 +343,46 @@ class TapeRecorder:
             self._dropped_dirty.add(session)
 
     def dropped_in(self, session: str) -> int:
-        """Rows of `session` dropped, whatever the cause and whichever process dropped them: the session's dropped
-        file (read once per session, so a restart still reports the session's drops) plus what is not written yet."""
-        now = self._monotonic()
+        """Rows of `session` dropped, whatever the cause and whichever process dropped them: its dropped file as last
+        read by `refresh_drops` or written here, plus what is not written yet. Never reads the disk (the loop calls it)."""
         with self._lock:
-            known = self._dropped_seen.get(session)
-        if known is None or not 0 <= now - known[1] < DROPPED_RECHECK_S:  # read again at most once a minute
+            return self._dropped_seen.get(session, 0) + sum(self._dropped.get(session, {}).values())
+
+    def open_dropped(self, current: str) -> int:
+        """Rows dropped from the current session and from every session not sealed yet (the archive counts a dead
+        process's rows in a session only after its close: they show here until the manifest carries them)."""
+        with self._lock:
+            sessions = {current, *self._open_sessions}
+        return sum(self.dropped_in(s) for s in sessions)
+
+    def refresh_drops(self) -> None:
+        """Read the dropped file of every unsealed session (and those this recorder knows). Disk reads: call it off the
+        event loop (the service does, at start and on every tape-loop pass). A reading never lowers a count."""
+        found: set[str] = set()  # sessions with a dropped file and no manifest (sealed ones are the manifest's)
+        try:
+            files = list((self.root / DROPPED_DIR).glob("*.json"))
+        except OSError:
+            return
+        for f in files:
+            session = f.name[: -len(".json")]
             try:
-                total = sum(read_dropped(self.root, session).values())
-            except OSError:
-                total = known[0] if known else 0
-            known = (total, now)
-            with self._lock:
-                self._dropped_seen[session] = known
+                session_end(session)
+            except ValueError:
+                continue
+            if not (self.root / session / MANIFEST).exists():
+                found.add(session)
         with self._lock:
-            return known[0] + sum(self._dropped.get(session, {}).values())
+            known = set(self._dropped_seen) | set(self._dropped)
+        totals: dict[str, int] = {}
+        for session in found | known:
+            try:
+                totals[session] = sum(read_dropped(self.root, session).values())
+            except OSError:
+                continue
+        with self._lock:
+            for session, n in totals.items():
+                self._dropped_seen[session] = max(self._dropped_seen.get(session, 0), n)
+            self._open_sessions = found
 
     # ---- the sink the stream state calls ----
     def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
@@ -417,23 +447,16 @@ class TapeRecorder:
         if failing:  # writes are failing and the tape is at its memory bound: counted, dropped
             self._drop(key, "write", len(events))
             return
-        if self._writer is None:
+        if self._writer is None:  # no writer (the archive job, a test): the caller flushes, as before
             with self._lock:
                 self._append(k, item)
             self.flush()
             return
-        # at the bound with a writer that has not caught up: the caller flushes if the io lock is free, and never waits
-        # for it (a writer stuck in a write holds it): then the rows are counted and dropped, and the loop goes on
-        if not self._io_lock.acquire(blocking=False):
-            self._drop(key, "backlog", len(events))
-            return
-        try:
-            with self._lock:
-                self._append(k, item)
-            self.inline_flushes += 1
-            self._flush()
-        finally:
-            self._io_lock.release()
+        # at the bound with a writer that has not caught up: the caller never encodes, compresses, fsyncs or waits on a
+        # lock. The writer is woken, the frame's rows are counted and dropped (`backlog`), and the loop goes on.
+        self._idle.clear()
+        self._wake.set()
+        self._drop(key, "backlog", len(events))
 
     def _append(self, k: tuple[str, str], item: tuple[int, tuple[Any, ...], int]) -> bool:
         """Buffer one frame. Call with `_lock` held. True when the buffer holds a part's worth of rows."""
@@ -551,6 +574,7 @@ class TapeRecorder:
                     if self._free(self.root) < self._min_free:
                         self.stopped_for_disk = True
                         page(self._pages, "md-tape-disk", "TAPE_DISK_LOW", 5)
+                        self._mark_held()  # the rows stay held: no other process may seal over them
                         return written
                     with session_lock(self.root, session):  # no seal, in any process, between the check and the write
                         if (folder / MANIFEST).exists():
@@ -626,7 +650,7 @@ class TapeRecorder:
                     d[c] -= n  # what was written; anything dropped meanwhile stays for the next write
                 if any(d.values()):
                     self._dropped_dirty.add(session)
-                self._dropped_seen[session] = (sum(total.values()), self._monotonic())
+                self._dropped_seen[session] = max(self._dropped_seen.get(session, 0), sum(total.values()))
 
     @property
     def write_backoff(self) -> bool:
@@ -738,7 +762,13 @@ class TapeRecorder:
                         except OSError:
                             pass  # the loss cannot be recorded: the session stays unsealed until the next try
                         else:
-                            if self.seal(p.name) is not None:
+                            try:
+                                doc = self.seal(p.name)
+                            except OSError:  # this session only (an unreadable dropped file, say): page, go on
+                                log.error("tape seal failed", extra={"session": p.name})
+                                page(self._pages, f"md-tape-seal-failed-{p.name}", "TAPE_SEAL_FAILED", 4)
+                                doc = None
+                            if doc is not None:
                                 sealed.append(p.name)
                                 continue
                     overdue = now >= session_end(p.name) + dt.timedelta(seconds=grace_s + UNSEALED_PAGE_S)

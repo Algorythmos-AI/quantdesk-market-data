@@ -51,17 +51,18 @@ DROP_KEYS = tuple(f"{c}_dropped" for c in DROP_CAUSES)
 
 
 def _dropped(root: Path, session: str, man: Any) -> str:
-    """Rows of the session the service dropped (the manifest's `dropped_rows`, else the recorder's dropped file): a
-    session with any is never complete. A manifest without `dropped_rows` was sealed before drops were counted: unknown."""
+    """Rows of the session the service dropped, per cause the larger of the manifest's `dropped_rows` and the dropped
+    file (which goes on counting after the seal): a session with any is never complete. A manifest without
+    `dropped_rows` was sealed before drops were counted: unknown, unless the file shows drops."""
     sealed = isinstance(man, dict)
-    d = man.get("dropped_rows") if sealed else None
-    if not isinstance(d, dict):
-        try:
-            d = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            d = None
-    d = d if isinstance(d, dict) else {}
-    counts = {c: _int(d.get(c)) for c in DROP_CAUSES}
+    m = man.get("dropped_rows") if sealed else None
+    m = m if isinstance(m, dict) else {}
+    try:  # rows can be counted after the seal (late rows of a session sealed meanwhile): the file can be ahead
+        f = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        f = None
+    f = f if isinstance(f, dict) else {}
+    counts = {c: max(_int(m.get(c)), _int(f.get(c))) for c in DROP_CAUSES}
     if any(counts.values()):
         complete = "no"
     elif sealed and "dropped_rows" not in man:
