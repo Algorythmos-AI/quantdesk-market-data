@@ -68,7 +68,7 @@ async def connect_websocket(url: str, headers: dict[str, str]) -> Socket:
 
 
 class Handler(Protocol):
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None: ...
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
     def on_up(self, stream: str) -> None: ...
     def on_down(self, stream: str, reason: str) -> None: ...
     def on_subscription(self, stream: str, doc: dict[str, Any]) -> None: ...
@@ -93,6 +93,40 @@ def _plain(v: Any) -> Any:
     return v
 
 
+_SCALARS: Final = frozenset({str, int, float, bool, type(None)})
+
+
+class _StampText:
+    """`_plain`'s string for a msgpack Timestamp, with the seconds part kept for the next call: events arrive in time
+    order, so most share their second with the one before and only the nanoseconds are formatted."""
+
+    def __init__(self) -> None:
+        self._sec: int | None = None
+        self._base = ""
+
+    def __call__(self, v: msgpack.Timestamp) -> str:
+        if v.seconds != self._sec:
+            self._base = dt.datetime.fromtimestamp(v.seconds, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            self._sec = v.seconds
+        return f"{self._base}.{v.nanoseconds:09d}Z"
+
+
+def _plain_docs(out: Any, stamp: _StampText) -> list[dict[str, Any]]:
+    """`_plain` over a decoded frame, the same values, without walking every value in Python: a stream event is a flat
+    map of strings and numbers, so only a value of another type (the timestamp extension, a list, raw bytes) is
+    converted, in place in the freshly decoded map, by `_plain` itself (a Timestamp by `stamp`, which gives the
+    same string)."""
+    if not isinstance(out, dict | list):  # not a frame of events: exactly the general path, errors included
+        p = _plain(out)
+        return [p] if isinstance(p, dict) else [m for m in p if isinstance(m, dict)]
+    docs = [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+    for d in docs:
+        fix = [(k, v) for k, v in d.items() if v.__class__ not in _SCALARS]
+        for k, v in fix:
+            d[k] = stamp(v) if v.__class__ is msgpack.Timestamp else _plain(v)
+    return docs
+
+
 class JsonCodec:
     headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
 
@@ -109,13 +143,15 @@ class MsgpackCodec:
 
     headers: ClassVar[dict[str, str]] = {"Content-Type": "application/msgpack"}
 
+    def __init__(self) -> None:
+        self._stamp = _StampText()
+
     def encode(self, msg: dict[str, Any]) -> bytes:
         return bytes(msgpack.packb(msg))
 
     def decode(self, frame: str | bytes) -> list[dict[str, Any]]:
         raw = frame.encode() if isinstance(frame, str) else frame
-        out = _plain(msgpack.unpackb(raw, raw=False))
-        return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+        return _plain_docs(msgpack.unpackb(raw, raw=False), self._stamp)
 
 
 class Backoff:
@@ -364,7 +400,7 @@ class StreamClient:
                 data.append(d)
         if data:
             self.last_message_at = recv
-            self._handler.on_events(self.name, data, recv)
+            self._handler.on_events(self.name, data, recv, size=len(frame))
 
     def status(self) -> dict[str, Any]:
         return {

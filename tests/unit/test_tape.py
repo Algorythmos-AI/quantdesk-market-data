@@ -183,27 +183,42 @@ def test_rows_keep_their_order_within_a_feed_across_writer_flushes(tmp_path: Pat
     assert r.rows_recorded == 2 * i and r.inline_flushes == 0
 
 
-def test_the_writer_backlog_is_bounded_beyond_it_the_caller_flushes_as_before_and_is_counted(tmp_path: Path) -> None:
+def test_a_writer_behind_its_mark_is_only_woken_and_past_the_bound_the_caller_never_waits(tmp_path: Path) -> None:
+    """Loop CPU: a writer past its high-water mark used to make the event loop gzip the whole backlog. Now the caller
+    only wakes it (counted in `behind`) up to the memory bound; beyond that, with the writer inside a write (holding the
+    io lock), the caller does not wait for it: the rows are dropped and counted (`backlog`)."""
     gate = threading.Event()
+    flushers: list[str] = []
 
     def free(p: Path) -> int:
+        flushers.append(threading.current_thread().name)
         if threading.current_thread().name == "tape-writer":
             gate.wait(5.0)  # the writer's first flush is slow (a slow disk)
         return 10**12
 
     pages = RecordingPages()
-    r = TapeRecorder(tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, free_bytes=free)
+    r = TapeRecorder(
+        tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, max_buffer_bytes=9 * 1024, free_bytes=free
+    )
     r.start_writer()
     r.record("sip", [{"T": "q", "n": i} for i in range(3)], T)  # the writer takes these and stalls
+    for _ in range(500):
+        if r.pending_rows() == 0 and flushers:
+            break
+        threading.Event().wait(0.01)
     r.record("sip", [{"T": "q", "n": i} for i in range(3, 6)], T)  # pending 3: wakes the writer again
-    threading.Timer(0.2, gate.set).start()
-    r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: the caller writes
-    assert r.inline_flushes == 1
+    r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: still only woken
+    assert r.inline_flushes == 0 and r.behind == 1 and flushers == ["tape-writer"]
+    r.record("sip", [{"T": "q", "n": i} for i in range(9, 12)], T)  # pending 9 = the memory bound: still taken
+    r.record("sip", [{"T": "q", "n": i} for i in range(12, 15)], T)  # past the bound, and the writer is stuck
+    assert r.inline_flushes == 0 and r.backlog_dropped == 3
+    gate.set()
     assert r.wait_idle(5.0)
     r.stop_writer()
     r.flush()
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
-    assert rows == list(range(9)) and r.rows_recorded == 9  # nothing lost, nothing out of order
+    assert rows == list(range(12)) and r.rows_recorded == 12  # in order; the 3 refused are counted, not lost unseen
+    assert r.dropped_in("2026-11-30") == 3
     assert pages.fired == []  # backpressure is counted, not paged
 
 
@@ -248,7 +263,8 @@ def test_a_failure_other_than_an_oserror_does_not_end_the_writer_thread(tmp_path
     r.record("sip", [{"T": "q", "n": 2}, {"T": "q", "n": 3}], T)  # the next full buffer is still written by the writer
     assert r.wait_idle(5.0) and r.writer_flushes == 2 and r.writer_errors == 1
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
-    assert rows == [2, 3] and r.rows_recorded == 2  # the failed flush's rows are gone, as before; counted, not silent
+    # the failed flush's part was already compressed and held: the next flush writes it first, so nothing is lost
+    assert rows == [0, 1, 2, 3] and r.rows_recorded == 4
     r.stop_writer()
 
 

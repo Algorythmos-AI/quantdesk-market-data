@@ -23,6 +23,7 @@ from quantdesk_market_data.errors import DataAuthError, RateLimited, UpstreamErr
 from quantdesk_market_data.feeds import DATA_HOST, OPTION_FEED, STOCK_FEED, require_feed
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, parse_occ
+from quantdesk_market_data.offload import json_of
 from quantdesk_market_data.pages import Pages, page, recovered
 
 TIMEOUT_S: Final = 10.0
@@ -112,7 +113,7 @@ class DataRest:
             recovered(self._pages, key, key.replace("md-data-", "DATA_").replace("-", "_").upper())
         self._paged.clear()
         try:
-            return r.json()
+            return await json_of(r)
         except ValueError:
             raise UpstreamError("UPSTREAM_NOT_JSON") from None
 

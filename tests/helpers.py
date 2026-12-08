@@ -175,7 +175,7 @@ class Events:
         self.subs: list[dict[str, Any]] = []
         self.lost: list[str] = []
 
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
         self.events.append((stream, events))
 
     def on_up(self, stream: str) -> None:
