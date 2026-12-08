@@ -355,10 +355,16 @@ class TapeRecorder:
             sessions = {current, *self._open_sessions}
         return sum(self.dropped_in(s) for s in sessions)
 
-    def refresh_drops(self) -> None:
-        """Read the dropped file of every unsealed session (and those this recorder knows). Disk reads: call it off the
-        event loop (the service does, at start and on every tape-loop pass). A reading never lowers a count."""
-        found: set[str] = set()  # sessions with a dropped file and no manifest (sealed ones are the manifest's)
+    def refresh_drops(self, now: dt.datetime | None = None) -> None:
+        """Read the dropped file of every open session. Disk reads: call it off the event loop (the service does, at
+        start and on every tape-loop pass). A reading never lowers a count.
+
+        Open: a session with drops that is not sealed and can still be: its folder exists without a manifest (sealed in
+        time by `seal_due`), or it has no folder and has not closed yet. A session with no folder after its close (the
+        disk latch was set before its first part, or a prune removed the folder) has nothing to seal: it is not open,
+        and p2-report shows its drops from the dropped file. Sealed sessions are not read again."""
+        at = now if now is not None else dt.datetime.now(dt.UTC)
+        found: set[str] = set()
         try:
             files = list((self.root / DROPPED_DIR).glob("*.json"))
         except OSError:
@@ -366,20 +372,25 @@ class TapeRecorder:
         for f in files:
             session = f.name[: -len(".json")]
             try:
-                session_end(session)
+                end = session_end(session)
             except ValueError:
                 continue
-            if not (self.root / session / MANIFEST).exists():
+            folder = self.root / session
+            if (folder / MANIFEST).exists():
+                continue
+            if folder.is_dir() or at < end:
                 found.add(session)
         with self._lock:
-            known = set(self._dropped_seen) | set(self._dropped)
+            unwritten = {s for s, d in self._dropped.items() if any(d.values())}
         totals: dict[str, int] = {}
-        for session in found | known:
+        for session in found | unwritten:
             try:
                 totals[session] = sum(read_dropped(self.root, session).values())
             except OSError:
                 continue
         with self._lock:
+            keep = found | unwritten
+            self._dropped_seen = {s: n for s, n in self._dropped_seen.items() if s in keep}  # the rest: closed
             for session, n in totals.items():
                 self._dropped_seen[session] = max(self._dropped_seen.get(session, 0), n)
             self._open_sessions = found

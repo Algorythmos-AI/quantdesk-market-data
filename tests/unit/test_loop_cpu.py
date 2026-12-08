@@ -624,7 +624,7 @@ def test_a_restarted_process_still_reports_the_sessions_drops(tmp_path: Path) ->
     (tmp_path / tape.DROPPED_DIR).mkdir()
     tape.dropped_path(tmp_path, "2026-11-30").write_text('{"late":2,"stop":0,"write":0}\n')
     r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # a new process, nothing dropped yet
-    r.refresh_drops()  # the service does this at start and on every tape-loop pass, off the loop
+    r.refresh_drops(T)  # the service does this at start and on every tape-loop pass, off the loop
     assert r.dropped_in("2026-11-30") == 2 and r.dropped_in("2026-11-29") == 0
 
 
@@ -655,10 +655,10 @@ async def test_health_shows_drops_the_archive_counts_for_the_previous_unsealed_s
     assert await _tape_check(svc) == ("ok", None)
     (root / "2026-11-27").mkdir(parents=True)  # the previous session, past its close, held open by a hold
     tape.add_dropped(root, "2026-11-27", {"stop": 4})  # the archive counts a dead process's rows there
-    await asyncio.to_thread(svc.recorder.refresh_drops)  # the tape loop's pass
+    await asyncio.to_thread(svc.recorder.refresh_drops, T0)  # the tape loop's pass
     assert await _tape_check(svc) == ("degraded", "TAPE_ROWS_DROPPED")
     TapeRecorder(root, free_bytes=lambda p: 10**12).seal("2026-11-27")  # once sealed it is the manifest's to say
-    await asyncio.to_thread(svc.recorder.refresh_drops)
+    await asyncio.to_thread(svc.recorder.refresh_drops, T0)
     assert await _tape_check(svc) == ("ok", None)
 
 
@@ -667,7 +667,7 @@ def test_a_reading_never_lowers_a_sessions_drop_count(tmp_path: Path) -> None:
     r._drop("2026-11-30", "late", 5)
     r.flush()  # the file says 5, and so does the recorder
     tape.dropped_path(tmp_path, "2026-11-30").write_text('{"late":1}\n')  # an older total read back (a race)
-    r.refresh_drops()
+    r.refresh_drops(T)
     assert r.dropped_in("2026-11-30") == 5
 
 
@@ -1001,6 +1001,55 @@ def test_one_unreadable_dropped_file_does_not_stop_the_other_seals_or_the_page(t
     assert sealer.seal_due(late) == ["2026-11-27"]
     assert "md-tape-seal-failed-2026-11-26" in pages.fired_keys()
     assert "md-tape-unsealed-2026-11-26" in pages.fired_keys()
+
+
+def test_a_session_latched_before_any_part_stops_counting_as_open_after_its_close(tmp_path: Path) -> None:
+    """The disk latch is set before the first part: every row is counted `disk`, no folder exists, nothing to seal."""
+    from quantdesk_market_data.p2_report import _tape
+
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    r.stopped_for_disk = True  # latched (the previous day, say) and still set
+    opra_rows(r, 0, 3)
+    r.flush()  # writes the dropped file; there is no session folder
+    assert not (tmp_path / "2026-11-30").exists()
+    during = T + dt.timedelta(hours=1)
+    r.refresh_drops(during)
+    assert r.open_dropped("2026-11-30") == 3  # the session is not over: degraded
+    nxt = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # the next day, after a restart
+    nxt.refresh_drops(AFTER_CLOSE + dt.timedelta(days=1))
+    assert nxt.open_dropped("2026-12-01") == 0  # nothing can be sealed: not held open for good
+    assert nxt.seal_due(AFTER_CLOSE + dt.timedelta(days=1)) == []
+    lines = _tape(tmp_path, "2026-11-30")  # the drops still show, from the dropped file
+    assert any("dropped_disk=3" in x and x.endswith("complete=no") for x in lines)
+
+
+def test_a_pruned_session_with_a_dropped_file_is_not_open(tmp_path: Path) -> None:
+    tape.add_dropped(tmp_path, "2026-11-20", {"late": 2})  # its folder was pruned, the file stays
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    r.refresh_drops(AFTER_CLOSE)
+    assert r.open_dropped("2026-11-30") == 0
+
+
+def test_sealed_sessions_are_not_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    for i in range(1, 8):
+        s = f"2026-10-0{i}"
+        (tmp_path / s).mkdir()
+        r._drop(s, "late", 1)
+    r.flush()  # the recorder now knows seven sessions
+    for i in range(1, 8):
+        (tmp_path / f"2026-10-0{i}" / tape.MANIFEST).write_text("{}")  # all sealed
+    reads: list[str] = []
+    real = tape.read_dropped
+
+    def counting(root: Path, session: str) -> dict[str, int]:
+        reads.append(session)
+        return real(root, session)
+
+    monkeypatch.setattr(tape, "read_dropped", counting)
+    r.refresh_drops(AFTER_CLOSE)
+    r.refresh_drops(AFTER_CLOSE)
+    assert reads == []
 
 
 # ---- mutants the review found alive ----

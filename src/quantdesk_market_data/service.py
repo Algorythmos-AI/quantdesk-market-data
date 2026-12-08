@@ -147,7 +147,7 @@ class Service:
         await self._probe_gate()
         log.info("entitlement probed", extra={"ok": self.gate.ok})
         self.recorder.start_writer()  # full tape buffers are written on the recorder's thread, never on the loop
-        await asyncio.to_thread(self.recorder.refresh_drops)  # drop counts of open sessions, read off the loop
+        await asyncio.to_thread(self.recorder.refresh_drops, self._now())  # drop counts of open sessions, off the loop
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
@@ -245,7 +245,7 @@ class Service:
             try:
                 await asyncio.to_thread(self.recorder.flush)
                 await asyncio.to_thread(self.recorder.seal_due, self._now())
-                await asyncio.to_thread(self.recorder.refresh_drops)
+                await asyncio.to_thread(self.recorder.refresh_drops, self._now())
             except Exception as e:  # noqa: BLE001
                 self._failed("tape", e)
 

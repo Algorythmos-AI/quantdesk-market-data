@@ -22,8 +22,11 @@ WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
 
 def _tape(root: Path, session: str) -> list[str]:
     folder = root / session
-    if not folder.is_dir():
-        return [f"tape session={session} present=no"]
+    if not folder.is_dir():  # no part ever written (the disk latch, say) or pruned: its drops still show
+        out = [f"tape session={session} present=no"]
+        if dropped_path(root, session).exists():
+            out.append(_dropped(root, session, None))
+        return out
     try:
         man: Any = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
