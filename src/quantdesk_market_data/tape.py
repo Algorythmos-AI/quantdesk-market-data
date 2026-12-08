@@ -45,15 +45,19 @@ and counted in `write_dropped`; `close()` writes what is held whatever the retry
 in `stop_dropped`.
 
 Every dropped row (late for a sealed session, a failing disk, a stop) is counted per session and written to
-`<root>/dropped/<session>.json` (outside the session folder: nothing sealed changes; a restarted process adds to
-the counts already there); `seal` copies it into the
+`<root>/dropped/<session>.json` (outside the session folder: nothing sealed changes). Every process adds to it by
+read, add, write under one flock (`dropped/.lock`), and `dropped_in` reads it once per session, so a restart still
+reports the session's drops. A `.held` mark from the future counts as stale. A session still unsealed
+`UNSEALED_PAGE_S` after its close (plus grace) pages once (`TAPE_SESSION_UNSEALED`). `seal` copies the counts into the
 manifest as `dropped_rows`, so a session with missing rows never looks complete, and p2-report shows it either way.
 """
 
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime as dt
+import fcntl
 import gzip
 import hashlib
 import json
@@ -62,7 +66,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -85,6 +89,7 @@ MAX_BUFFER_BYTES: Final = 256 * 1024**2  # buffered + in flight + held: beyond i
 WRITE_RETRY_S: Final = 5.0  # after a failed part write, the next try; doubling per failure in a row
 WRITE_RETRY_MAX_S: Final = 300.0
 MAX_HELD_BYTES: Final = MAX_BUFFER_BYTES // 2  # compressed parts held while writes fail; beyond, new rows are dropped
+UNSEALED_PAGE_S: Final = 1800.0  # a session still unsealed this long after its close (plus grace) pages
 HELD_MARK_SUFFIX: Final = ".held"  # `<stream>.held` in a session folder: another process holds rows for it
 HELD_MARK_TTL_S: Final = 900.0  # a `.held` file older than this is from a process that is gone
 DROPPED_DIR: Final = "dropped"  # `<root>/dropped/<session>.json`: rows of the session that were dropped, by cause
@@ -124,6 +129,28 @@ def read_dropped(root: Path, session: str) -> dict[str, int]:
     except ValueError:
         return {}
     return {k: v for k, v in doc.items() if isinstance(k, str) and isinstance(v, int)} if isinstance(doc, dict) else {}
+
+
+@contextlib.contextmanager
+def _dropped_lock(root: Path) -> Iterator[None]:
+    """One flock for every dropped file under `root`, shared by every process (the service, the archive job)."""
+    (root / DROPPED_DIR).mkdir(parents=True, exist_ok=True)
+    fd = os.open(root / DROPPED_DIR / ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
+
+
+def add_dropped(root: Path, session: str, counts: dict[str, int]) -> dict[str, int]:
+    """Add `counts` to the session's dropped file (read, add, write, under the shared lock). Returns the new totals.
+    Raises OSError when the file cannot be written: the caller keeps its counts for the next try."""
+    with _dropped_lock(root):
+        on_disk = read_dropped(root, session)
+        total = {c: on_disk.get(c, 0) + counts.get(c, 0) for c in sorted({*on_disk, *counts})}
+        atomic_write(dropped_path(root, session), (json.dumps(total, sort_keys=True) + "\n").encode("utf-8"))
+    return total
 
 
 def sha256_file(path: Path) -> str:
@@ -184,9 +211,10 @@ class TapeRecorder:
         self._held_rows = 0
         self._max_held_bytes = max_buffer_bytes // 2 if max_held_bytes is None else max_held_bytes
         self._marked: set[tuple[str, str]] = set()  # (session, stream) with a `.held` file written by this recorder
-        self._dropped: dict[str, dict[str, int]] = {}  # session -> {"late", "write", "stop"} rows dropped
+        self._dropped: dict[str, dict[str, int]] = {}  # session -> {"late", "write", "stop"} rows not yet on disk
         self._dropped_dirty: set[str] = set()  # sessions whose dropped file is behind
-        self._dropped_base: dict[str, dict[str, int]] = {}  # session -> counts on disk before this process dropped any
+        self._dropped_seen: dict[str, int] = {}  # session -> total rows in its dropped file, as last read or written
+        self._unsealed_paged: set[str] = set()
         self._write_failures = 0
         self._retry_at = 0.0  # monotonic time before which no write is tried again
         self._writer: threading.Thread | None = None
@@ -274,9 +302,20 @@ class TapeRecorder:
             self._dropped_dirty.add(session)
 
     def dropped_in(self, session: str) -> int:
-        """Rows of `session` dropped by this recorder, whatever the cause."""
+        """Rows of `session` dropped, whatever the cause and whichever process dropped them: the session's dropped
+        file (read once per session, so a restart still reports the session's drops) plus what is not written yet."""
         with self._lock:
-            return sum(self._dropped.get(session, {}).values()) + sum(self._dropped_base.get(session, {}).values())
+            seen = self._dropped_seen.get(session)
+        if seen is None:
+            try:
+                seen = sum(read_dropped(self.root, session).values())
+            except OSError:
+                seen = 0  # unreadable now: asked again next time
+            else:
+                with self._lock:
+                    self._dropped_seen.setdefault(session, seen)
+        with self._lock:
+            return seen + sum(self._dropped.get(session, {}).values())
 
     # ---- the sink the stream state calls ----
     def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
@@ -512,16 +551,19 @@ class TapeRecorder:
             todo = {s: dict(self._dropped[s]) for s in self._dropped_dirty}
             self._dropped_dirty.clear()
         for session, counts in todo.items():
-            try:
-                base = self._dropped_base.get(session)
-                if base is None:  # what an earlier process of this session counted is kept, never overwritten
-                    base = self._dropped_base[session] = read_dropped(self.root, session)
-                total = {c: counts.get(c, 0) + base.get(c, 0) for c in sorted({*counts, *base})}
-                (self.root / DROPPED_DIR).mkdir(parents=True, exist_ok=True)
-                atomic_write(dropped_path(self.root, session), (json.dumps(total, sort_keys=True) + "\n").encode())
+            try:  # added to what is on disk (another process may have counted too), never overwriting it
+                total = add_dropped(self.root, session, counts)
             except OSError:
                 with self._lock:
                     self._dropped_dirty.add(session)
+                continue
+            with self._lock:
+                d = self._dropped[session]
+                for c, n in counts.items():
+                    d[c] -= n  # what was written; anything dropped meanwhile stays for the next write
+                if any(d.values()):
+                    self._dropped_dirty.add(session)
+                self._dropped_seen[session] = sum(total.values())
 
     @property
     def write_backoff(self) -> bool:
@@ -621,13 +663,21 @@ class TapeRecorder:
                         due = now >= session_end(p.name) + dt.timedelta(seconds=grace_s)
                     except ValueError:
                         continue
-                    if due and p.name not in held and not self._held_elsewhere(p):
+                    if not due:
+                        continue
+                    if p.name not in held and not self._held_elsewhere(p):
                         try:
                             self._fold_stale_marks(p)
                         except OSError:
-                            continue  # the loss cannot be recorded: the session stays unsealed until the next try
-                        if self.seal(p.name) is not None:
-                            sealed.append(p.name)
+                            pass  # the loss cannot be recorded: the session stays unsealed until the next try
+                        else:
+                            if self.seal(p.name) is not None:
+                                sealed.append(p.name)
+                                continue
+                    overdue = now >= session_end(p.name) + dt.timedelta(seconds=grace_s + UNSEALED_PAGE_S)
+                    if overdue and p.name not in self._unsealed_paged:
+                        self._unsealed_paged.add(p.name)  # once per session here; the pager keeps it once across runs
+                        page(self._pages, f"md-tape-unsealed-{p.name}", "TAPE_SESSION_UNSEALED", 4)
         return sealed
 
     def _fold_stale_marks(self, folder: Path) -> None:
@@ -645,19 +695,17 @@ class TapeRecorder:
                 lost += rows if isinstance(rows, int) and rows > 0 else 1  # an unreadable mark still means a loss
             except (OSError, ValueError):
                 lost += 1
-        counts = read_dropped(self.root, folder.name)
-        counts["stop"] = counts.get("stop", 0) + lost
-        (self.root / DROPPED_DIR).mkdir(parents=True, exist_ok=True)
-        atomic_write(dropped_path(self.root, folder.name), (json.dumps(counts, sort_keys=True) + "\n").encode())
+        add_dropped(self.root, folder.name, {"stop": lost})
         log.error("tape rows lost by an earlier process", extra={"rows": lost})
         for m in marks:
             m.unlink(missing_ok=True)
 
     def _held_elsewhere(self, folder: Path) -> bool:
-        """A `.held` file younger than HELD_MARK_TTL_S: another process still holds rows for this session."""
+        """A `.held` file younger than HELD_MARK_TTL_S: another process still holds rows for this session. A mark
+        from the future (a clock step, a forged file) is stale: it must not keep a session open for ever."""
         for m in folder.glob(f"*{HELD_MARK_SUFFIX}"):
             try:
-                if time.time() - m.stat().st_mtime < HELD_MARK_TTL_S:
+                if 0.0 <= time.time() - m.stat().st_mtime < HELD_MARK_TTL_S:
                     return True
             except OSError:
                 continue

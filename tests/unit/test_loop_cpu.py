@@ -589,6 +589,76 @@ def test_a_live_holder_keeps_its_mark_fresh_past_the_ttl(tmp_path: Path, disk: D
     assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE) == []
 
 
+def test_a_held_mark_from_the_future_is_stale(tmp_path: Path, disk: Disk) -> None:
+    r = failing_recorder(tmp_path, {"t": 0.0})
+    opra_rows(r, 0, 10)
+    del r  # killed
+    disk.broken = False
+    mark = tmp_path / "2026-11-30" / "opra.held"
+    ahead = mark.stat().st_mtime + 86_400  # a clock step, or a forged mark
+    os.utime(mark, (ahead, ahead))
+    assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE) == ["2026-11-30"]
+    assert json.loads((tmp_path / "2026-11-30" / tape.MANIFEST).read_text())["dropped_rows"] == {"stop": 10}
+
+
+def test_a_session_left_unsealed_by_a_live_hold_pages_once(tmp_path: Path, disk: Disk) -> None:
+    r = failing_recorder(tmp_path, {"t": 0.0})
+    opra_rows(r, 0, 10)  # held, with a fresh mark
+    pages = RecordingPages()
+    sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, pages=pages)
+    assert sealer.seal_due(AFTER_CLOSE) == [] and pages.fired == []  # just after the close: no page yet
+    late = tape.session_end("2026-11-30") + dt.timedelta(seconds=15 + tape.UNSEALED_PAGE_S + 1)
+    assert sealer.seal_due(late) == [] and sealer.seal_due(late) == []
+    assert pages.fired_keys() == ["md-tape-unsealed-2026-11-30"]
+    assert pages.fired[0][2].startswith("tape_session_unsealed")
+
+
+def test_a_restarted_process_still_reports_the_sessions_drops(tmp_path: Path) -> None:
+    (tmp_path / tape.DROPPED_DIR).mkdir()
+    tape.dropped_path(tmp_path, "2026-11-30").write_text('{"late":2,"stop":0,"write":0}\n')
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # a new process, nothing dropped yet
+    assert r.dropped_in("2026-11-30") == 2 and r.dropped_in("2026-11-29") == 0
+
+
+async def test_health_stays_degraded_across_a_restart(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path)
+    root = svc.recorder.root
+    (root / tape.DROPPED_DIR).mkdir(parents=True)
+    tape.dropped_path(root, "2026-11-30").write_text('{"late":0,"stop":3,"write":0}\n')  # T0 is in 2026-11-30
+    assert await svc.gate.probe()
+    tape_check = next(c for c in svc.health()["checks"] if c["name"] == "tape")
+    assert (tape_check["status"], tape_check["code"]) == ("degraded", "TAPE_ROWS_DROPPED")
+
+
+def test_two_processes_add_to_the_dropped_file_and_never_lose_counts(tmp_path: Path) -> None:
+    a = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # the service
+    b = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)  # another process (the archive job)
+    a._drop("2026-11-30", "late", 1)
+    a.flush()
+    b._drop("2026-11-30", "stop", 2)
+    b.flush()
+    a._drop("2026-11-30", "late", 1)
+    a.flush()  # before: a wrote its cached view and lost b's 2
+    assert tape.read_dropped(tmp_path, "2026-11-30") == {"late": 2, "stop": 2, "write": 0}
+    assert a.dropped_in("2026-11-30") == 4
+
+
+def test_concurrent_writers_of_the_dropped_file_lose_nothing(tmp_path: Path) -> None:
+    recs = [TapeRecorder(tmp_path, free_bytes=lambda p: 10**12) for _ in range(4)]
+
+    def work(r: TapeRecorder) -> None:
+        for _ in range(100):
+            r._drop("2026-11-30", "write", 1)
+            r._persist_dropped()
+
+    threads = [threading.Thread(target=work, args=(r,)) for r in recs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert tape.read_dropped(tmp_path, "2026-11-30")["write"] == 400
+
+
 def test_seal_due_does_not_seal_a_session_this_recorder_holds_rows_for(tmp_path: Path, disk: Disk) -> None:
     clock = {"t": 0.0}
     r = failing_recorder(tmp_path, clock)
