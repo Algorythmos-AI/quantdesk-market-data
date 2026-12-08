@@ -32,7 +32,8 @@ def _tape(root: Path, session: str) -> list[str]:
             out = [f"tape session={session} present=no pruned=yes files={rec.get('files')} bytes={rec.get('bytes')}"]
         elif isinstance(rec, dict) and rec.get("state") == "partial":  # held by the prune, not finished
             done = f"unlinked_files={rec.get('files')} unlinked_bytes={rec.get('bytes')}"
-            out = [f"tape session={session} present=no partial=yes {done}"]
+            word = "held" if rec.get("files") == 0 else "partial"  # held: nothing unlinked, the session is whole
+            out = [f"tape session={session} present=no {word}=yes {done}"]
         else:
             out = [f"tape session={session} present=no"]
         if dropped_path(root, session).exists():

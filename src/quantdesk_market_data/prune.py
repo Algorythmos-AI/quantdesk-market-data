@@ -31,7 +31,8 @@ holds a session with files missing. A later `--delete` finishes a held folder on
 every file left in it is receipted; a file without a receipt is never deleted.
 
 Every `--delete` run first reconciles the records with the disk: a `pruning` record whose session is whole in the
-root becomes `kept`, one whose session is nowhere becomes `pruned`. If `pruning/` exists and cannot be opened or
+root becomes `kept`, one whose session is nowhere becomes `pruned`, and a `partial` record whose folder is neither
+under `pruning/` nor in the root becomes `pruned` with the counts it has and reason `PRUNE_CLOSED_BY_RECONCILE`. If `pruning/` exists and cannot be opened or
 listed, the run refuses (`TAPE_PRUNING_UNREADABLE`): what it holds is unknown, so nothing may be called pruned. A
 `pruned` record is never overwritten. Receipts, records and the chain head are never deleted. Nothing is followed or deleted outside the tape root: every file is opened, checked and unlinked
 by name through its folder's own descriptor, never by path.
@@ -475,7 +476,8 @@ class _Run:
         for name in _names(self.receipts_fd):
             session = name[: -len(RECORD_SUFFIX)] if name.endswith(RECORD_SUFFIX) else ""
             doc = self.record(session) if is_session(session) else None
-            if doc is None or doc.get("state") != "pruning" or session in self.held:
+            state = doc.get("state") if doc is not None else None
+            if doc is None or state not in ("pruning", "partial") or session in self.held:
                 continue  # nothing claimed, or what is under pruning/ is dealt with below
             files, size, sha = doc.get("files"), doc.get("bytes"), doc.get("manifest_sha256")
             was = Verdict(
@@ -484,7 +486,13 @@ class _Run:
                 bytes=size if isinstance(size, int) else 0,
                 manifest_sha256=sha if isinstance(sha, str) else None,
             )
-            if _lstat(session, self.root_fd) is not None:
+            if state == "partial":
+                # No folder under pruning/ and none in the root: nothing is left on local disk. The record is
+                # closed with the counts it has (what the prune unlinked; a folder removed by hand is not counted)
+                # and says who closed it. A folder back in the root is an ordinary session: step 2 decides.
+                if _lstat(session, self.root_fd) is None:
+                    self.write_quietly(was, "pruned", "PRUNE_CLOSED_BY_RECONCILE")
+            elif _lstat(session, self.root_fd) is not None:
                 self.write_quietly(was, "kept", "PRUNE_NOT_MOVED")  # the session never left the root
             else:
                 self.write_quietly(was, "pruned", "")  # the folder is gone: the run died before saying so

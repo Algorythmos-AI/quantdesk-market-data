@@ -1163,3 +1163,74 @@ def test_an_error_that_is_not_a_missing_folder_is_not_reported_as_a_vanished_ses
 
         monkeypatch.setattr(archive_mod, "receipt_ok", vanished)
         assert [x.get("skipped") for x in upload_all(tmp_path, MemoryStore(), BUCKET)] == [True]
+
+
+# ---- a partial record never outlives its folder ----
+def test_a_partial_record_whose_folder_is_gone_is_closed_by_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.prune as prune_mod
+
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    whole = sum(p.stat().st_size for p in (tmp_path / OLD).iterdir())
+    real, failed = prune_mod._write_record, {"n": 0}
+
+    def once(fd: int, session: str, doc: dict[str, Any]) -> None:
+        if doc["state"] == "pruned" and not failed["n"]:
+            failed["n"] = 1
+            raise OSError(28, "no space for the closing record")
+        real(fd, session, doc)
+
+    monkeypatch.setattr(prune_mod, "_write_record", once)
+    got = prune(tmp_path)  # every file unlinked and the folder removed; only the closing record could not be written
+    assert got[OLD].action == "failed" and not (tmp_path / OLD).exists() and not (tmp_path / PRUNING / OLD).exists()
+    assert (record_of(tmp_path)["state"], record_of(tmp_path)["files"]) == ("partial", 4)
+    assert OLD not in prune(tmp_path)  # the next deleting run finds no folder anywhere and closes the record
+    record = record_of(tmp_path)
+    assert (record["state"], record["files"], record["bytes"]) == ("pruned", 4, whole)
+    assert record["reason"] == "PRUNE_CLOSED_BY_RECONCILE"  # closed from the record, not by the run that unlinked
+
+
+def test_a_held_folder_removed_by_hand_closes_its_record_with_the_counts_it_had(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from quantdesk_market_data.p2_report import _tape
+
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    crash_mid_unlink(tmp_path, monkeypatch)
+    before = record_of(tmp_path)
+    assert (before["state"], before["files"]) == ("partial", 1)
+    prune(tmp_path, delete=False)  # a listing closes nothing
+    assert record_of(tmp_path) == before
+    shutil.rmtree(tmp_path / PRUNING / OLD)  # the owner removes what was held
+    prune(tmp_path)
+    record = record_of(tmp_path)
+    assert (record["state"], record["reason"]) == ("pruned", "PRUNE_CLOSED_BY_RECONCILE")
+    assert (record["files"], record["bytes"]) == (1, before["bytes"])  # what the prune unlinked: no total is claimed
+    assert record["started_at"] == before["started_at"]
+    assert _tape(tmp_path, OLD) == [f"tape session={OLD} present=no pruned=yes files=1 bytes={before['bytes']}"]
+
+
+@pytest.mark.parametrize("where", ["held under pruning/", "back in the root"])
+def test_a_partial_record_whose_folder_is_still_on_disk_is_not_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    crash_mid_unlink(tmp_path, monkeypatch)
+    if where == "back in the root":
+        (tmp_path / PRUNING / OLD).rename(tmp_path / OLD)  # moved by hand, with a part missing
+    prune(tmp_path, retention=30)
+    assert record_of(tmp_path)["state"] == "partial"
+
+
+def test_the_p2_report_tells_a_held_whole_session_from_a_partial_one(tmp_path: Path) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    (tmp_path / PRUNING).mkdir()
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)
+    (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").write_bytes(b"late")  # nothing unlinked, and it cannot go back
+    assert prune(tmp_path)[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT", "PRUNE_HELD"]
+    assert _tape(tmp_path, OLD) == [f"tape session={OLD} present=no held=yes unlinked_files=0 unlinked_bytes=0"]

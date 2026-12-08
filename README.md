@@ -99,14 +99,16 @@ folder stays there (`PRUNE_HELD`, record `partial`), so the root never holds a s
 `prune --delete` finishes a held folder once it is past the retention and every file left in it is receipted; a
 file without a receipt is never deleted, and the folder waits until the owner has dealt with that file by hand.
 
-Every `prune --delete` first makes the `pruning` records say what the disk says. If `tape/pruning/` exists and
+Every `prune --delete` first makes the `pruning` records say what the disk says, and closes a `partial` record
+whose folder is no longer anywhere on local disk: `pruned`, with the counts it had (what the prune unlinked; a
+folder removed by hand is not counted) and reason `PRUNE_CLOSED_BY_RECONCILE`. If `tape/pruning/` exists and
 cannot be opened or listed, the run exits 2 (`TAPE_PRUNING_UNREADABLE`). A `pruned` record is never overwritten: a
 session restored into the root after a prune is kept (`PRUNE_RECORD_SAYS_PRUNED`) and stays unprunable until its
 `receipts/<session>.pruned.json` is removed by hand. Receipts, records and `chain-head.json` are kept. One
 structured log line per session carries its date, action, file count, bytes, reason codes and, for a failed step,
 the errno name. Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or
 deleted (the line names the code); 2: refused. `p2-report` reports a pruned day as `present=no pruned=yes` and a
-held one as `present=no partial=yes`.
+held one as `present=no partial=yes`, or `present=no held=yes` when nothing was unlinked from it.
 
 ### calendar: degraded
 
