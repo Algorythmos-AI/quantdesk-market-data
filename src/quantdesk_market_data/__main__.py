@@ -6,6 +6,8 @@ python -m quantdesk_market_data archive    the tape archive job (17:00 NY): seal
 python -m quantdesk_market_data healthcheck   the image HEALTHCHECK: GET /health on this container
 python -m quantdesk_market_data live       the liveness job (every 5 min): GET /health on the service, then ping
 python -m quantdesk_market_data p2-report --day YYYY-MM-DD   numbers and codes for the P2 session record
+python -m quantdesk_market_data prune [--delete]   list the tape sessions past retention whose every file has a
+                                                   verified upload receipt; with --delete, remove them from local disk
 """
 
 from __future__ import annotations
@@ -30,8 +32,11 @@ from quantdesk_market_data import logs, pings
 from quantdesk_market_data.archive import bucket_of, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
+from quantdesk_market_data.errors import PruneRefused
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
+from quantdesk_market_data.prune import retention_days
+from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
@@ -120,6 +125,44 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
     return 1 if bad else 0
 
 
+def _prune(settings: Settings, delete: bool, now: dt.datetime | None = None) -> int:
+    """List, or with `delete` remove, the local tape sessions the receipts account for (`prune.py`). It reaches no
+    bucket and reads no secret. 0: nothing past retention is left unproven. 1: a session past retention could not be
+    proven or deleted (it is kept). 2: refused (no retention, no bucket, no tape root); nothing was looked at."""
+    import os
+
+    log = logs.setup()
+    try:
+        days = retention_days(settings.tape_retention_days)
+        try:
+            bucket = bucket_of({"QD_MD_TAPE_BUCKET": settings.tape_bucket or os.environ.get("QD_MD_TAPE_BUCKET", "")})
+        except ValueError:
+            raise PruneRefused("TAPE_BUCKET_UNSET", "receipts are checked against QD_MD_TAPE_BUCKET") from None
+        out = run_prune(settings.tape_root, bucket, days, now or dt.datetime.now(dt.UTC), delete=delete)
+    except PruneRefused as e:
+        log.error("tape prune refused", extra={"codes": ",".join(e.codes)})
+        return 2
+    for v in out.sessions:
+        log.info("tape prune session", extra=v.line())
+    would = [v for v in out.sessions if v.action == "would_delete"]
+    log.info(
+        "tape prune",
+        extra={
+            "mode": "delete" if delete else "list",
+            "retention_days": days,
+            "sessions": len(out.sessions),
+            "deleted_sessions": sum(v.action == "deleted" for v in out.sessions),
+            "deleted_files": out.deleted_files,
+            "deleted_bytes": out.deleted_bytes,
+            "listed_sessions": len(would),
+            "listed_files": sum(v.files for v in would),
+            "listed_bytes": sum(v.bytes for v in would),
+            "unproven_sessions": len(out.unproven),
+        },
+    )
+    return 1 if out.unproven else 0
+
+
 def _healthcheck(settings: Settings) -> int:
     """Liveness only: /health answered, 200 or 503. A 503 means a stream or the entitlement is down, which the service
     reports by page and in /health; restarting it would skip the 406 backoff and could make that worse."""
@@ -155,10 +198,15 @@ def _with_ping(code: Callable[[], int], slug: str, settings: Settings, secrets_d
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="quantdesk-market-data")
-    ap.add_argument("command", choices=("serve", "probe", "archive", "healthcheck", "live", "p2-report"))
+    ap.add_argument("command", choices=("serve", "probe", "archive", "healthcheck", "live", "p2-report", "prune"))
     ap.add_argument("--day", help="p2-report: the New York date, YYYY-MM-DD")
+    ap.add_argument("--delete", action="store_true", help="prune: delete what the listing shows (without it: list)")
     args = ap.parse_args(argv)
+    if args.delete and args.command != "prune":
+        ap.error("--delete belongs to prune")
     settings = Settings.from_env()
+    if args.command == "prune":
+        return _prune(settings, args.delete)
     if args.command == "healthcheck":
         return _healthcheck(settings)
     if args.command == "p2-report":

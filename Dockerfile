@@ -5,6 +5,7 @@
 #
 #   container command           python -m quantdesk_market_data serve      (the compose service)
 #   scheduled jobs              docker compose run --rm job probe | archive   (arguments after the service)
+#   by hand                     docker compose run --rm job p2-report --day ... | prune [--delete]
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 WORKDIR /src

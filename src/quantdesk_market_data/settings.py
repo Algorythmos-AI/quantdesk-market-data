@@ -31,6 +31,9 @@ class Settings:
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
+    # The prune's retention exactly as the owner wrote it, or None. No default, and not parsed here: only the prune
+    # command reads it (`prune.retention_days`), so a wrong value refuses that command and never stops the service.
+    tape_retention_days: str | None = None
     entitlement_recheck_s: float = 600.0
     p2_symbols: tuple[str, ...] = DEFAULT_P2_SYMBOLS
     p2_contracts_per_root: int = 40
@@ -88,6 +91,7 @@ class Settings:
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
             ),
             tape_bucket=e.get("QD_MD_TAPE_BUCKET") or None,
+            tape_retention_days=e.get("QD_MD_TAPE_RETENTION_DAYS") or None,
             entitlement_recheck_s=float(e.get("QD_MD_ENTITLEMENT_RECHECK_S", "600")),
             p2_symbols=syms,
             p2_contracts_per_root=per_root,

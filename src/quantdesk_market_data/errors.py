@@ -39,3 +39,7 @@ class StreamError(FailClosedError):
 
 class QuoteNotFound(FailClosedError):
     """The feed answered but holds no quote for the symbol asked about."""
+
+
+class PruneRefused(FailClosedError):
+    """The tape prune cannot decide anything safely (no retention set, no bucket, no tape root). Nothing is deleted."""
