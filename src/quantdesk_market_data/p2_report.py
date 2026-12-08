@@ -83,4 +83,28 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
     out.append(
         f"heartbeat delivered={delivered} failed={len(hb) - delivered} failure_codes={','.join(codes) or 'none'}"
     )
+    # event-loop lag and tape backpressure, from the hb rows that carry them (older ledgers have none)
+    lag = [r["lag"] for r in hb if isinstance(r.get("lag"), dict)]
+    if lag:
+        out.append(
+            f"loop_lag ticks={len(lag)} max_ms={max(_int(x.get('max_ms')) for x in lag)}"
+            f" p99_ms={_int(lag[-1].get('p99_ms'))} over_500ms={max(_int(x.get('over')) for x in lag)}"
+            f" tick_max_ms_over_500={sum(1 for x in lag if _int(x.get('tick_max_ms')) > 500)}"
+        )
+    else:
+        out.append("loop_lag ticks=0")
+    tape = [r["tape"] for r in hb if isinstance(r.get("tape"), dict)]
+    if tape:
+        out.append(
+            f"tape_writer inline_flushes={max(_int(x.get('inline')) for x in tape)}"
+            f" pending_rows_max={max(_int(x.get('pending')) for x in tape)}"
+            f" writer_errors={max(_int(x.get('errors')) for x in tape)}"
+        )
     return out
+
+
+def _int(v: Any) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0

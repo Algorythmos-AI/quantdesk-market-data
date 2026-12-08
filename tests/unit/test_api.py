@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from pathlib import Path
 from typing import Any
 
@@ -235,6 +236,18 @@ async def test_health_validates_against_the_vendored_health_contract(served: tup
     names = {k["name"]: k["status"] for k in doc["checks"]}
     assert names["entitlement"] == "ok" and names["calendar"] == "ok"
     assert doc["status"] == "ok"
+
+
+async def test_health_carries_the_loop_lag_in_headers_and_never_in_the_contract_body(
+    served: tuple[Service, httpx.AsyncClient],
+) -> None:
+    svc, c = served
+    svc.lag.observe(0.25)
+    svc.lag.observe(1.5)
+    r = await c.get("/health")
+    assert r.headers["x-qd-loop-lag-max-ms"] == "1500" and r.headers["x-qd-loop-lag-p99-ms"] == "1510"
+    assert "lag" not in json.dumps(r.json()) and contract_errors("health", r.json()) == []
+    assert r.status_code == 200  # lag never changes the status
 
 
 async def test_arrival_appends_the_quote_row_under_the_engine_and_date(

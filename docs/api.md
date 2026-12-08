@@ -231,6 +231,12 @@ The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated be
 `degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
 `tape`, each `ok`, `degraded` or `down` with a reason code or null.
 
+Two response headers carry the event-loop lag since the service started (`looplag.LoopLag`: a task that sleeps one
+second and records how late it woke): `x-qd-loop-lag-max-ms` and `x-qd-loop-lag-p99-ms`. The body is the contract and
+nothing else (the contract allows no other field), and the lag never changes the status. The same numbers go into the
+P2 ledger's heartbeat rows (`lag`, with `tick_max_ms`, the worst wake since the previous tick) and `p2-report` prints
+them (`loop_lag ...`).
+
 ### calendar: degraded
 
 With no validated calendar the `calendar` check is `down` (code `CALENDAR_UNAVAILABLE`, `CALENDAR_NO_SOURCE`, ...) and a
