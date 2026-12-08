@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from quantdesk_market_data import ledger
-from quantdesk_market_data.tape import MANIFEST
+from quantdesk_market_data.tape import MANIFEST, dropped_path
 
 FEEDS = ("sip", "opra")
 WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
@@ -31,6 +31,7 @@ def _tape(root: Path, session: str) -> list[str]:
     out = [f"tape session={session} present=yes sealed={'yes' if man else 'no'}"]
     if isinstance(man, dict):
         out.append(f"tape session={session} calendar={man.get('calendar', 'unknown')} rows={man.get('rows', 0)}")
+    out.append(_dropped(root, session, man))
     for feed in FEEDS:
         parts = sorted(folder.glob(f"{feed}-*.jsonl.gz"))
         rows = 0
@@ -43,6 +44,21 @@ def _tape(root: Path, session: str) -> list[str]:
         size = sum(p.stat().st_size for p in parts)
         out.append(f"tape session={session} feed={feed} parts={len(parts)} bytes={size} rows={rows}")
     return out
+
+
+def _dropped(root: Path, session: str, man: Any) -> str:
+    """Rows of the session the service dropped (the manifest's `dropped_rows`, else the recorder's dropped file): a
+    session with any is never complete."""
+    d = man.get("dropped_rows") if isinstance(man, dict) else None
+    if not isinstance(d, dict):
+        try:
+            d = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = None
+    d = d if isinstance(d, dict) else {}
+    late, write, stop = _int(d.get("late")), _int(d.get("write")), _int(d.get("stop"))
+    complete = "yes" if late + write + stop == 0 else "no"
+    return f"tape session={session} dropped_late={late} dropped_write={write} dropped_stop={stop} complete={complete}"
 
 
 def report(data_dir: Path, day: dt.date) -> list[str]:
@@ -99,6 +115,12 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             f"tape_writer inline_flushes={max(_int(x.get('inline')) for x in tape)}"
             f" pending_rows_max={max(_int(x.get('pending')) for x in tape)}"
             f" writer_errors={max(_int(x.get('errors')) for x in tape)}"
+        )
+        drops = {k: max(_int(x.get(k)) for x in tape) for k in ("write_dropped", "late_dropped", "stop_dropped")}
+        out.append(
+            f"tape_drops held_rows_max={max(_int(x.get('held')) for x in tape)}"
+            + "".join(f" {k}={v}" for k, v in drops.items())
+            + f" flag={'DROPPED' if any(drops.values()) else 'none'}"
         )
     return out
 

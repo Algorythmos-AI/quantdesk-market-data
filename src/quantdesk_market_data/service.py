@@ -46,7 +46,7 @@ from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.state import MarketState
 from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
-from quantdesk_market_data.tape import TapeRecorder
+from quantdesk_market_data.tape import TapeRecorder, session_key
 from quantdesk_market_data.window import Window, recording_window
 
 log = logging.getLogger("qd")
@@ -177,8 +177,7 @@ class Service:
         for t in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
-        self.recorder.stop_writer()
-        self.recorder.flush()
+        self.recorder.close()  # held parts are written whatever the retry time; what cannot be is counted
         await self.rest.aclose()
         await self.calendar.aclose()
         if self.relay is not None:
@@ -290,6 +289,10 @@ class Service:
                 "inline": self.recorder.inline_flushes,
                 "behind": self.recorder.behind,
                 "errors": self.recorder.writer_errors,
+                "held": self.recorder.held_rows(),
+                "write_dropped": self.recorder.write_dropped,
+                "late_dropped": self.recorder.late_dropped,
+                "stop_dropped": self.recorder.stop_dropped,
             },
         )
 
@@ -730,10 +733,16 @@ class Service:
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
+        # rows of the current session that were dropped (late, a failing disk): the session's tape is not complete
+        dropped = self.recorder.dropped_in(session_key(now)) > 0
         add(
             "tape",
-            "down" if tape_bad else "ok",
-            ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED") if tape_bad else None,
+            "down" if tape_bad else "degraded" if dropped else "ok",
+            ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED")
+            if tape_bad
+            else "TAPE_ROWS_DROPPED"
+            if dropped
+            else None,
         )
         rank = {"ok": 0, "degraded": 1, "down": 2}
         # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and

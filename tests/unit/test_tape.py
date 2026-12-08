@@ -196,7 +196,9 @@ def test_a_writer_behind_its_mark_is_only_woken_the_caller_flushes_only_past_the
         return 10**12
 
     pages = RecordingPages()
-    r = TapeRecorder(tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, max_backlog_parts=3, free_bytes=free)
+    r = TapeRecorder(
+        tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, max_buffer_bytes=9 * 1024, free_bytes=free
+    )
     r.start_writer()
     r.record("sip", [{"T": "q", "n": i} for i in range(3)], T)  # the writer takes these and stalls
     for _ in range(500):
