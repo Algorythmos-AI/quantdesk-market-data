@@ -16,12 +16,28 @@ Writing is off the caller's thread once `start_writer()` is called (the service 
 full buffer wakes one dedicated writer thread, which flushes everything buffered. Rows keep their order within a feed
 because every flush takes the whole buffer under the lock and the flushes themselves are serialised by `_io_lock`. The
 part number is cached per session and stream after one directory listing, re-listed only if the cached name exists.
-Backpressure is bounded and explicit: with `MAX_PENDING_PARTS` parts' worth of rows waiting, a full buffer is flushed on
-the caller's thread as it was before the writer existed, and `inline_flushes` counts it. No row is ever dropped here.
+
+The caller's thread (the event loop, for the service) does no encoding: `record` keeps a reference to the decoded
+events with their receive time, and the flush turns them into lines, the same bytes as before (`encode_lines`). The
+session key is cached until the session's 17:00 boundary, and whether a session is sealed is asked of the disk at most
+once a second per session (this recorder's own `seal` marks it at once; the flush asks again before every part, so a
+session sealed by another process never gets a part after its manifest).
+
+Backpressure is bounded and explicit. With `MAX_PENDING_PARTS` parts' worth of rows waiting the writer is behind:
+the caller still only wakes it, and `behind` counts it. Only at `MAX_BACKLOG_PARTS` (a memory bound for a writer that
+is stuck: a buffered row holds its decoded event, 0.5 to 0.7 KB, so 300,000 rows are about 200 MB of the
+container's 1 GB) is a full buffer flushed on the caller's thread as it was before the writer existed, and
+`inline_flushes` counts it. No row is dropped for backpressure.
+
+A failed part write (EIO, EROFS, a full disk) pages, keeps `last_error`, and is retried after 5 s, doubling to 5
+minutes. Meanwhile rows are still compressed once, by the writer, and held as finished parts (never compressed again,
+never flushed on the caller's thread); once `MAX_HELD_BYTES` of parts are held, new rows are dropped and counted in
+`write_dropped` rather than growing until the container runs out of memory.
 """
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import gzip
 import hashlib
@@ -30,7 +46,8 @@ import logging
 import os
 import shutil
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Final
 
@@ -46,7 +63,15 @@ DEGRADED_MARK: Final = "calendar-degraded.json"  # written beside the parts whil
 SESSION_ROLL_HHMM: Final = "17:00"
 MIN_FREE_BYTES: Final = 2 * 1024**3
 FLUSH_ROWS: Final = 5000
-MAX_PENDING_PARTS: Final = 40  # the writer's high-water mark, in parts of FLUSH_ROWS; beyond it the caller flushes
+MAX_PENDING_PARTS: Final = 40  # the writer's high-water mark, in parts of FLUSH_ROWS: beyond it the writer is behind
+MAX_BACKLOG_PARTS: Final = 60  # the memory bound, in parts of FLUSH_ROWS: beyond it the caller flushes, as before
+WRITE_RETRY_S: Final = 5.0  # after a failed part write, the next try; doubling per failure in a row
+WRITE_RETRY_MAX_S: Final = 300.0
+MAX_HELD_BYTES: Final = (
+    128 * 1024**2
+)  # compressed parts held while writes fail; beyond it new rows are dropped, counted
+SEALED_RECHECK_S: Final = 1.0  # how long "not sealed" is believed before the disk is asked again
+_ENCODE = json.JSONEncoder(separators=(",", ":"), default=str).encode  # what json.dumps(..., these options) calls
 
 
 def session_key(ts: dt.datetime) -> str:
@@ -57,6 +82,14 @@ def session_key(ts: dt.datetime) -> str:
 def session_end(session: str) -> dt.datetime:
     """When a session closes: 17:00 New York on its date (UTC)."""
     return et(dt.date.fromisoformat(session), SESSION_ROLL_HHMM).astimezone(dt.UTC)
+
+
+def encode_lines(stream: str, recv_ns: int, events: Iterable[Any]) -> list[str]:
+    """The tape lines for events received together: for each, exactly
+    `json.dumps({"recv_ns": recv_ns, "stream": stream, "ev": event}, separators=(",", ":"), default=str)`, with the
+    shared head encoded once."""
+    head = '{"recv_ns":' + _ENCODE(recv_ns) + ',"stream":' + _ENCODE(stream) + ',"ev":'
+    return [head + _ENCODE(e) + "}" for e in events]
 
 
 def sha256_file(path: Path) -> str:
@@ -87,6 +120,9 @@ class TapeRecorder:
         free_bytes: Callable[[Path], int] | None = None,
         calendar_degraded: Callable[[], bool] = lambda: False,
         max_pending_parts: int = MAX_PENDING_PARTS,
+        max_backlog_parts: int = MAX_BACKLOG_PARTS,
+        monotonic: Callable[[], float] = time.monotonic,
+        max_held_bytes: int = MAX_HELD_BYTES,
     ) -> None:
         self.root = root
         self._degraded = calendar_degraded
@@ -94,19 +130,36 @@ class TapeRecorder:
         self._min_free = min_free_bytes
         self._flush_rows = flush_rows
         self._max_pending_rows = max(1, max_pending_parts) * flush_rows
+        self._max_backlog_rows = max(self._max_pending_rows, max(1, max_backlog_parts) * flush_rows)
+        self._monotonic = monotonic
         self._free = free_bytes or (lambda p: shutil.disk_usage(p).free)
         self._lock = threading.Lock()  # the buffers
         self._io_lock = threading.Lock()  # one flush at a time, so two never pick the same part number
-        self._buf: dict[tuple[str, str], list[str]] = {}
+        # per (session, stream): (receive time in ns, the events received together), encoded only when flushed
+        self._buf: dict[tuple[str, str], list[tuple[int, tuple[Any, ...]]]] = {}
+        self._rows: dict[tuple[str, str], int] = {}  # rows buffered per (session, stream)
+        self._pending = 0  # rows buffered in all
+        self._session_cache: tuple[str, dt.datetime, dt.datetime] | None = None  # key, from, until (UTC)
+        self._sealed: set[str] = set()
+        self._unsealed_at: dict[str, float] = {}  # session -> monotonic time the disk last said "not sealed"
         self._next: dict[tuple[str, str], int] = {}  # the next part number per (session, stream), after one listing
+        # parts compressed and not yet written (a write failed): written in order, never compressed again
+        self._held: dict[tuple[str, str], collections.deque[tuple[bytes, int]]] = {}
+        self._held_bytes = 0
+        self._held_rows = 0
+        self._max_held_bytes = max_held_bytes
+        self._write_failures = 0
+        self._retry_at = 0.0  # monotonic time before which no write is tried again
         self._writer: threading.Thread | None = None
         self._writer_stop = threading.Event()
         self._wake = threading.Event()  # a full buffer is waiting for the writer
         self._idle = threading.Event()  # the writer has written everything it was woken for
         self.stopped_for_disk = False
         self.late_dropped = 0
+        self.write_dropped = 0  # rows dropped because writes failed until MAX_HELD_BYTES of parts were waiting
         self.rows_recorded = 0
-        self.inline_flushes = 0  # full buffers flushed on the caller's thread because the writer was behind
+        self.inline_flushes = 0  # full buffers flushed on the caller's thread because the writer was stuck
+        self.behind = 0  # full buffers that found the writer past its high-water mark (the caller only woke it)
         self.writer_flushes = 0
         self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
         self.last_error: str | None = None
@@ -152,47 +205,67 @@ class TapeRecorder:
 
     def pending_rows(self) -> int:
         with self._lock:
-            return sum(len(b) for b in self._buf.values())
+            return self._pending
 
     # ---- the sink the stream state calls ----
     def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
-        recv_ns = int(recv.timestamp() * 1_000_000_000)
-        self._add(
-            stream,
-            recv,
-            [
-                json.dumps({"recv_ns": recv_ns, "stream": stream, "ev": e}, separators=(",", ":"), default=str)
-                for e in events
-            ],
-        )
+        """Keep the events (as references; nothing is encoded here) for the next flush."""
+        self._add(stream, recv, tuple(events))
 
     def gap(self, stream: str, event: str, at: dt.datetime) -> None:
-        recv_ns = int(at.timestamp() * 1_000_000_000)
-        line = json.dumps(
-            {"recv_ns": recv_ns, "stream": stream, "ev": {"T": "gap", "event": event}}, separators=(",", ":")
-        )
-        self._add(stream, at, [line])
+        self._add(stream, at, ({"T": "gap", "event": event},))
 
-    def _add(self, stream: str, at: dt.datetime, lines: list[str]) -> None:
-        if self.stopped_for_disk or not lines:
-            return
+    def _session(self, at: dt.datetime) -> str:
+        """`session_key(at)`, computed once per session: the key holds from the previous 17:00 to this one."""
+        c = self._session_cache
+        if c is not None and at.tzinfo is not None and c[1] <= at < c[2]:
+            return c[0]
         key = session_key(at)
-        if (self.root / key / MANIFEST).exists():
-            self.late_dropped += len(lines)
+        prev = (dt.date.fromisoformat(key) - dt.timedelta(days=1)).isoformat()
+        self._session_cache = (key, session_end(prev), session_end(key))
+        return key
+
+    def _is_sealed(self, session: str) -> bool:
+        if session in self._sealed:
+            return True
+        now = self._monotonic()
+        seen = self._unsealed_at.get(session)
+        if seen is not None and 0 <= now - seen < SEALED_RECHECK_S:
+            return False
+        if (self.root / session / MANIFEST).exists():
+            self._sealed.add(session)
+            return True
+        self._unsealed_at[session] = now
+        return False
+
+    def _add(self, stream: str, at: dt.datetime, events: tuple[Any, ...]) -> None:
+        if self.stopped_for_disk or not events:
             return
+        key = self._session(at)
+        if self._is_sealed(key):
+            self.late_dropped += len(events)
+            return
+        recv_ns = int(at.timestamp() * 1_000_000_000)
+        k = (key, stream)
         with self._lock:
-            buf = self._buf.setdefault((key, stream), [])
-            buf.extend(lines)
-            full = len(buf) >= self._flush_rows
-            pending = sum(len(b) for b in self._buf.values()) if full else 0
-            if full and self._writer is not None and pending < self._max_pending_rows:
+            self._buf.setdefault(k, []).append((recv_ns, events))
+            n = self._rows[k] = self._rows.get(k, 0) + len(events)
+            self._pending += len(events)
+            full = n >= self._flush_rows
+            if full and self._writer is not None and self._pending < self._max_backlog_rows:
+                if self._pending >= self._max_pending_rows:
+                    self.behind += 1
                 self._idle.clear()
                 self._wake.set()
                 return
         if not full:
             return
         if self._writer is not None:
-            self.inline_flushes += 1  # the writer is behind by the high-water mark: the caller writes, as before
+            if self.write_backoff:  # writes are failing: the writer compresses once and holds; never the caller
+                self._idle.clear()
+                self._wake.set()
+                return
+            self.inline_flushes += 1  # the writer is stuck past the memory bound: the caller writes, as before
         self.flush()
 
     # ---- parts ----
@@ -217,32 +290,84 @@ class TapeRecorder:
             return self._flush()
 
     def _flush(self) -> int:
+        """Compress what is buffered (each row once, ever), then write every held part in order. After a write fails
+        the held parts wait for the retry time (`write_backoff`) and are written then from the bytes already made:
+        a failing disk never makes the recorder compress the same rows again."""
         with self._lock:
             pending, self._buf = self._buf, {}
-        written = 0
-        for (session, stream), lines in sorted(pending.items()):
-            if not lines:
+            self._rows, self._pending = {}, 0
+        for (session, stream), chunks in sorted(pending.items()):
+            rows = sum(len(events) for _, events in chunks)
+            if not rows:
                 continue
+            if session in self._sealed or (self.root / session / MANIFEST).exists():  # sealed since (the archive job)
+                self._sealed.add(session)
+                self.late_dropped += rows
+                continue
+            if self._held_bytes >= self._max_held_bytes:  # the disk has failed for long: the memory bound
+                self.write_dropped += rows
+                continue
+            lines = [line for recv_ns, events in chunks for line in encode_lines(stream, recv_ns, events)]
+            body = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), compresslevel=6, mtime=0)
+            self._held.setdefault((session, stream), collections.deque()).append((body, rows))
+            self._held_bytes += len(body)
+            self._held_rows += rows
+        if self._monotonic() < self._retry_at:
+            return 0
+        return self._write_held()
+
+    def _write_held(self) -> int:
+        written = 0
+        for key in sorted(self._held):
+            session, stream = key
+            queue = self._held[key]
             try:
                 folder = self.root / session
+                if queue and (folder / MANIFEST).exists():
+                    self._sealed.add(session)
+                    for body, rows in queue:
+                        self.late_dropped += rows
+                        self._held_bytes -= len(body)
+                        self._held_rows -= rows
+                    queue.clear()
+                if not queue:
+                    continue
                 folder.mkdir(parents=True, exist_ok=True)
                 self._mark_degraded(folder, session)
                 if self._free(self.root) < self._min_free:
                     self.stopped_for_disk = True
                     page(self._pages, "md-tape-disk", "TAPE_DISK_LOW", 5)
                     return written
-                n = self._part_number(folder, session, stream)
-                body = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), compresslevel=6, mtime=0)
-                atomic_write(folder / f"{stream}-{n:04d}.jsonl.gz", body)
-                self._next[(session, stream)] = n + 1
-                written += len(lines)
-                self.rows_recorded += len(lines)
+                while queue:
+                    body, rows = queue[0]
+                    n = self._part_number(folder, session, stream)
+                    atomic_write(folder / f"{stream}-{n:04d}.jsonl.gz", body)
+                    queue.popleft()
+                    self._next[key] = n + 1
+                    self._held_bytes -= len(body)
+                    self._held_rows -= rows
+                    written += rows
+                    self.rows_recorded += rows
             except OSError as e:
                 self.last_error = e.__class__.__name__
+                self._write_failures += 1
+                wait = min(WRITE_RETRY_MAX_S, WRITE_RETRY_S * 2 ** min(self._write_failures - 1, 8))
+                self._retry_at = self._monotonic() + wait
                 page(self._pages, "md-tape-write", "TAPE_WRITE_FAILED", 5)
-                with self._lock:  # keep the rows for the next flush
-                    self._buf.setdefault((session, stream), [])[:0] = lines
+                return written
+        self._held = {k: q for k, q in self._held.items() if q}
+        self._write_failures = 0
+        self._retry_at = 0.0
         return written
+
+    @property
+    def write_backoff(self) -> bool:
+        """True while a failed write is waiting for its retry time."""
+        return self._monotonic() < self._retry_at
+
+    def held_rows(self) -> int:
+        """Rows compressed and waiting to be written (only while writes fail)."""
+        return self._held_rows
 
     def _mark_degraded(self, folder: Path, session: str) -> None:
         """While no real calendar is loaded, every session folder written to is stamped on disk, so whoever seals it
@@ -309,6 +434,7 @@ class TapeRecorder:
             "sealed_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         }
         atomic_write(folder / MANIFEST, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        self._sealed.add(session)
         atomic_write(
             self.root / HEAD,
             (json.dumps({"session": session, "sha256": sha256_file(folder / MANIFEST)}) + "\n").encode("utf-8"),
@@ -327,7 +453,8 @@ class TapeRecorder:
                     due = now >= session_end(p.name) + dt.timedelta(seconds=grace_s)
                 except ValueError:
                     continue
-                if due and self.seal(p.name) is not None:
+                held = any(q for (session, _), q in self._held.items() if session == p.name)
+                if due and not held and self.seal(p.name) is not None:  # a part still to write keeps it open
                     sealed.append(p.name)
         return sealed
 

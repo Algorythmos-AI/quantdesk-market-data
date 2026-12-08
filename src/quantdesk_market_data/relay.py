@@ -23,6 +23,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_market_data.calendar_source import check_url
 from quantdesk_market_data.errors import UpstreamError
 from quantdesk_market_data.occ import when
+from quantdesk_market_data.offload import json_of
 
 MAX_PAGES: Final = 20
 
@@ -83,7 +84,7 @@ class Relay:
         if r.status_code != 200:
             raise AssetsUnavailable("ASSETS_UNAVAILABLE", f"the relay answered {r.status_code}")
         try:
-            doc = r.json()
+            doc = await json_of(r)
         except ValueError:
             raise UpstreamError("UPSTREAM_NOT_JSON") from None
         if not isinstance(doc, list):
@@ -104,7 +105,7 @@ class Relay:
             if r.status_code != 200:
                 raise ContractsUnavailable("CONTRACTS_UNAVAILABLE", f"the relay answered {r.status_code}")
             try:
-                doc = r.json()
+                doc = await json_of(r)
             except ValueError:
                 raise UpstreamError("UPSTREAM_NOT_JSON") from None
             rows = doc.get("option_contracts") if isinstance(doc, dict) else None

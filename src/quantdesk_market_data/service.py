@@ -12,7 +12,6 @@ import datetime as dt
 import json
 import logging
 import math
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +37,7 @@ from quantdesk_market_data.ledger import Ledger
 from quantdesk_market_data.looplag import LoopLag
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
+from quantdesk_market_data.offload import append_synced, read_json
 from quantdesk_market_data.p2 import P2Subscriber
 from quantdesk_market_data.pages import DatedPages, Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
@@ -85,6 +85,21 @@ ADJUSTMENTS: Final = ("raw", "split", "asof")
 
 def _iso(t: dt.datetime | None) -> str | None:
     return t.astimezone(dt.UTC).isoformat() if t is not None else None
+
+
+def _write_assets_cache(cache: Path, day: str, doc: dict[str, Any]) -> None:
+    """Write the day's assets file (atomically) and remove other days'. An unwritable cache only means the next call
+    asks again."""
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        tmp.replace(cache)
+        for old in cache.parent.glob("*.json"):  # one day's files only
+            if not old.name.startswith(day):
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class Service:
@@ -273,6 +288,7 @@ class Service:
             tape={
                 "pending": self.recorder.pending_rows(),
                 "inline": self.recorder.inline_flushes,
+                "behind": self.recorder.behind,
                 "errors": self.recorder.writer_errors,
             },
         )
@@ -482,8 +498,8 @@ class Service:
         day = now.astimezone(ET).date().isoformat()
         cache = self.settings.assets_root / f"{day}-{st}-{ac}-{ex or 'all'}.json"
         rows: list[dict[str, Any]] | None = None
-        try:
-            rows = json.loads(cache.read_text(encoding="utf-8"))["assets"]
+        try:  # the file is the whole listed universe: read and parsed off the event loop
+            rows = (await read_json(cache))["assets"]
             cached = True
         except (OSError, ValueError, KeyError, TypeError):
             cached = False
@@ -492,16 +508,7 @@ class Service:
                 raise AssetsUnavailable("ASSETS_UNAVAILABLE", "no assets relay is configured")
             p = {"status": st, "asset_class": ac, **({"exchange": ex} if ex else {})}
             rows = await self.relay.assets(p)
-            try:
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"fetched_at": _iso(now), "assets": rows}), encoding="utf-8")
-                tmp.replace(cache)
-                for old in cache.parent.glob("*.json"):  # one day's files only
-                    if not old.name.startswith(day):
-                        old.unlink(missing_ok=True)
-            except OSError:
-                pass  # an unwritable cache only means the next call asks again
+            await asyncio.to_thread(_write_assets_cache, cache, day, {"fetched_at": _iso(now), "assets": rows})
         if tradable is not None:
             want = tradable.lower() == "true"
             rows = [r for r in rows if bool(r.get("tradable")) is want]
@@ -557,11 +564,7 @@ class Service:
         q = await (self.stock_quote(symbol) if symbol is not None else self.option_quote(occ or ""))
         row = {"intent_id": intent_id, "bid": q["bid"], "ask": q["ask"], "ts": q["ts"]}
         path = self.settings.arrivals_root / engine / f"{day.isoformat()}.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, separators=(",", ":")) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        await append_synced(path, json.dumps(row, separators=(",", ":")) + "\n")  # the fsync waits off the loop
         return {**row, "quality": q["quality"], "usable": q["usable"], "served_at": q["served_at"]}
 
     # ---- bars ----

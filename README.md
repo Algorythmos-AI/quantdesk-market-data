@@ -118,6 +118,7 @@ src/quantdesk_market_data/   feeds budget rest streams halts quality state entit
                              looplag     the event-loop lag monitor (max and p99 on /health headers and in the P2 ledger)
                              models      quotes and trades as the service keeps them, parsed from stream and REST shapes
                              errors      market-data refusals, each a core FailClosedError
+                             offload     work kept off the event loop: large JSON bodies, the arrival fsync, file caches
 contracts/                   vendored from quantdesk-core, hash-locked
 docs/                        api.md  alpaca-facts.md
 tests/                       unit tests, recorded stream fixtures, test doubles (tests/ only)
