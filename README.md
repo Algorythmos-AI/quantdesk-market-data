@@ -64,7 +64,9 @@ check is `down`, a `recording_window` check says the fixed window is in use). Th
 `QD_MD_P2_SYMBOLS` (default SPY, QQQ, IWM, TSLA, NVDA, AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT`
 near-the-money option contracts each, read from the OPRA chain on the data host). The tape and the report use a
 fixed 04:00-20:00 New York window on every date (no weekday guess), and each session folder written meanwhile has
-`"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar.
+`"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar. The calendar is
+fetched once a day; after a failed fetch it is asked again after 60 s, then 120 s, 240 s and every 300 s until it
+answers (the calendar source's own client: no data-host request, no REST budget token).
 
 So no data route serves while the calendar is absent. An intraday `/bars` answer whose gap check could not run (no calendar, or
 the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, which only matters between a calendar arriving
