@@ -348,6 +348,30 @@ def test_p2_report_prints_numbers_and_codes_only(tmp_path: Path, capsys: pytest.
     assert "calendar=degraded rows=1" in text and "feed=sip parts=1" in text
     assert "entitlement job feed=sip status=200" in text and "probes=1 not_200=0" in text
     assert "SECRETSYM" not in text and "123.45" not in text
+    assert "loop_lag ticks=0" in text and "tape_writer" not in text  # a ledger from before the lag field
+
+
+def test_p2_report_prints_the_loop_lag_and_the_tape_backpressure_from_the_heartbeat_rows(tmp_path: Path) -> None:
+    day = dt.date(2026, 12, 8)
+    led = Ledger(tmp_path / "p2", now=lambda: dt.datetime(2026, 12, 8, 15, 0, tzinfo=dt.UTC))
+    led.add("hb", ok=True, code="http_200", cal="ok", iw=1, wm=960, st="ok", c={})  # an older row shape
+    for i, (mx, tick) in enumerate([(120, 120), (3400, 3400), (3400, 40)]):
+        led.add(
+            "hb",
+            ok=True,
+            code="http_200",
+            cal="ok",
+            iw=1,
+            wm=960,
+            st="ok",
+            c={},
+            lag={"max_ms": mx, "p99_ms": 30 + i, "over": 1 if mx > 500 else 0, "tick_max_ms": tick},
+            tape={"pending": 5000 * i, "inline": 1 if i == 2 else 0},
+        )
+    text = "\n".join(report(tmp_path, day))
+    assert "loop_lag ticks=3 max_ms=3400 p99_ms=32 over_500ms=1 tick_max_ms_over_500=1" in text
+    assert "tape_writer inline_flushes=1 pending_rows_max=10000" in text
+    assert "heartbeat delivered=4 failed=0" in text
 
 
 def test_p2_report_command_needs_a_day_and_prints(
