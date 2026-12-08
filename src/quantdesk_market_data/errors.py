@@ -46,4 +46,7 @@ class PruneRefused(FailClosedError):
 
 
 class TapeLocked(FailClosedError):
-    """Another prune or archive run holds the tape root's lock. This run does nothing."""
+    """The tape root's lock is held by another prune or archive run, or cannot be taken. This run does nothing.
+    `read_only` says the lock file could not be created because the file system is read-only."""
+
+    read_only: bool = False

@@ -158,7 +158,7 @@ def upload_all(root: Path, store: Store, bucket: str, deadline: float | None = N
                 raise FileNotFoundError
             if receipt_ok(f, bucket):
                 continue
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):  # any other error is not a vanished folder: it is raised
             out.append({"session": f.name, "verified": False, "skipped": True, "problems": ["session folder gone"]})
             continue
         try:

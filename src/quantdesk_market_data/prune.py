@@ -21,12 +21,19 @@ How a session goes (`--delete` holds the tape lock for the whole run, `tapelock.
 `receipts/<session>.pruned.json` (state `pruning`) is written; the folder is moved in one rename to
 `<root>/pruning/<session>` (so the tape root never holds a sealed-looking folder with files missing, which the
 recorder would seal again); there it is listed and checked against the receipt a second time; its files are unlinked,
-the manifest last and only when nothing else is left; the record is rewritten (state `pruned`). If the folder changed
-on the way, or cannot be finished, it is moved back to the root with nothing more unlinked and the record says `kept`
-with the reason. Every `--delete` run first reconciles the records with the disk: a `pruning` record whose session is
-whole in the root becomes `kept`, one whose session is nowhere becomes `pruned`, and what an earlier run left under
-`pruning/` is finished or moved back. A `pruned` record is never overwritten. Receipts, records and the chain head
-are never deleted. Nothing is followed or deleted outside the tape root: every file is opened, checked and unlinked
+the manifest last and only when nothing else is left; the record is rewritten (state `pruned`).
+
+A folder under `pruning/` that is not deleted (it changed on the way, a step failed, the retention was raised) goes
+back to the root only when it passes the whole check again: complete and receipted, exactly as a session in the root
+must be. Then the record says `kept` with the reason. Any other folder stays under `pruning/` (code `PRUNE_HELD`)
+and its record says `partial`, with the count and bytes of the receipted files already unlinked: the root never
+holds a session with files missing. A later `--delete` finishes a held folder once it is past the retention and
+every file left in it is receipted; a file without a receipt is never deleted.
+
+Every `--delete` run first reconciles the records with the disk: a `pruning` record whose session is whole in the
+root becomes `kept`, one whose session is nowhere becomes `pruned`. If `pruning/` exists and cannot be opened or
+listed, the run refuses (`TAPE_PRUNING_UNREADABLE`): what it holds is unknown, so nothing may be called pruned. A
+`pruned` record is never overwritten. Receipts, records and the chain head are never deleted. Nothing is followed or deleted outside the tape root: every file is opened, checked and unlinked
 by name through its folder's own descriptor, never by path.
 """
 
@@ -324,7 +331,9 @@ def _record_doc(
 ) -> dict[str, Any]:
     return {
         "session": v.session,
-        "state": state,  # pruning (under way), pruned (gone from local disk), kept (still on local disk; see reason)
+        # pruning: under way. pruned: gone from local disk. kept: whole, in the tape root (see reason).
+        # partial: held under pruning/, not finished; files and bytes are the receipted files already unlinked.
+        "state": state,
         "reason": reason,
         "files": v.files,
         "bytes": v.bytes,
@@ -383,7 +392,7 @@ class _Run:
         if self.receipts_fd is None:
             raise OSError(errno.ENOENT, "no receipts folder")
         prior = self.record(v.session) or {}
-        started = prior.get("started_at") if prior.get("state") == "pruning" else None
+        started = prior.get("started_at") if prior.get("state") in ("pruning", "partial") else None
         doc = _record_doc(
             whole or v,
             self.bucket,
@@ -394,10 +403,26 @@ class _Run:
         )
         _write_record(self.receipts_fd, v.session, doc)
 
-    def write_quietly(self, v: Verdict, state: str, reason: str) -> None:
+    def write_quietly(self, v: Verdict, state: str, reason: str, whole: Verdict | None = None) -> None:
         """A record written on the way out of a failure: if this fails too, the next run's reconcile corrects it."""
         with contextlib.suppress(OSError):
-            self.write(v, state, reason)
+            self.write(v, state, reason, whole)
+
+    def unlinked(self, session: str, folder_fd: int) -> tuple[int, int]:
+        """Count and bytes of the receipted files no longer in a folder under pruning/ (the receipt's own sizes).
+        With no readable receipt nothing can be counted: an earlier `partial` record's numbers stand."""
+        want = receipt_objects(self.receipt(session), session, self.bucket, Verdict(session))
+        try:
+            here = set(_names(folder_fd))
+        except OSError:
+            want = {}
+        if not want:
+            prior = self.record(session) or {}
+            files, size = prior.get("files"), prior.get("bytes")
+            known = prior.get("state") == "partial" and isinstance(files, int) and isinstance(size, int)
+            return (files, size) if known and isinstance(files, int) and isinstance(size, int) else (0, 0)
+        gone = [n for n in want if n not in here]
+        return len(gone), sum(want[n][1] for n in gone)
 
     def move_back(self, session: str, folder_fd: int) -> bool:
         """Return a folder from pruning/ to the root in one rename, untouched. Only a folder that still holds its
@@ -427,12 +452,21 @@ class _Run:
         os.rmdir(v.session, dir_fd=self.pruning_fd)
         os.fsync(self.pruning_fd)
 
-    def give_back(self, v: Verdict, folder_fd: int, reason: str) -> None:
-        """A folder under pruning/ that will not be deleted: back to the root if it can go, the record says why."""
-        if self.move_back(v.session, folder_fd):
+    def settle(self, v: Verdict, folder_fd: int, reason: str) -> None:
+        """A folder under pruning/ that is not deleted now. It goes back to the root only when it passes the whole
+        check a session in the root must pass (complete and receipted); the record then says `kept`. Anything else
+        stays under pruning/ and the record says `partial` with what has been unlinked, so the root never holds a
+        session with files missing and a later run can still finish this one under the same receipt check."""
+        whole = examine(folder_fd, v.session, self.receipt(v.session), self.bucket, leftover=False)
+        if whole.ok and self.move_back(v.session, folder_fd):
             v.keep("PRUNE_MOVED_BACK")
-            self.write_quietly(v, "kept", reason)
-        # otherwise it stays under pruning/ with its `pruning` record: the next run tries again
+            self.write_quietly(v, "kept", reason, whole)
+            return
+        v.keep("PRUNE_HELD")
+        files, size = self.unlinked(v.session, folder_fd)
+        sha = (self.record(v.session) or {}).get("manifest_sha256")
+        done = Verdict(v.session, files=files, bytes=size, manifest_sha256=sha if isinstance(sha, str) else None)
+        self.write_quietly(done, "partial", reason)
 
     # ---- step 0: make the records say what the disk says ----
     def reconcile(self) -> None:
@@ -472,18 +506,18 @@ class _Run:
             if not v.ok:
                 v.action = "unproven"
                 if self.delete:
-                    self.give_back(v, folder_fd, v.codes[0])
+                    self.settle(v, folder_fd, v.codes[0])
                 return v
             if not self.delete:
                 v.action = "would_delete"
                 return v
-            prior = self.record(session) or {}
-            files, size, sha = prior.get("files"), prior.get("bytes"), prior.get("manifest_sha256")
-            whole = Verdict(  # the totals the first run recorded, so the closed record says what the session held
+            gone_files, gone_bytes = self.unlinked(session, folder_fd)
+            sha = (self.record(session) or {}).get("manifest_sha256")
+            whole = Verdict(  # what earlier runs unlinked and what this one will: the closed record's totals
                 session,
-                files=files if isinstance(files, int) and files >= v.files else v.files,
-                bytes=size if isinstance(size, int) and size >= v.bytes else v.bytes,
-                manifest_sha256=sha if isinstance(sha, str) else v.manifest_sha256,
+                files=gone_files + v.files,
+                bytes=gone_bytes + v.bytes,
+                manifest_sha256=v.manifest_sha256 or (sha if isinstance(sha, str) else None),
             )
             try:
                 self.unlink_all(folder_fd, v)
@@ -492,9 +526,10 @@ class _Run:
             except _Changed:
                 v.keep("PRUNE_CHANGED_DURING_PRUNE")
                 v.action = "failed"
-                self.give_back(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
+                self.settle(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
             except OSError as e:
                 v.failed(e)
+                self.settle(v, folder_fd, "PRUNE_DELETE_FAILED")
             return v
         finally:
             os.close(folder_fd)
@@ -541,7 +576,7 @@ class _Run:
             if not again.ok or again.names != v.names:  # it changed between the check and the move
                 v.keep("PRUNE_CHANGED_DURING_PRUNE")
                 v.action = "unproven"
-                self.give_back(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
+                self.settle(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
                 return v
             try:
                 self.unlink_all(folder_fd, v)
@@ -550,9 +585,10 @@ class _Run:
             except _Changed:
                 v.keep("PRUNE_CHANGED_DURING_PRUNE")
                 v.action = "failed"
-                self.give_back(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
-            except OSError as e:  # what is left stays under pruning/ with its `pruning` record: the next run's
+                self.settle(v, folder_fd, "PRUNE_CHANGED_DURING_PRUNE")
+            except OSError as e:
                 v.failed(e)
+                self.settle(v, folder_fd, "PRUNE_DELETE_FAILED")
             return v
         finally:
             os.close(folder_fd)
@@ -589,7 +625,7 @@ def _protected(real: list[str], sealed: dict[str, bool], now: dt.datetime) -> di
 def run(root: Path, bucket: str, retention: int, now: dt.datetime, *, delete: bool) -> Outcome:
     """List (or, with `delete`, remove) every session the rules allow. Raises PruneRefused when nothing may be
     decided at all: a retention out of range, no tape root, a root or a working folder that is a link or on another
-    device, or (with `delete`) the tape lock held by another run. Listing takes no lock and writes nothing."""
+    device, a holding folder that cannot be read, or (with `delete`) the tape lock held by another run. Listing takes no lock and writes nothing."""
     if not 1 <= retention <= MAX_RETENTION_DAYS:
         raise PruneRefused("TAPE_RETENTION_INVALID", "retention must be 1 to 3650 days")
     try:
@@ -625,6 +661,13 @@ def _run(
         if fd is not None:
             stack.callback(os.close, fd)
     pruning_fd = fds[PRUNING]
+    unreadable = PruneRefused("TAPE_PRUNING_UNREADABLE", "the holding folder cannot be opened or listed")
+    if pruning_fd is None and _lstat(PRUNING, root_fd) is not None:
+        raise unreadable  # what it holds is unknown: no record may be made to say `pruned`
+    try:
+        held = [n for n in _names(pruning_fd) if is_session(n)] if pruning_fd is not None else []
+    except OSError:
+        raise unreadable from None
     if pruning_fd is not None and _device(pruning_fd) != _device(root_fd):
         raise PruneRefused("TAPE_PRUNING_OTHER_DEVICE", "the holding folder is not on the tape root's device")
     dated = [n for n in _names(root_fd) if is_session(n)]
@@ -637,7 +680,7 @@ def _run(
         cutoff=now - dt.timedelta(days=retention),
         delete=delete,
         real=[n for n in dated if _is_dir(n, root_fd)],
-        held=[n for n in _names(pruning_fd) if is_session(n)] if pruning_fd is not None else [],
+        held=held,
     )
     ctx.sealed = {s: _sealed(s, root_fd) for s in ctx.real}
     out = Outcome()

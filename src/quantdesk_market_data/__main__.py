@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import sys
@@ -100,15 +101,19 @@ async def _probe(settings: Settings, secrets_dir: Path) -> int:
 
 
 def _archive(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
-    """Seal and upload under the tape lock (`tapelock.py`), so no prune runs meanwhile. 2 when another run holds it."""
+    """Seal and upload under the tape lock (`tapelock.py`), so no prune runs meanwhile. 2 when another run holds it
+    or it cannot be taken. On a read-only file system no lock file can be created and no prune can run either (a
+    prune renames folders): the job then runs without the lock, as it did before there was one."""
     if not settings.tape_root.is_dir():
         return _archive_locked(settings, secrets_dir, store)  # no tape yet: nothing to lock, nothing to upload
-    try:
-        with tape_lock(settings.tape_root):
-            return _archive_locked(settings, secrets_dir, store)
-    except TapeLocked as e:
-        logs.setup().error("archive refused", extra={"codes": ",".join(e.codes)})
-        return 2
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(tape_lock(settings.tape_root))
+        except TapeLocked as e:
+            if not e.read_only:
+                logs.setup().error("archive refused", extra={"codes": ",".join(e.codes)})
+                return 2
+        return _archive_locked(settings, secrets_dir, store)
 
 
 def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:

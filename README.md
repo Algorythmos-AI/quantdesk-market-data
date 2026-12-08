@@ -80,16 +80,33 @@ The command compares local files with the local receipt the archive job wrote af
 object; it never contacts the bucket.
 
 `prune --delete` and the archive job each hold `tape/tape.lock` (an exclusive, non-blocking lock) for their whole
-run; whichever finds it held exits 2 (`TAPE_LOCKED`) and does nothing. A session leaves the tape root in one rename
-to `tape/pruning/<session>`, is checked against the receipt a second time there, and is unlinked, the manifest last
-and only when it is the one file left. A folder that changed on the way, or cannot be finished, is moved back to the
-root with nothing more unlinked. `receipts/<session>.pruned.json` is the record: `pruning` while under way, `pruned`
-with the file count and bytes when the folder is gone, `kept` with a reason code when it is still on local disk.
-Every `prune --delete` first makes the records say what the disk says and finishes or moves back what an earlier run
-left; a `pruned` record is never overwritten. Receipts, records and `chain-head.json` are kept. One structured log
-line per session carries its date, action, file count, bytes, reason codes and, for a failed step, the errno name.
-Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or deleted (it is
-kept; the line names the code); 2: refused. `p2-report` reports a pruned day as `present=no pruned=yes`.
+run; whichever finds it held exits 2 (`TAPE_LOCKED`) and does nothing. An archive run skipped this way is not
+retried: the next scheduled run uploads what it left. The lock file is opened read-only and created with mode 0644
+whatever the umask, so a prune run by another user never leaves a file the archive job cannot lock; its owner is
+never changed. A lock error that is not a held lock is `TAPE_LOCK_FAILED`; a lock file that cannot be opened is
+`TAPE_LOCK_UNAVAILABLE`. On a read-only file system, where no lock file can be created and no prune can run, the
+archive job runs without the lock.
+
+A session leaves the tape root in one rename to `tape/pruning/<session>`, is checked against the receipt a second
+time there, and is unlinked, the manifest last and only when it is the one file left.
+`receipts/<session>.pruned.json` is the record: `pruning` while under way; `pruned` with the file count and bytes
+when the folder is gone; `kept` with a reason code when it is whole in the tape root; `partial` with a reason code
+when it is held under `tape/pruning/`, where the count and bytes are those of the receipted files already unlinked.
+
+A folder under `tape/pruning/` that is not deleted (it changed on the way, a step failed, the retention was raised)
+goes back to the root only when it is complete and receipted, exactly as a session in the root must be. Any other
+folder stays there (`PRUNE_HELD`, record `partial`), so the root never holds a session with files missing. A later
+`prune --delete` finishes a held folder once it is past the retention and every file left in it is receipted; a
+file without a receipt is never deleted, and the folder waits until the owner has dealt with that file by hand.
+
+Every `prune --delete` first makes the `pruning` records say what the disk says. If `tape/pruning/` exists and
+cannot be opened or listed, the run exits 2 (`TAPE_PRUNING_UNREADABLE`). A `pruned` record is never overwritten: a
+session restored into the root after a prune is kept (`PRUNE_RECORD_SAYS_PRUNED`) and stays unprunable until its
+`receipts/<session>.pruned.json` is removed by hand. Receipts, records and `chain-head.json` are kept. One
+structured log line per session carries its date, action, file count, bytes, reason codes and, for a failed step,
+the errno name. Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or
+deleted (the line names the code); 2: refused. `p2-report` reports a pruned day as `present=no pruned=yes` and a
+held one as `present=no partial=yes`.
 
 ### calendar: degraded
 

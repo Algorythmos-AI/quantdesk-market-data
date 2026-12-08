@@ -430,13 +430,15 @@ def test_a_prune_that_dies_half_way_leaves_a_record_and_the_next_run_finishes_it
     monkeypatch.setattr(os, "unlink", dies)
     out = run(tmp_path, BUCKET, 7, NOW, delete=True)
     monkeypatch.setattr(os, "unlink", real)
-    assert [(v.action, v.codes) for v in out.unproven] == [("failed", ["PRUNE_DELETE_FAILED"])]
-    # consistent: the session is out of the tape root in one piece, a record says a prune is under way
+    assert [(v.action, v.codes) for v in out.unproven] == [("failed", ["PRUNE_DELETE_FAILED", "PRUNE_HELD"])]
+    # consistent: the session is out of the tape root in one piece, a record says how far the prune got
     assert not (tmp_path / OLD).exists()
     left = sorted(p.name for p in (tmp_path / PRUNING / OLD).iterdir())
     assert MANIFEST in left and len(left) == 3  # one file gone, the manifest still there
     record = json.loads((tmp_path / RECEIPTS / f"{OLD}.pruned.json").read_text())
-    assert record["state"] == "pruning" and record["files"] == 4 and record["bytes"] == size
+    held = sum(p.stat().st_size for p in (tmp_path / PRUNING / OLD).iterdir())
+    assert (record["state"], record["reason"]) == ("partial", "PRUNE_DELETE_FAILED")
+    assert (record["files"], record["bytes"]) == (1, size - held)  # the one file that was unlinked
     # the recorder and the archive do not see the half-deleted folder
     r, puts = rec(tmp_path), store.puts
     assert r.seal_due(NOW) == [] and [p.name for p in sealed(tmp_path)] == ["2026-11-30"]
@@ -460,9 +462,16 @@ def test_what_a_dead_prune_left_is_held_to_the_receipt_again_before_it_is_delete
     before = tree(tmp_path / PRUNING / OLD)
     assert prune(tmp_path, delete=False)[OLD].codes == ["PRUNE_SIZE_MISMATCH"] and (tmp_path / PRUNING / OLD).exists()
     got = prune(tmp_path)
-    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_SIZE_MISMATCH", "PRUNE_MOVED_BACK"]
-    assert tree(tmp_path / OLD) == before and not (tmp_path / PRUNING / OLD).exists()  # back in the root, untouched
-    assert record_of(tmp_path)["state"] == "kept" and record_of(tmp_path)["reason"] == "PRUNE_SIZE_MISMATCH"
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_SIZE_MISMATCH", "PRUNE_HELD"]
+    # only a complete, receipted folder goes back to the root: this one stays where it is, untouched
+    assert tree(tmp_path / PRUNING / OLD) == before and not (tmp_path / OLD).exists()
+    record = record_of(tmp_path)
+    assert (record["state"], record["reason"], record["files"], record["bytes"]) == (
+        "partial",
+        "PRUNE_SIZE_MISMATCH",
+        0,
+        0,
+    )
 
 
 def test_what_a_dead_prune_left_is_kept_when_the_retention_has_been_raised_since(tmp_path: Path) -> None:
@@ -725,17 +734,26 @@ def test_a_file_that_appears_while_a_session_is_being_pruned_strands_nothing(
     monkeypatch.setattr(os, "rename", late_part)
     got = prune(tmp_path)
     monkeypatch.setattr(os, "rename", real)
-    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_CHANGED_DURING_PRUNE", "PRUNE_MOVED_BACK"]
-    assert tree(tmp_path / OLD) == {**before, "sip-0009.jsonl.gz": b"late"}  # back in the root, nothing unlinked
-    assert not (tmp_path / PRUNING / OLD).exists() and record_of(tmp_path)["state"] == "kept"
-    again = prune(tmp_path)  # the next run sees an ordinary session with a file no receipt covers
-    assert again[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT"] and (tmp_path / OLD / MANIFEST).exists()
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_CHANGED_DURING_PRUNE", "PRUNE_HELD"]
+    held = {**before, "sip-0009.jsonl.gz": b"late"}
+    assert tree(tmp_path / PRUNING / OLD) == held and not (tmp_path / OLD).exists()  # held, nothing unlinked
+    record = record_of(tmp_path)
+    assert (record["state"], record["reason"], record["files"]) == ("partial", "PRUNE_CHANGED_DURING_PRUNE", 0)
+    again = prune(tmp_path)  # the next run holds it to the receipt: a file no receipt covers is never deleted
+    assert again[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT", "PRUNE_HELD"] and tree(tmp_path / PRUNING / OLD) == held
+    (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").unlink()  # the owner takes the file away
+    assert prune(tmp_path, retention=30)[OLD].codes == ["PRUNE_LEFTOVER_IN_RETENTION", "PRUNE_MOVED_BACK"]
+    assert tree(tmp_path / OLD) == before and record_of(tmp_path)["state"] == "kept"  # complete and receipted: back
 
 
 def test_the_manifest_is_never_unlinked_while_another_file_remains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
     archived(tmp_path, days=(OLD, "2026-11-30"))
+    whole = sum(p.stat().st_size for p in (tmp_path / OLD).iterdir())
+    parts = sum(p.stat().st_size for p in (tmp_path / OLD).glob("*.jsonl.gz"))
     real, done = os.unlink, {"n": 0}
 
     def late_part(path: Any, *a: Any, **k: Any) -> None:
@@ -748,10 +766,24 @@ def test_the_manifest_is_never_unlinked_while_another_file_remains(
     got = prune(tmp_path)
     monkeypatch.setattr(os, "unlink", real)
     assert got[OLD].action == "failed" and "PRUNE_CHANGED_DURING_PRUNE" in got[OLD].codes
-    # the folder is back in the root with its manifest, so the recorder never seals it again and nothing is hidden
-    assert sorted(p.name for p in (tmp_path / OLD).iterdir()) == [MANIFEST, "sip-0009.jsonl.gz"]
-    assert not (tmp_path / PRUNING / OLD).exists() and record_of(tmp_path)["state"] == "kept"
+    # what is left (the manifest and the late file) is NOT put back in the root as if it were a session
+    assert sorted(p.name for p in (tmp_path / PRUNING / OLD).iterdir()) == [MANIFEST, "sip-0009.jsonl.gz"]
+    assert not (tmp_path / OLD).exists() and "PRUNE_HELD" in got[OLD].codes
+    record = record_of(tmp_path)  # the record says partial, with what was really unlinked: the three parts
+    assert (record["state"], record["reason"]) == ("partial", "PRUNE_CHANGED_DURING_PRUNE")
+    assert (record["files"], record["bytes"]) == (3, parts)
+    assert _tape(tmp_path, OLD) == [
+        f"tape session={OLD} present=no partial=yes unlinked_files=3 unlinked_bytes={parts}"
+    ]
     assert rec(tmp_path).seal_due(NOW) == []
+    again = prune(tmp_path)  # a later run may finish it only under the receipt: the late file has none
+    assert again[OLD].action == "unproven" and again[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT", "PRUNE_HELD"]
+    assert (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").read_bytes() == b"late"  # never deleted without a receipt
+    assert (record_of(tmp_path)["state"], record_of(tmp_path)["files"]) == ("partial", 3)
+    (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").unlink()  # the owner takes it away: the rest is receipted
+    assert prune(tmp_path)[OLD].action == "deleted" and not (tmp_path / PRUNING / OLD).exists()
+    record = record_of(tmp_path)
+    assert (record["state"], record["files"], record["bytes"]) == ("pruned", 4, whole)
 
 
 def test_the_record_write_does_not_follow_a_planted_symlink(tmp_path: Path) -> None:
@@ -872,3 +904,262 @@ def test_a_record_temporary_name_planted_again_as_a_link_is_refused_not_written_
     monkeypatch.setattr(os, "unlink", real)
     assert victim.read_text() == "untouched"
     assert got[OLD].action == "failed" and got[OLD].line()["errno"] == "EEXIST" and tree(root / OLD) == before
+
+
+# ---- second review: what is held under pruning/, the lock file, the archive loop ----
+def crash_mid_unlink(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deleting run that stops at the second of the session's files: the manifest and two of three parts are left
+    under pruning/."""
+    real, calls = os.unlink, {"n": 0}
+
+    def dies(path: Any, *a: Any, **k: Any) -> None:
+        calls["n"] += not str(path).endswith(".tmp")
+        if calls["n"] == 2 and not str(path).endswith(".tmp"):
+            raise OSError("the disk went away")
+        real(path, *a, **k)
+
+    monkeypatch.setattr(os, "unlink", dies)
+    run(root, BUCKET, 7, NOW, delete=True)
+    monkeypatch.setattr(os, "unlink", real)
+
+
+def test_a_half_deleted_leftover_is_never_moved_back_and_is_finished_once_it_is_past_retention_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    whole = sum(p.stat().st_size for p in (tmp_path / OLD).iterdir())
+    crash_mid_unlink(tmp_path, monkeypatch)
+    left = tree(tmp_path / PRUNING / OLD)
+    assert MANIFEST in left and len(left) == 3
+    gone = whole - sum(len(b) for b in left.values())
+    got = prune(tmp_path, retention=30)  # the owner now keeps 30 days
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_LEFTOVER_IN_RETENTION", "PRUNE_HELD"]
+    assert not (tmp_path / OLD).exists() and tree(tmp_path / PRUNING / OLD) == left  # not in the root, not touched
+    record = record_of(tmp_path)
+    assert (record["state"], record["reason"]) == ("partial", "PRUNE_LEFTOVER_IN_RETENTION")
+    assert (record["files"], record["bytes"]) == (1, gone)  # what was unlinked, not what the session held
+    assert prune(tmp_path, retention=30)[OLD].codes == ["PRUNE_LEFTOVER_IN_RETENTION", "PRUNE_HELD"]  # and again
+    done = prune(tmp_path, retention=7)  # past retention again: the same receipt check, then it is finished
+    assert done[OLD].action == "deleted" and not (tmp_path / PRUNING / OLD).exists()
+    record = record_of(tmp_path)
+    assert (record["state"], record["files"], record["bytes"]) == ("pruned", 4, whole)
+
+
+@pytest.mark.parametrize("how", ["cannot be opened", "cannot be listed"])
+def test_a_holding_folder_that_cannot_be_opened_or_listed_refuses_the_whole_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    import quantdesk_market_data.prune as prune_mod
+
+    archived(tmp_path)
+    (tmp_path / PRUNING).mkdir()
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)  # a run moved it and stopped; its record says pruning
+    write_record(tmp_path, "pruning")
+    before = tree(tmp_path)
+    inode = (tmp_path / PRUNING).stat().st_ino
+    if how == "cannot be opened":
+        real_open = prune_mod._open_dir
+        monkeypatch.setattr(prune_mod, "_open_dir", lambda name, fd: None if name == PRUNING else real_open(name, fd))
+    else:
+        real_names = prune_mod._names
+
+        def names(fd: int) -> list[str]:
+            if os.fstat(fd).st_ino == inode:
+                raise PermissionError(13, "no")
+            return real_names(fd)
+
+        monkeypatch.setattr(prune_mod, "_names", names)
+    for delete in (True, False):
+        with pytest.raises(PruneRefused) as e:
+            prune(tmp_path, delete=delete)
+        assert e.value.codes == ("TAPE_PRUNING_UNREADABLE",)
+    assert tree(tmp_path) == before and record_of(tmp_path)["state"] == "pruning"  # nothing is called pruned
+
+
+def ctx_for(root: Path) -> Any:
+    """The run's context on a tape root, the way `run` builds it, for the guards no ordinary run can reach."""
+    from quantdesk_market_data.prune import _Run
+
+    (root / PRUNING).mkdir(exist_ok=True)
+    return _Run(
+        root_fd=os.open(root, os.O_RDONLY),
+        pruning_fd=os.open(root / PRUNING, os.O_RDONLY),
+        receipts_fd=os.open(root / RECEIPTS, os.O_RDONLY),
+        bucket=BUCKET,
+        stamp="2026-12-01T15:00:00+00:00",
+        cutoff=NOW - dt.timedelta(days=7),
+        delete=True,
+    )
+
+
+def test_a_folder_without_its_manifest_is_never_moved_back_to_the_root(tmp_path: Path) -> None:
+    archived(tmp_path)
+    ctx = ctx_for(tmp_path)
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)
+    fd = os.open(tmp_path / PRUNING / OLD, os.O_RDONLY)
+    (tmp_path / PRUNING / OLD / MANIFEST).rename(tmp_path / "manifest.aside")
+    assert ctx.move_back(OLD, fd) is False and not (tmp_path / OLD).exists()  # the recorder would seal it again
+    (tmp_path / PRUNING / OLD / MANIFEST).symlink_to(tmp_path / "manifest.aside")  # a link is not a manifest
+    assert ctx.move_back(OLD, fd) is False and not (tmp_path / OLD).exists()
+    (tmp_path / PRUNING / OLD / MANIFEST).unlink()
+    (tmp_path / "manifest.aside").rename(tmp_path / PRUNING / OLD / MANIFEST)
+    assert ctx.move_back(OLD, fd) is True and (tmp_path / OLD / MANIFEST).is_file()  # with it, it goes
+
+
+@pytest.mark.parametrize("taken_by", ["a folder", "an empty folder", "a file", "a link"])
+def test_a_folder_is_never_moved_back_over_a_name_that_is_taken_in_the_root(tmp_path: Path, taken_by: str) -> None:
+    archived(tmp_path)
+    ctx = ctx_for(tmp_path)
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)
+    fd = os.open(tmp_path / PRUNING / OLD, os.O_RDONLY)
+    if taken_by == "a folder":
+        (tmp_path / OLD).mkdir()
+        (tmp_path / OLD / "sip-0001.jsonl.gz").write_bytes(b"new")
+    elif taken_by == "an empty folder":  # a rename would replace an empty folder without a word
+        (tmp_path / OLD).mkdir()
+    elif taken_by == "a file":
+        (tmp_path / OLD).write_bytes(b"x")
+    else:
+        (tmp_path / OLD).symlink_to(tmp_path / "2026-11-17")
+    before = tree(tmp_path)
+    assert ctx.move_back(OLD, fd) is False and tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("manifest", ["a folder", "a link to a real manifest", "a link to nothing"])
+def test_a_manifest_that_is_not_a_regular_file_does_not_make_a_session_sealed(tmp_path: Path, manifest: str) -> None:
+    from quantdesk_market_data.prune import _sealed
+
+    archived(tmp_path)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    assert _sealed(OLD, fd) is True
+    m = tmp_path / OLD / MANIFEST
+    m.rename(tmp_path / "manifest.aside")
+    assert _sealed(OLD, fd) is False
+    if manifest == "a folder":
+        m.mkdir()
+    elif manifest == "a link to a real manifest":
+        m.symlink_to(tmp_path / "manifest.aside")
+    else:
+        m.symlink_to(tmp_path / "nothing")
+    assert _sealed(OLD, fd) is False
+    assert prune(tmp_path, delete=False)[OLD].action == "unproven"  # and the session is not deleted
+
+
+def test_the_lock_file_is_made_readable_by_every_user_whatever_the_umask(tmp_path: Path) -> None:
+    archived(tmp_path)
+    old = os.umask(0o077)
+    try:
+        prune(tmp_path)
+    finally:
+        os.umask(old)
+    assert (tmp_path / "tape.lock").stat().st_mode & 0o777 == 0o644  # another user's run can open it, none can write
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens any file: the refusal cannot be shown")
+def test_a_lock_file_this_user_can_only_read_still_locks(tmp_path: Path) -> None:
+    """What the archive job meets after a prune was run once by another user: a lock file it does not own and cannot
+    write. The lock needs no write access."""
+    import fcntl
+
+    from quantdesk_market_data.errors import TapeLocked
+    from quantdesk_market_data.tapelock import tape_lock
+
+    archived(tmp_path)
+    (tmp_path / "tape.lock").write_bytes(b"")
+    (tmp_path / "tape.lock").chmod(0o444)
+    with tape_lock(tmp_path):
+        other = os.open(tmp_path / "tape.lock", os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # it is really held
+        finally:
+            os.close(other)
+        with pytest.raises(TapeLocked) as e, tape_lock(tmp_path):
+            pass
+        assert e.value.codes == ("TAPE_LOCKED",)
+    assert prune(tmp_path)[OLD].action == "deleted"
+
+
+def test_a_lock_error_that_is_not_a_held_lock_has_a_code_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import fcntl
+
+    archived(tmp_path)
+
+    def no_locks(fd: int, op: int) -> None:
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    before = tree(tmp_path)
+    with pytest.raises(PruneRefused) as e:
+        prune(tmp_path)
+    assert e.value.codes == ("TAPE_LOCK_FAILED",) and tree(tmp_path) == before  # not TAPE_LOCKED: nobody holds it
+
+
+def lock_open_fails(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    real = os.open
+
+    def refuse(path: Any, *a: Any, **k: Any) -> int:
+        if str(path).endswith("tape.lock"):
+            raise OSError(code, "the lock file cannot be opened")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(os, "open", refuse)
+
+
+def test_on_a_read_only_tape_root_the_archive_job_runs_without_the_lock_and_the_prune_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import time
+
+    from quantdesk_market_data.__main__ import _archive
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    store = archived(tmp_path / "tape")  # everything sealed and receipted: the archive job has nothing to do
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
+    lock_open_fails(monkeypatch, errno.EROFS)  # the root is read-only: no lock file can be created, and no prune run
+    puts = store.puts
+    assert _archive(s, tmp_path / "x", store) == 0 and store.puts == puts  # as it answered before there was a lock
+    with pytest.raises(PruneRefused) as e:
+        prune(tmp_path / "tape")
+    assert e.value.codes == ("TAPE_LOCK_UNAVAILABLE",)
+
+
+def test_a_lock_file_that_cannot_be_opened_for_any_other_reason_stops_the_archive_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from quantdesk_market_data.__main__ import _archive
+
+    store = archived(tmp_path / "tape")
+    lock_open_fails(monkeypatch, errno.EACCES)  # not ours to open, on a root others can still write: a prune may run
+    assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "x", store) == 2
+
+
+def test_an_error_that_is_not_a_missing_folder_is_not_reported_as_a_vanished_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.archive as archive_mod
+
+    r = rec(tmp_path)
+    r.record("sip", [{"T": "q"}], at(OLD))
+    r.flush()
+    r.seal(OLD)
+
+    def unreadable(folder: Path, bucket: str) -> bool:
+        raise PermissionError(13, "the receipt cannot be read")
+
+    monkeypatch.setattr(archive_mod, "receipt_ok", unreadable)
+    with pytest.raises(PermissionError):  # as before there was a skip: the run fails, nothing is called skipped
+        upload_all(tmp_path, MemoryStore(), BUCKET)
+    for gone in (FileNotFoundError(2, "gone"), NotADirectoryError(20, "not a folder")):
+
+        def vanished(folder: Path, bucket: str, e: OSError = gone) -> bool:
+            raise e
+
+        monkeypatch.setattr(archive_mod, "receipt_ok", vanished)
+        assert [x.get("skipped") for x in upload_all(tmp_path, MemoryStore(), BUCKET)] == [True]
