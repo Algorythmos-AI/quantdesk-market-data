@@ -270,7 +270,11 @@ class Service:
             st=self._last_doc["status"],
             c={k["name"]: k["status"] for k in self._last_doc["checks"]},
             lag={**self.lag.snapshot(), "tick_max_ms": self.lag.take_tick_max_ms()},
-            tape={"pending": self.recorder.pending_rows(), "inline": self.recorder.inline_flushes},
+            tape={
+                "pending": self.recorder.pending_rows(),
+                "inline": self.recorder.inline_flushes,
+                "errors": self.recorder.writer_errors,
+            },
         )
 
     # ---- halts ----

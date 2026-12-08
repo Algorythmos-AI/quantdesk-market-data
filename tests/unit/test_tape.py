@@ -232,6 +232,50 @@ def test_the_part_number_is_listed_once_per_session_and_stream_then_cached(tmp_p
     assert listings["n"] == 3  # each stream lists its own numbers once
 
 
+def test_a_failure_other_than_an_oserror_does_not_end_the_writer_thread(tmp_path: Path) -> None:
+    calls = {"n": 0}
+
+    def free(p: Path) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("a bug in the flush")
+        return 10**12
+
+    r = TapeRecorder(tmp_path, flush_rows=2, free_bytes=free)
+    r.start_writer()
+    r.record("sip", [{"T": "q", "n": 0}, {"T": "q", "n": 1}], T)
+    assert r.wait_idle(5.0) and r.writer_errors == 1 and r.writer_flushes == 1
+    r.record("sip", [{"T": "q", "n": 2}, {"T": "q", "n": 3}], T)  # the next full buffer is still written by the writer
+    assert r.wait_idle(5.0) and r.writer_flushes == 2 and r.writer_errors == 1
+    rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
+    assert rows == [2, 3] and r.rows_recorded == 2  # the failed flush's rows are gone, as before; counted, not silent
+    r.stop_writer()
+
+
+def test_seal_is_unchanged_with_the_writer_running(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, flush_rows=4, free_bytes=lambda p: 10**12)
+    r.start_writer()
+    for i in range(0, 8, 4):
+        r.record("sip", [{"T": "q", "n": j} for j in range(i, i + 4)], T)  # two writer flushes
+        assert r.wait_idle(5.0)
+    r.record("sip", [{"T": "q", "n": 8}], T)  # a remainder below the limit
+    r.record("opra", [{"T": "q", "n": 9}], T)
+    close = session_end("2026-11-30")
+    assert r.seal_due(close + dt.timedelta(seconds=16)) == ["2026-11-30"]  # flushes the remainder, then seals
+    man = json.loads((tmp_path / "2026-11-30" / MANIFEST).read_text())
+    assert man["rows"] == 10 == r.rows_recorded and [p["file"] for p in man["parts"]] == [
+        "opra-0001.jsonl.gz",
+        "sip-0001.jsonl.gz",
+        "sip-0002.jsonl.gz",
+        "sip-0003.jsonl.gz",
+    ]
+    assert verify(tmp_path / "2026-11-30") == []
+    r.record("sip", [{"T": "q", "n": 10}] * 4, T)  # a full buffer for the sealed session: dropped and counted
+    assert r.late_dropped == 4 and r.pending_rows() == 0
+    r.stop_writer()
+    assert verify(tmp_path / "2026-11-30") == [] and r.rows_recorded == 10
+
+
 # ---- archive ----
 @dataclass
 class Reply:

@@ -26,6 +26,7 @@ import datetime as dt
 import gzip
 import hashlib
 import json
+import logging
 import os
 import shutil
 import threading
@@ -38,6 +39,7 @@ from quantdesk_core.clock import ET, et, require_aware
 from quantdesk_market_data.pages import Pages, page
 from quantdesk_market_data.window import fixed_window
 
+log = logging.getLogger("qd")
 MANIFEST: Final = "manifest.json"
 HEAD: Final = "chain-head.json"
 DEGRADED_MARK: Final = "calendar-degraded.json"  # written beside the parts while no real calendar is loaded
@@ -106,6 +108,7 @@ class TapeRecorder:
         self.rows_recorded = 0
         self.inline_flushes = 0  # full buffers flushed on the caller's thread because the writer was behind
         self.writer_flushes = 0
+        self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
         self.last_error: str | None = None
 
     # ---- the writer thread ----
@@ -138,7 +141,11 @@ class TapeRecorder:
             if self._writer_stop.is_set():
                 return
             self._wake.clear()
-            self.flush()  # never raises
+            try:
+                self.flush()  # an OSError is kept in last_error; anything else must not end the writer
+            except Exception as e:  # noqa: BLE001 — the thread goes on, as the stream did when the caller flushed
+                self.writer_errors += 1
+                log.error("tape writer flush failed", extra={"exc": e.__class__.__name__})
             self.writer_flushes += 1
             if not self._wake.is_set():
                 self._idle.set()

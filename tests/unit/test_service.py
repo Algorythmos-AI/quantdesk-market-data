@@ -142,7 +142,7 @@ async def test_a_heartbeat_row_carries_the_loop_lag_and_the_tape_backpressure(tm
     rows = [json.loads(x) for f in (tmp_path / "p2").glob("*.jsonl") for x in f.read_text().splitlines()]
     assert rows[0]["lag"] == {"max_ms": 800, "p99_ms": 810, "over": 1, "n": 1, "tick_max_ms": 800}
     assert rows[1]["lag"]["tick_max_ms"] == 0 and rows[1]["lag"]["max_ms"] == 800  # per tick resets, since start stays
-    assert rows[0]["tape"] == {"pending": 0, "inline": 0}
+    assert rows[0]["tape"] == {"pending": 0, "inline": 0, "errors": 0}
 
 
 async def test_the_service_runs_the_tape_writer_and_the_lag_monitor_and_stops_them(tmp_path: Path) -> None:

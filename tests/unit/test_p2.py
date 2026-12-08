@@ -370,7 +370,7 @@ def test_p2_report_prints_the_loop_lag_and_the_tape_backpressure_from_the_heartb
         )
     text = "\n".join(report(tmp_path, day))
     assert "loop_lag ticks=3 max_ms=3400 p99_ms=32 over_500ms=1 tick_max_ms_over_500=1" in text
-    assert "tape_writer inline_flushes=1 pending_rows_max=10000" in text
+    assert "tape_writer inline_flushes=1 pending_rows_max=10000 writer_errors=0" in text
     assert "heartbeat delivered=4 failed=0" in text
 
 

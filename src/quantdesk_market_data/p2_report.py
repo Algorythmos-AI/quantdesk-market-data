@@ -98,6 +98,7 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
         out.append(
             f"tape_writer inline_flushes={max(_int(x.get('inline')) for x in tape)}"
             f" pending_rows_max={max(_int(x.get('pending')) for x in tape)}"
+            f" writer_errors={max(_int(x.get('errors')) for x in tape)}"
         )
     return out
 
