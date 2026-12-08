@@ -6,8 +6,10 @@ import datetime as dt
 import gzip
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -135,6 +137,143 @@ def test_low_disk_stops_recording_and_pages(tmp_path: Path) -> None:
     assert r.flush() == 0 and r.stopped_for_disk and "md-tape-disk" in pages.fired_keys()
     r.record("sip", [{"T": "q"}], T)
     assert r._buf == {}
+
+
+# ---- the writer thread (P2 defect 4: a full buffer was gzipped, listed and fsynced on the event loop) ----
+def read_parts(folder: Path, stream: str) -> list[list[dict[str, Any]]]:
+    parts = sorted(folder.glob(f"{stream}-*.jsonl.gz"), key=lambda p: int(p.name.split("-")[1].split(".")[0]))
+    return [[json.loads(x) for x in gzip.decompress(p.read_bytes()).decode().splitlines()] for p in parts]
+
+
+def test_with_the_writer_a_full_buffer_is_written_on_the_writer_thread_not_the_callers(tmp_path: Path) -> None:
+    threads: list[str] = []
+
+    def free(p: Path) -> int:
+        threads.append(threading.current_thread().name)
+        return 10**12
+
+    r = TapeRecorder(tmp_path, flush_rows=3, free_bytes=free)
+    r.start_writer()
+    r.start_writer()  # idempotent
+    r.record("sip", [{"T": "q", "n": i} for i in range(3)], T)
+    assert r.wait_idle(5.0)
+    assert threads == ["tape-writer"] and r.writer_flushes == 1 and r.inline_flushes == 0
+    assert [row["ev"]["n"] for row in read_parts(tmp_path / "2026-11-30", "sip")[0]] == [0, 1, 2]
+    r.record("sip", [{"T": "q", "n": 3}], T)  # below the limit: nothing is written until a flush
+    r.stop_writer()
+    assert not r.wait_idle(0.01) and len(read_parts(tmp_path / "2026-11-30", "sip")) == 1
+    assert r.flush() == 1 and r.rows_recorded == 4  # the caller flushes what the stopped writer left, as before
+
+
+def test_rows_keep_their_order_within_a_feed_across_writer_flushes(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, flush_rows=5, max_pending_parts=1000, free_bytes=lambda p: 10**12)
+    r.start_writer()
+    i, sizes = 0, [1, 7, 2, 5, 3, 6, 4]
+    while i < 600:
+        k = sizes[i % len(sizes)]
+        r.record("sip", [{"T": "q", "n": j} for j in range(i, i + k)], T)
+        r.record("opra", [{"T": "q", "n": -j} for j in range(i, i + k)], T)
+        i += k
+    assert r.wait_idle(5.0)
+    r.stop_writer()
+    r.flush()
+    for stream, sgn in (("sip", 1), ("opra", -1)):
+        rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", stream) for row in part]
+        assert rows == [sgn * j for j in range(i)]  # every row once, in arrival order, across every part
+    assert r.rows_recorded == 2 * i and r.inline_flushes == 0
+
+
+def test_the_writer_backlog_is_bounded_beyond_it_the_caller_flushes_as_before_and_is_counted(tmp_path: Path) -> None:
+    gate = threading.Event()
+
+    def free(p: Path) -> int:
+        if threading.current_thread().name == "tape-writer":
+            gate.wait(5.0)  # the writer's first flush is slow (a slow disk)
+        return 10**12
+
+    pages = RecordingPages()
+    r = TapeRecorder(tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, free_bytes=free)
+    r.start_writer()
+    r.record("sip", [{"T": "q", "n": i} for i in range(3)], T)  # the writer takes these and stalls
+    r.record("sip", [{"T": "q", "n": i} for i in range(3, 6)], T)  # pending 3: wakes the writer again
+    threading.Timer(0.2, gate.set).start()
+    r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: the caller writes
+    assert r.inline_flushes == 1
+    assert r.wait_idle(5.0)
+    r.stop_writer()
+    r.flush()
+    rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
+    assert rows == list(range(9)) and r.rows_recorded == 9  # nothing lost, nothing out of order
+    assert pages.fired == []  # backpressure is counted, not paged
+
+
+def test_the_part_number_is_listed_once_per_session_and_stream_then_cached(tmp_path: Path) -> None:
+    r = rec(tmp_path)
+    listings = {"n": 0}
+    real = r._next_part
+
+    def counted(folder: Path, stream: str) -> int:
+        listings["n"] += 1
+        return real(folder, stream)
+
+    r._next_part = counted  # type: ignore[method-assign]
+    for i in range(3):
+        r.record("sip", [{"T": "q", "n": i}], T)
+        r.flush()
+    assert listings["n"] == 1 and len(read_parts(tmp_path / "2026-11-30", "sip")) == 3
+    other = tmp_path / "2026-11-30" / "sip-0004.jsonl.gz"  # another writer took the cached number
+    other.write_bytes(gzip.compress(b'{"x":1}\n'))
+    r.record("sip", [{"T": "q", "n": 3}], T)
+    r.flush()
+    assert listings["n"] == 2 and other.read_bytes() == gzip.compress(b'{"x":1}\n')  # re-listed, never overwritten
+    assert (tmp_path / "2026-11-30" / "sip-0005.jsonl.gz").exists()
+    r.record("opra", [{"T": "q"}], T)
+    r.flush()
+    assert listings["n"] == 3  # each stream lists its own numbers once
+
+
+def test_a_failure_other_than_an_oserror_does_not_end_the_writer_thread(tmp_path: Path) -> None:
+    calls = {"n": 0}
+
+    def free(p: Path) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("a bug in the flush")
+        return 10**12
+
+    r = TapeRecorder(tmp_path, flush_rows=2, free_bytes=free)
+    r.start_writer()
+    r.record("sip", [{"T": "q", "n": 0}, {"T": "q", "n": 1}], T)
+    assert r.wait_idle(5.0) and r.writer_errors == 1 and r.writer_flushes == 1
+    r.record("sip", [{"T": "q", "n": 2}, {"T": "q", "n": 3}], T)  # the next full buffer is still written by the writer
+    assert r.wait_idle(5.0) and r.writer_flushes == 2 and r.writer_errors == 1
+    rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
+    assert rows == [2, 3] and r.rows_recorded == 2  # the failed flush's rows are gone, as before; counted, not silent
+    r.stop_writer()
+
+
+def test_seal_is_unchanged_with_the_writer_running(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, flush_rows=4, free_bytes=lambda p: 10**12)
+    r.start_writer()
+    for i in range(0, 8, 4):
+        r.record("sip", [{"T": "q", "n": j} for j in range(i, i + 4)], T)  # two writer flushes
+        assert r.wait_idle(5.0)
+    r.record("sip", [{"T": "q", "n": 8}], T)  # a remainder below the limit
+    r.record("opra", [{"T": "q", "n": 9}], T)
+    close = session_end("2026-11-30")
+    assert r.seal_due(close + dt.timedelta(seconds=16)) == ["2026-11-30"]  # flushes the remainder, then seals
+    man = json.loads((tmp_path / "2026-11-30" / MANIFEST).read_text())
+    assert man["rows"] == 10 == r.rows_recorded and [p["file"] for p in man["parts"]] == [
+        "opra-0001.jsonl.gz",
+        "sip-0001.jsonl.gz",
+        "sip-0002.jsonl.gz",
+        "sip-0003.jsonl.gz",
+    ]
+    assert verify(tmp_path / "2026-11-30") == []
+    r.record("sip", [{"T": "q", "n": 10}] * 4, T)  # a full buffer for the sealed session: dropped and counted
+    assert r.late_dropped == 4 and r.pending_rows() == 0
+    r.stop_writer()
+    assert verify(tmp_path / "2026-11-30") == [] and r.rows_recorded == 10
 
 
 # ---- archive ----

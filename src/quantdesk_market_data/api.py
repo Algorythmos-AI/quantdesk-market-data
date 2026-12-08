@@ -28,6 +28,8 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 
 FEED_HEADER = "x-qd-feed"
+LAG_MAX_HEADER = "x-qd-loop-lag-max-ms"  # event-loop lag since start, from looplag.LoopLag; the body stays the contract
+LAG_P99_HEADER = "x-qd-loop-lag-p99-ms"
 
 
 def _ok(doc: dict[str, Any], status: int = 200, feed: str | None = None) -> JSONResponse:
@@ -180,8 +182,11 @@ def make_app(service: Service) -> Starlette:
         return _ok(service.budget_view())
 
     async def health(_: Request) -> Response:
+        # The body is the health contract and nothing else (the api validates it); the loop-lag numbers ride as headers.
         doc = service.health()
-        return _ok(doc, 200 if doc["status"] != "down" else 503)
+        lag = service.lag.snapshot()
+        headers = {**NO_STORE, LAG_MAX_HEADER: str(lag["max_ms"]), LAG_P99_HEADER: str(lag["p99_ms"])}
+        return JSONResponse(doc, status_code=200 if doc["status"] != "down" else 503, headers=headers)
 
     return Starlette(
         routes=[

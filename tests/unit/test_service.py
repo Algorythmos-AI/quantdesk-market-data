@@ -128,3 +128,34 @@ def test_the_ported_files_carry_their_provenance_header(name: str) -> None:
         .splitlines()[0]
     )
     assert first.startswith("# Ported from trading-lab-research@96b66c09 src/wt/") and "; changes: " in first
+
+
+async def test_a_heartbeat_row_carries_the_loop_lag_and_the_tape_backpressure(tmp_path: Path) -> None:
+    from quantdesk_market_data.ledger import Ledger
+
+    svc, _, _ = await ready(tmp_path)
+    svc.ledger = Ledger(tmp_path / "p2", now=lambda: T0)
+    svc.lag.observe(0.8)
+    svc.heartbeat_doc()
+    svc._on_heartbeat(True, "http_200")
+    svc._on_heartbeat(True, "http_200")
+    rows = [json.loads(x) for f in (tmp_path / "p2").glob("*.jsonl") for x in f.read_text().splitlines()]
+    assert rows[0]["lag"] == {"max_ms": 800, "p99_ms": 810, "over": 1, "n": 1, "tick_max_ms": 800}
+    assert rows[1]["lag"]["tick_max_ms"] == 0 and rows[1]["lag"]["max_ms"] == 800  # per tick resets, since start stays
+    assert rows[0]["tape"] == {"pending": 0, "inline": 0, "errors": 0}
+
+
+async def test_the_service_runs_the_tape_writer_and_the_lag_monitor_and_stops_them(tmp_path: Path) -> None:
+    import threading
+
+    svc, _, _ = await ready(tmp_path)
+    await svc.start()
+    assert "tape-writer" in {t.name for t in threading.enumerate()}
+    assert {t.get_name() for t in svc._tasks} >= {"looplag", "tape"}
+    svc.state._sink = svc.recorder
+    svc.recorder._flush_rows = 1
+    svc.state.on_events("sip", [q_event()], T0)  # a full buffer: written by the writer, not here
+    assert svc.recorder.wait_idle(5.0) and svc.recorder.inline_flushes == 0
+    await svc.stop()
+    assert "tape-writer" not in {t.name for t in threading.enumerate()}
+    assert (tmp_path / "tape" / "2026-11-30" / "sip-0001.jsonl.gz").exists()

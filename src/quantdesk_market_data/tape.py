@@ -11,6 +11,13 @@ the unflushed buffer; a part is never rewritten, and a restart continues at the 
 every part with its sha256 and row count and the previous manifest's sha256 (a chain), and is written last,
 atomically; an event for a sealed session is dropped and counted (nothing already sealed changes); recording stops,
 with a page, when the disk has less than the configured free space.
+
+Writing is off the caller's thread once `start_writer()` is called (the service does; the archive job does not): a
+full buffer wakes one dedicated writer thread, which flushes everything buffered. Rows keep their order within a feed
+because every flush takes the whole buffer under the lock and the flushes themselves are serialised by `_io_lock`. The
+part number is cached per session and stream after one directory listing, re-listed only if the cached name exists.
+Backpressure is bounded and explicit: with `MAX_PENDING_PARTS` parts' worth of rows waiting, a full buffer is flushed on
+the caller's thread as it was before the writer existed, and `inline_flushes` counts it. No row is ever dropped here.
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ import datetime as dt
 import gzip
 import hashlib
 import json
+import logging
 import os
 import shutil
 import threading
@@ -31,12 +39,14 @@ from quantdesk_core.clock import ET, et, require_aware
 from quantdesk_market_data.pages import Pages, page
 from quantdesk_market_data.window import fixed_window
 
+log = logging.getLogger("qd")
 MANIFEST: Final = "manifest.json"
 HEAD: Final = "chain-head.json"
 DEGRADED_MARK: Final = "calendar-degraded.json"  # written beside the parts while no real calendar is loaded
 SESSION_ROLL_HHMM: Final = "17:00"
 MIN_FREE_BYTES: Final = 2 * 1024**3
 FLUSH_ROWS: Final = 5000
+MAX_PENDING_PARTS: Final = 40  # the writer's high-water mark, in parts of FLUSH_ROWS; beyond it the caller flushes
 
 
 def session_key(ts: dt.datetime) -> str:
@@ -76,20 +86,73 @@ class TapeRecorder:
         flush_rows: int = FLUSH_ROWS,
         free_bytes: Callable[[Path], int] | None = None,
         calendar_degraded: Callable[[], bool] = lambda: False,
+        max_pending_parts: int = MAX_PENDING_PARTS,
     ) -> None:
         self.root = root
         self._degraded = calendar_degraded
         self._pages = pages
         self._min_free = min_free_bytes
         self._flush_rows = flush_rows
+        self._max_pending_rows = max(1, max_pending_parts) * flush_rows
         self._free = free_bytes or (lambda p: shutil.disk_usage(p).free)
         self._lock = threading.Lock()  # the buffers
         self._io_lock = threading.Lock()  # one flush at a time, so two never pick the same part number
         self._buf: dict[tuple[str, str], list[str]] = {}
+        self._next: dict[tuple[str, str], int] = {}  # the next part number per (session, stream), after one listing
+        self._writer: threading.Thread | None = None
+        self._writer_stop = threading.Event()
+        self._wake = threading.Event()  # a full buffer is waiting for the writer
+        self._idle = threading.Event()  # the writer has written everything it was woken for
         self.stopped_for_disk = False
         self.late_dropped = 0
         self.rows_recorded = 0
+        self.inline_flushes = 0  # full buffers flushed on the caller's thread because the writer was behind
+        self.writer_flushes = 0
+        self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
         self.last_error: str | None = None
+
+    # ---- the writer thread ----
+    def start_writer(self) -> None:
+        """Write full buffers on a thread of this recorder's own instead of the caller's. Idempotent."""
+        if self._writer is not None:
+            return
+        self._writer_stop.clear()
+        self._idle.clear()
+        self._writer = threading.Thread(target=self._writer_loop, name="tape-writer", daemon=True)
+        self._writer.start()
+
+    def stop_writer(self) -> None:
+        """Stop the writer and wait for it. Whatever is still buffered is the caller's to `flush()`."""
+        w = self._writer
+        if w is None:
+            return
+        self._writer_stop.set()
+        self._wake.set()
+        w.join()
+        self._writer = None
+
+    def wait_idle(self, timeout: float) -> bool:
+        """True once the writer has written every buffer it was woken for (false if the writer is not running)."""
+        return self._writer is not None and self._idle.wait(timeout)
+
+    def _writer_loop(self) -> None:
+        while not self._writer_stop.is_set():
+            self._wake.wait()
+            if self._writer_stop.is_set():
+                return
+            self._wake.clear()
+            try:
+                self.flush()  # an OSError is kept in last_error; anything else must not end the writer
+            except Exception as e:  # noqa: BLE001 — the thread goes on, as the stream did when the caller flushed
+                self.writer_errors += 1
+                log.error("tape writer flush failed", extra={"exc": e.__class__.__name__})
+            self.writer_flushes += 1
+            if not self._wake.is_set():
+                self._idle.set()
+
+    def pending_rows(self) -> int:
+        with self._lock:
+            return sum(len(b) for b in self._buf.values())
 
     # ---- the sink the stream state calls ----
     def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
@@ -121,8 +184,16 @@ class TapeRecorder:
             buf = self._buf.setdefault((key, stream), [])
             buf.extend(lines)
             full = len(buf) >= self._flush_rows
-        if full:
-            self.flush()
+            pending = sum(len(b) for b in self._buf.values()) if full else 0
+            if full and self._writer is not None and pending < self._max_pending_rows:
+                self._idle.clear()
+                self._wake.set()
+                return
+        if not full:
+            return
+        if self._writer is not None:
+            self.inline_flushes += 1  # the writer is behind by the high-water mark: the caller writes, as before
+        self.flush()
 
     # ---- parts ----
     def _next_part(self, folder: Path, stream: str) -> int:
@@ -132,6 +203,13 @@ class TapeRecorder:
             if p.name.split("-")[-1].split(".")[0].isdigit()
         ]
         return max(nums, default=0) + 1
+
+    def _part_number(self, folder: Path, session: str, stream: str) -> int:
+        """The cached next number; the folder is listed once per session and stream, or again if the name exists."""
+        n = self._next.get((session, stream))
+        if n is None or (folder / f"{stream}-{n:04d}.jsonl.gz").exists():
+            n = self._next_part(folder, stream)
+        return n
 
     def flush(self) -> int:
         """Write every buffer as a new part. Returns rows written. Never raises: a failure is kept in `last_error`."""
@@ -153,9 +231,10 @@ class TapeRecorder:
                     self.stopped_for_disk = True
                     page(self._pages, "md-tape-disk", "TAPE_DISK_LOW", 5)
                     return written
-                n = self._next_part(folder, stream)
+                n = self._part_number(folder, session, stream)
                 body = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), compresslevel=6, mtime=0)
                 atomic_write(folder / f"{stream}-{n:04d}.jsonl.gz", body)
+                self._next[(session, stream)] = n + 1
                 written += len(lines)
                 self.rows_recorded += len(lines)
             except OSError as e:

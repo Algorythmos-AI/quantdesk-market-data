@@ -50,7 +50,7 @@ The container (`python -m quantdesk_market_data <command>`):
 | `archive` | job `tape-archive`, 17:00 New York | seals closed tape sessions, uploads them write-once to R2, verifies |
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
 | `live` | job `liveness-ping`, every 5 min 04:00-20:00 New York | `GET /health` on the service (`QD_MD_SELF_URL`, default `http://market-data:8081`); 200 (ok or degraded) pings `qd-market-data-live`, anything else pings `/fail` |
-| `p2-report --day YYYY-MM-DD` | `make p2-report DAY=...` | prints numbers and codes only (entitlement results, stream uptime per feed, tape parts and sizes, 429 count, heartbeat count) for the P2 session record |
+| `p2-report --day YYYY-MM-DD` | `make p2-report DAY=...` | prints numbers and codes only (entitlement results, stream uptime per feed, tape parts and sizes, 429 count, heartbeat count, event-loop lag, tape writer backpressure) for the P2 session record |
 
 `probe` and `archive` also ping `qd-market-data-probe` and `qd-market-data-archive` with their exit code (core's
 `HealthChecks`, key `qd_hc_ping_key`, proxy `QD_PROXY_URL`); a ping never changes an exit code.
@@ -114,7 +114,8 @@ src/quantdesk_market_data/   feeds budget rest streams halts quality state entit
                              relay       read-only relays from execution on qd-internal (option contracts, broker clock)
                              occ         OCC option symbols and the small parsers the quote paths share
                              pages       pages to the owner: a reason code only, no symbol, price or account number
-                             heartbeat   the 60 s health@1 heartbeat to the api, signed with qd_publish_key
+                             heartbeat   the 60 s health@1 heartbeat to the api, signed with qd_publish_key; ticks on the minute boundary
+                             looplag     the event-loop lag monitor (max and p99 on /health headers and in the P2 ledger)
                              models      quotes and trades as the service keeps them, parsed from stream and REST shapes
                              errors      market-data refusals, each a core FailClosedError
 contracts/                   vendored from quantdesk-core, hash-locked

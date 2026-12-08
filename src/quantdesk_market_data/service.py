@@ -35,6 +35,7 @@ from quantdesk_market_data.feeds import OPTION_FEED, STOCK_FEED
 from quantdesk_market_data.halts import HaltBook, HaltView
 from quantdesk_market_data.heartbeat import HealthPublisher
 from quantdesk_market_data.ledger import Ledger
+from quantdesk_market_data.looplag import LoopLag
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
 from quantdesk_market_data.p2 import P2Subscriber
@@ -105,6 +106,7 @@ class Service:
         pages: Pages | None = None,
         ledger: Ledger | None = None,
         p2: P2Subscriber | None = None,
+        lag: LoopLag | None = None,
         now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
         self.settings, self.rest, self.budget, self.gate = settings, rest, budget, gate
@@ -113,6 +115,7 @@ class Service:
         self.contracts_sha256 = contracts_sha256
         self.relay = relay
         self.heartbeat = heartbeat
+        self.lag = lag or LoopLag()
         self._pages, self._now = pages, now
         self.ledger, self.p2 = ledger, p2
         self._tasks: list[asyncio.Task[None]] = []
@@ -128,11 +131,13 @@ class Service:
             log.info("calendar cache not usable")
         await self._probe_gate()
         log.info("entitlement probed", extra={"ok": self.gate.ok})
+        self.recorder.start_writer()  # full tape buffers are written on the recorder's thread, never on the loop
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
             asyncio.create_task(self._tape_loop(), name="tape"),
             asyncio.create_task(self._pager_loop(), name="pager"),
+            asyncio.create_task(self.lag.run(), name="looplag"),
         ]
         if self.p2 is not None:
             self._tasks.append(asyncio.create_task(self._p2_loop(), name="p2"))
@@ -157,6 +162,7 @@ class Service:
         for t in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
+        self.recorder.stop_writer()
         self.recorder.flush()
         await self.rest.aclose()
         await self.calendar.aclose()
@@ -263,6 +269,12 @@ class Service:
             wm=0 if w is None else w.minutes,
             st=self._last_doc["status"],
             c={k["name"]: k["status"] for k in self._last_doc["checks"]},
+            lag={**self.lag.snapshot(), "tick_max_ms": self.lag.take_tick_max_ms()},
+            tape={
+                "pending": self.recorder.pending_rows(),
+                "inline": self.recorder.inline_flushes,
+                "errors": self.recorder.writer_errors,
+            },
         )
 
     # ---- halts ----
