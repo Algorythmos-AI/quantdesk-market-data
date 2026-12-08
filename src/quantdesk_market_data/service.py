@@ -735,8 +735,6 @@ class Service:
             "ok" if not self.calendar_degraded else "down",
             None if not self.calendar_degraded else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
         )
-        for cls in sorted(self.rest.routes_forbidden):  # a route the desk can do without: degraded, never down
-            add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
@@ -751,6 +749,10 @@ class Service:
             if dropped
             else None,
         )
+        # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
+        # the desk can do without is degraded, never down, from its 403 until its next 200.
+        for cls in sorted(self.rest.routes_forbidden):
+            add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         rank = {"ok": 0, "degraded": 1, "down": 2}
         # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and
         # reports. Any other check that is down makes the service down.

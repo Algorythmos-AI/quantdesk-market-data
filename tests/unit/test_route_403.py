@@ -437,3 +437,56 @@ async def test_health_shows_a_forbidden_route_as_degraded_until_its_next_200_and
     host.set(ACTIONS, 200)
     await svc.rest.corporate_actions({"symbols": "AAPL"})
     assert not [n for n in checks() if n.startswith("route_")]
+
+
+async def test_the_health_entry_stays_until_a_200_whatever_else_the_route_answers(tmp_path: Path) -> None:
+    from quantdesk_market_data.errors import RateLimited, UpstreamError
+
+    now, host = Now(), Host(news=403)
+    svc, mock, _ = make_service(tmp_path, host, rest_now=now)
+    assert await svc.gate.probe()
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+
+    def entry() -> tuple[str, str | None] | None:
+        return {k["name"]: (k["status"], k["code"]) for k in svc.health()["checks"]}.get("route_news")
+
+    for status, error in ((500, UpstreamError), (429, RateLimited)):
+        now.advance(seconds=300)  # past the interval: the route is asked again
+        mock.set(lambda r, status=status: httpx.Response(status, json={}))  # type: ignore[misc]
+        sent = len(mock.requests)
+        with pytest.raises(error):
+            await svc.rest.news({"symbols": "AAPL"})
+        assert len(mock.requests) == sent + 1
+        assert entry() == ("degraded", "DATA_ROUTE_FORBIDDEN_403")  # not a 200: the last word is still the 403
+    mock.set(Host())
+    assert await ask_news(svc) == "ok"
+    assert entry() is None
+
+
+async def test_a_clock_that_steps_backwards_does_not_stretch_the_cache(tmp_path: Path) -> None:
+    now = Now()
+    svc, mock, _ = make_service(tmp_path, Host(news=403), rest_now=now)
+    assert await svc.gate.probe()
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+    sent = len(mock.requests)
+    now.advance(seconds=-1)  # one second before the 403: outside the five minutes that follow it
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+    assert len(mock.requests) == sent + 1  # asked, not answered from a cache that would now last longer
+    now.advance(hours=-6)
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+    assert len(mock.requests) == sent + 2
+    now.advance(seconds=299)  # each 403 starts its own five minutes from the clock as it then reads
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+    assert len(mock.requests) == sent + 2
+
+
+async def test_the_route_entries_come_after_every_other_health_check(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path, Host(news=403, actions=403))
+    assert await svc.gate.probe()
+    plain = [k["name"] for k in svc.health()["checks"]]
+    assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
+    with pytest.raises(DataAuthError):
+        await svc.rest.corporate_actions({"symbols": "AAPL"})
+    # a reader that shows the first check that is not ok never finds a route entry ahead of the tape's
+    assert [k["name"] for k in svc.health()["checks"]] == [*plain, "route_corporate_actions", "route_news"]
+    assert plain[-1] == "tape"

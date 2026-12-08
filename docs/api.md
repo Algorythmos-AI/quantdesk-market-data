@@ -238,10 +238,11 @@ entitlement gate, by route class (`news`, `corporate_actions`), since the servic
 
 The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
 `degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
-`tape`, each `ok`, `degraded` or `down` with a reason code or null. While the last answer of the news or the
-corporate-actions route was a 403, a check `route_news` or `route_corporate_actions` is added: `degraded`, code
-`DATA_ROUTE_FORBIDDEN_403`. It is never `down`, so it cannot make the service `down`, and it goes with the next 200 on
-that route.
+`tape`, each `ok`, `degraded` or `down` with a reason code or null. From a 403 on the news or the
+corporate-actions route until the next 200 on that same route, a check `route_news` or `route_corporate_actions` is
+added after the others: `degraded`, code `DATA_ROUTE_FORBIDDEN_403`. It stays through any other answer (a 429, a
+5xx, the end of the 5-minute cache) and while nobody asks the route; only a 200 removes it. It is never `down`, so
+it cannot make the service `down`.
 
 Two response headers carry the event-loop lag since the service started (`looplag.LoopLag`: a task that sleeps one
 second and records how late it woke): `x-qd-loop-lag-max-ms` and `x-qd-loop-lag-p99-ms`. The body is the contract and
