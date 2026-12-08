@@ -586,8 +586,11 @@ class TapeRecorder:
                         due = now >= session_end(p.name) + dt.timedelta(seconds=grace_s)
                     except ValueError:
                         continue
-                    if due and p.name not in held and not self._held_elsewhere(p) and self.seal(p.name) is not None:
-                        sealed.append(p.name)
+                    if due and p.name not in held and not self._held_elsewhere(p):
+                        for m in p.glob(f"*{HELD_MARK_SUFFIX}"):  # stale: a sealed folder never keeps one
+                            m.unlink(missing_ok=True)
+                        if self.seal(p.name) is not None:
+                            sealed.append(p.name)
         return sealed
 
     def _held_elsewhere(self, folder: Path) -> bool:

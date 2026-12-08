@@ -494,6 +494,8 @@ def test_a_stale_held_mark_does_not_keep_a_session_open(tmp_path: Path) -> None:
     os.utime(mark, (old, old))  # the process that held the rows is gone
     after = tape.session_end("2026-11-30") + dt.timedelta(minutes=5)
     assert TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(after) == ["2026-11-30"]
+    # a sealed folder holds only parts, the manifest and the degraded mark: the stale mark is removed
+    assert not mark.exists() and tape.verify(folder) == []
 
 
 def test_seal_due_does_not_seal_a_session_this_recorder_holds_rows_for(tmp_path: Path, disk: Disk) -> None:
