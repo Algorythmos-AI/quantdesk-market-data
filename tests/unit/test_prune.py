@@ -1234,3 +1234,15 @@ def test_the_p2_report_tells_a_held_whole_session_from_a_partial_one(tmp_path: P
     (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").write_bytes(b"late")  # nothing unlinked, and it cannot go back
     assert prune(tmp_path)[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT", "PRUNE_HELD"]
     assert _tape(tmp_path, OLD) == [f"tape session={OLD} present=no held=yes unlinked_files=0 unlinked_bytes=0"]
+
+
+def test_a_pruned_session_still_shows_the_rows_it_dropped(tmp_path: Path) -> None:
+    from quantdesk_market_data.p2_report import _tape
+    from quantdesk_market_data.tape import add_dropped
+
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    add_dropped(tmp_path, OLD, {"late": 2})  # rows counted after the seal live in the dropped file, not the folder
+    assert prune(tmp_path)[OLD].action == "deleted" and not (tmp_path / OLD).exists()
+    first, *rest = _tape(tmp_path, OLD)
+    assert first.startswith(f"tape session={OLD} present=no pruned=yes")
+    assert len(rest) == 1 and "dropped_late=2" in rest[0] and rest[0].endswith("complete=no")
