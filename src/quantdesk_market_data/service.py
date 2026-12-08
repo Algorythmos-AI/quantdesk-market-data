@@ -293,6 +293,8 @@ class Service:
                 "write_dropped": self.recorder.write_dropped,
                 "late_dropped": self.recorder.late_dropped,
                 "stop_dropped": self.recorder.stop_dropped,
+                "disk_dropped": self.recorder.disk_dropped,
+                "backlog_dropped": self.recorder.backlog_dropped,
             },
         )
 

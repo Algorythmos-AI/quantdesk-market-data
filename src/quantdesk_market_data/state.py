@@ -21,7 +21,7 @@ from quantdesk_market_data.quality import BAD_TRADE_CONDITIONS, StreamGap, check
 
 
 class TapeSink(Protocol):
-    def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None: ...
+    def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
 
     def gap(self, stream: str, event: str, at: dt.datetime) -> None: ...
 
@@ -112,10 +112,10 @@ class MarketState:
         if self._on_lost is not None:
             self._on_lost()
 
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
         if self._sink:
             try:
-                self._sink.record(stream, events, recv)
+                self._sink.record(stream, events, recv, size=size)
             except Exception:  # noqa: BLE001 — a tape that cannot take an event must never stop the stream
                 self.tape_errors += 1
         for e in events:

@@ -46,19 +46,29 @@ def _tape(root: Path, session: str) -> list[str]:
     return out
 
 
+DROP_CAUSES = ("late", "write", "stop", "disk", "backlog")
+DROP_KEYS = tuple(f"{c}_dropped" for c in DROP_CAUSES)
+
+
 def _dropped(root: Path, session: str, man: Any) -> str:
     """Rows of the session the service dropped (the manifest's `dropped_rows`, else the recorder's dropped file): a
-    session with any is never complete."""
-    d = man.get("dropped_rows") if isinstance(man, dict) else None
+    session with any is never complete. A manifest without `dropped_rows` was sealed before drops were counted: unknown."""
+    sealed = isinstance(man, dict)
+    d = man.get("dropped_rows") if sealed else None
     if not isinstance(d, dict):
         try:
             d = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             d = None
     d = d if isinstance(d, dict) else {}
-    late, write, stop = _int(d.get("late")), _int(d.get("write")), _int(d.get("stop"))
-    complete = "yes" if late + write + stop == 0 else "no"
-    return f"tape session={session} dropped_late={late} dropped_write={write} dropped_stop={stop} complete={complete}"
+    counts = {c: _int(d.get(c)) for c in DROP_CAUSES}
+    if any(counts.values()):
+        complete = "no"
+    elif sealed and "dropped_rows" not in man:
+        complete = "unknown"
+    else:
+        complete = "yes"
+    return f"tape session={session}" + "".join(f" dropped_{c}={n}" for c, n in counts.items()) + f" complete={complete}"
 
 
 def report(data_dir: Path, day: dt.date) -> list[str]:
@@ -116,7 +126,7 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             f" pending_rows_max={max(_int(x.get('pending')) for x in tape)}"
             f" writer_errors={max(_int(x.get('errors')) for x in tape)}"
         )
-        drops = {k: max(_int(x.get(k)) for x in tape) for k in ("write_dropped", "late_dropped", "stop_dropped")}
+        drops = {k: max(_int(x.get(k)) for x in tape) for k in DROP_KEYS}
         out.append(
             f"tape_drops held_rows_max={max(_int(x.get('held')) for x in tape)}"
             + "".join(f" {k}={v}" for k, v in drops.items())

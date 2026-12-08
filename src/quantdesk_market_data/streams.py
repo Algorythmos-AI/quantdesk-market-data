@@ -68,7 +68,7 @@ async def connect_websocket(url: str, headers: dict[str, str]) -> Socket:
 
 
 class Handler(Protocol):
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None: ...
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
     def on_up(self, stream: str) -> None: ...
     def on_down(self, stream: str, reason: str) -> None: ...
     def on_subscription(self, stream: str, doc: dict[str, Any]) -> None: ...
@@ -400,7 +400,7 @@ class StreamClient:
                 data.append(d)
         if data:
             self.last_message_at = recv
-            self._handler.on_events(self.name, data, recv)
+            self._handler.on_events(self.name, data, recv, size=len(frame))
 
     def status(self) -> dict[str, Any]:
         return {

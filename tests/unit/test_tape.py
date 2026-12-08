@@ -183,9 +183,10 @@ def test_rows_keep_their_order_within_a_feed_across_writer_flushes(tmp_path: Pat
     assert r.rows_recorded == 2 * i and r.inline_flushes == 0
 
 
-def test_a_writer_behind_its_mark_is_only_woken_the_caller_flushes_only_past_the_memory_bound(tmp_path: Path) -> None:
+def test_a_writer_behind_its_mark_is_only_woken_and_past_the_bound_the_caller_never_waits(tmp_path: Path) -> None:
     """Loop CPU: a writer past its high-water mark used to make the event loop gzip the whole backlog. Now the caller
-    only wakes it (counted in `behind`) up to the memory bound; beyond that it flushes, as before, and is counted."""
+    only wakes it (counted in `behind`) up to the memory bound; beyond that, with the writer inside a write (holding the
+    io lock), the caller does not wait for it: the rows are dropped and counted (`backlog`)."""
     gate = threading.Event()
     flushers: list[str] = []
 
@@ -208,14 +209,16 @@ def test_a_writer_behind_its_mark_is_only_woken_the_caller_flushes_only_past_the
     r.record("sip", [{"T": "q", "n": i} for i in range(3, 6)], T)  # pending 3: wakes the writer again
     r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: still only woken
     assert r.inline_flushes == 0 and r.behind == 1 and flushers == ["tape-writer"]
-    threading.Timer(0.2, gate.set).start()
-    r.record("sip", [{"T": "q", "n": i} for i in range(9, 12)], T)  # pending 9 = the memory bound: the caller writes
-    assert r.inline_flushes == 1
+    r.record("sip", [{"T": "q", "n": i} for i in range(9, 12)], T)  # pending 9 = the memory bound: still taken
+    r.record("sip", [{"T": "q", "n": i} for i in range(12, 15)], T)  # past the bound, and the writer is stuck
+    assert r.inline_flushes == 0 and r.backlog_dropped == 3
+    gate.set()
     assert r.wait_idle(5.0)
     r.stop_writer()
     r.flush()
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
-    assert rows == list(range(12)) and r.rows_recorded == 12  # nothing lost, nothing out of order
+    assert rows == list(range(12)) and r.rows_recorded == 12  # in order; the 3 refused are counted, not lost unseen
+    assert r.dropped_in("2026-11-30") == 3
     assert pages.fired == []  # backpressure is counted, not paged
 
 

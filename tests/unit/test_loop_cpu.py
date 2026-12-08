@@ -432,14 +432,18 @@ def test_dropped_rows_reach_the_manifest_and_p2_report_says_incomplete(tmp_path:
     r.flush()  # the drop counts are written outside the session folder
     assert sorted(p.name for p in (tmp_path / "2026-11-30").iterdir()) == ["opra-0001.jsonl.gz"]
     lines = _tape(tmp_path, "2026-11-30")
-    assert "tape session=2026-11-30 dropped_late=0 dropped_write=7 dropped_stop=0 complete=no" in lines
+    assert (
+        "tape session=2026-11-30 dropped_late=0 dropped_write=7 dropped_stop=0 dropped_disk=0 dropped_backlog=0 complete=no"
+        in lines
+    )
     doc = r.seal("2026-11-30")
     assert doc is not None and doc["dropped_rows"] == {"late": 0, "stop": 0, "write": 7}
     assert any(x.endswith("complete=no") for x in _tape(tmp_path, "2026-11-30"))
     r2 = TapeRecorder(tmp_path / "b", free_bytes=lambda p: 10**12)
     opra_rows(r2, 0, 1)
     r2.flush()
-    assert "dropped_rows" not in (r2.seal("2026-11-30") or {})  # nothing dropped: the manifest is as before
+    doc2 = r2.seal("2026-11-30") or {}
+    assert doc2["dropped_rows"] == {}  # nothing dropped, and the manifest says so
     assert any(x.endswith("complete=yes") for x in _tape(tmp_path / "b", "2026-11-30"))
 
 
@@ -461,7 +465,10 @@ async def test_health_is_degraded_and_the_ledger_carries_drops_in_the_current_se
     row = json.loads(next((tmp_path / "p2").glob("*.jsonl")).read_text().splitlines()[0])
     assert row["tape"]["late_dropped"] == 2 and row["tape"]["write_dropped"] == 1 and row["tape"]["held"] == 0
     text = "\n".join(report(tmp_path, dt.date(2026, 11, 30)))
-    assert "tape_drops held_rows_max=0 write_dropped=1 late_dropped=2 stop_dropped=0 flag=DROPPED" in text
+    assert (
+        "tape_drops held_rows_max=0 late_dropped=2 write_dropped=1 stop_dropped=0 disk_dropped=0 backlog_dropped=0 flag=DROPPED"
+        in text
+    )
 
 
 def test_the_archive_job_never_seals_a_session_another_process_holds_rows_for(tmp_path: Path, disk: Disk) -> None:
@@ -697,10 +704,10 @@ def test_the_manifest_is_asked_before_every_held_part(tmp_path: Path, disk: Disk
     disk.broken = False
     sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
 
-    def seal_after_first(path: Path) -> None:  # the archive job seals right after the first part lands
+    def seal_after_first(path: Path) -> None:  # the archive job seals between the first part and the second
         if path.name == "opra-0001.jsonl.gz":
             disk.after = None
-            sealer.seal("2026-11-30")
+            sealer._seal("2026-11-30")  # (the session lock is ours here: this stands for a seal once it is let go)
 
     disk.after = seal_after_first
     clock["t"] += tape.WRITE_RETRY_MAX_S
@@ -767,7 +774,7 @@ def test_the_memory_bound_counts_buffered_in_flight_and_held_bytes(tmp_path: Pat
     assert r.write_dropped == 5 and r.pending_rows() == 100 and r.dropped_in("2026-11-30") == 5
 
 
-def test_a_stuck_writer_makes_the_caller_flush_at_the_byte_bound(tmp_path: Path) -> None:
+def test_a_stuck_writer_never_makes_the_caller_wait_at_the_byte_bound(tmp_path: Path) -> None:
     gate = threading.Event()
 
     def free(p: Path) -> int:
@@ -784,12 +791,136 @@ def test_a_stuck_writer_makes_the_caller_flush_at_the_byte_bound(tmp_path: Path)
         threading.Event().wait(0.01)
     opra_rows(r, 10, 10)
     assert r.inline_flushes == 0
-    threading.Timer(0.2, gate.set).start()
-    opra_rows(r, 20, 10)  # 20 rows buffered plus the held part: past the bound
-    assert r.inline_flushes == 1
+    opra_rows(r, 20, 10)  # past the bound, and the writer holds the io lock (stuck in a write)
+    opra_rows(r, 30, 10)
+    assert r.inline_flushes == 0 and r.backlog_dropped == 10  # the caller never waits: counted, dropped
+    gate.set()
     r.close()
     rows = [json.loads(x)["ev"]["n"] for x in part_text(tmp_path / "2026-11-30", "opra").splitlines()]
     assert rows == list(range(30))
+    assert r.dropped_in("2026-11-30") == 10
+
+
+def test_a_writer_that_does_not_flush_makes_the_caller_flush_at_the_bound(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, flush_rows=10, max_buffer_bytes=20 * tape.ROW_BYTES, free_bytes=lambda p: 10**12)
+    r._writer = object()  # type: ignore[assignment]  # woken, never runs; the io lock is free
+    opra_rows(r, 0, 10)
+    opra_rows(r, 10, 10)
+    opra_rows(r, 20, 10)  # at the bound: the caller takes the free io lock and flushes
+    assert r.inline_flushes == 1 and r.backlog_dropped == 0 and r.pending_rows() == 0
+    r._writer = None
+
+
+def test_a_buffered_row_is_charged_by_its_frame_size(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    r.record("opra", [{"T": "q", "n": 1}], T, size=10)  # small: the per-row floor
+    assert r.buffer_bytes() == tape.ROW_BYTES
+    r.record("opra", [{"T": "q", "n": 2, "c": ["R"] * 5000}], T, size=20_000)  # one large event
+    assert r.buffer_bytes() == tape.ROW_BYTES + tape.WIRE_FACTOR * 20_000
+
+
+async def test_the_stream_passes_each_frames_size_to_the_tape(tmp_path: Path) -> None:
+    seen: list[int] = []
+
+    class Sink:
+        def record(self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0) -> None:
+            seen.append(size)
+
+        def gap(self, stream: str, event: str, at: Any) -> None:
+            pass
+
+    st_ = MarketState(now=lambda: T0, sink=Sink())
+    frame = json.dumps([{"T": "q", "S": "X", "bp": 1.0, "ap": 1.1, "t": "2026-11-30T15:00:00Z"}])
+    st_.on_events("sip", json.loads(frame), T0, size=len(frame))
+    assert seen == [len(frame)]
+
+
+def test_rows_after_the_disk_low_latch_are_counted_and_the_session_is_not_complete(tmp_path: Path) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
+    free = {"b": 0}
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: free["b"], flush_rows=10)
+    opra_rows(r, 0, 10)  # the first write finds the disk low: latched, the 10 rows stay held
+    assert r.stopped_for_disk
+    opra_rows(r, 10, 5)
+    r.gap("opra", "down:x", T)
+    assert r.disk_dropped == 6 and r.dropped_in("2026-11-30") == 6
+    free["b"] = 10**12
+    r.close()  # the held 10 are written now
+    doc = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal("2026-11-30")
+    assert doc is not None and doc["dropped_rows"]["disk"] == 6
+    assert any("dropped_disk=6" in x and x.endswith("complete=no") for x in _tape(tmp_path, "2026-11-30"))
+
+
+def test_a_part_never_lands_after_the_manifest(tmp_path: Path) -> None:
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    opra_rows(r, 0, 3)
+    (tmp_path / "2026-11-30").mkdir()
+    done = threading.Event()
+    with tape.session_lock(tmp_path, "2026-11-30"):  # the archive, in another process, is sealing
+
+        def write() -> None:
+            r.flush()
+            done.set()
+
+        threading.Thread(target=write, daemon=True).start()
+        assert not done.wait(0.3)  # the service waits: it cannot check and write while the seal runs
+        (tmp_path / "2026-11-30" / tape.MANIFEST).write_text("{}")  # the seal lands
+    assert done.wait(5.0)
+    assert list((tmp_path / "2026-11-30").glob("*.jsonl.gz")) == [] and r.late_dropped == 3
+
+
+def test_seal_waits_for_a_part_being_written(tmp_path: Path) -> None:
+    (tmp_path / "2026-11-30").mkdir()
+    done = threading.Event()
+    sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    with tape.session_lock(tmp_path, "2026-11-30"):  # the service is writing a part
+
+        def seal() -> None:
+            sealer.seal("2026-11-30")
+            done.set()
+
+        threading.Thread(target=seal, daemon=True).start()
+        assert not done.wait(0.3)
+    assert done.wait(5.0) and (tmp_path / "2026-11-30" / tape.MANIFEST).exists()
+
+
+@pytest.mark.parametrize(("ahead", "sealed"), [(250.0, False), (350.0, True)])
+def test_a_mark_slightly_in_the_future_is_fresh_and_far_ahead_is_stale(
+    tmp_path: Path, disk: Disk, ahead: float, sealed: bool
+) -> None:
+    r = failing_recorder(tmp_path, {"t": 0.0})
+    opra_rows(r, 0, 10)
+    disk.broken = False
+    mark = tmp_path / "2026-11-30" / "opra.held"
+    t = mark.stat().st_mtime + ahead  # an NTP step back of `ahead` seconds
+    os.utime(mark, (t, t))
+    out = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE)
+    assert out == (["2026-11-30"] if sealed else [])
+
+
+def test_drops_written_by_another_process_show_within_a_minute(tmp_path: Path) -> None:
+    clock = {"t": 0.0}
+    r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, monotonic=lambda: clock["t"])
+    assert r.dropped_in("2026-11-30") == 0
+    tape.add_dropped(tmp_path, "2026-11-30", {"stop": 4})  # the archive counts a dead process's rows
+    clock["t"] += 30.0
+    assert r.dropped_in("2026-11-30") == 0
+    clock["t"] += 31.0
+    assert r.dropped_in("2026-11-30") == 4
+
+
+def test_p2_report_says_unknown_for_a_session_sealed_before_drops_were_counted(tmp_path: Path) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
+    folder = tmp_path / "2026-11-30"
+    folder.mkdir()
+    (folder / "opra-0001.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    doc = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal("2026-11-30")
+    assert doc is not None
+    old = {k: v for k, v in doc.items() if k != "dropped_rows"}  # a manifest from before this change
+    (folder / tape.MANIFEST).write_text(json.dumps(old))
+    assert any(x.endswith("complete=unknown") for x in _tape(tmp_path, "2026-11-30"))
 
 
 # ---- mutants the review found alive ----
