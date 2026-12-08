@@ -52,6 +52,8 @@ def tree(root: Path) -> dict[str, bytes | str]:
     """Every path under `root` with its bytes (a link: where it points), to prove nothing changed."""
     out: dict[str, bytes | str] = {}
     for p in sorted(root.rglob("*")):
+        if p.name == "tape.lock":  # the lock file a deleting run leaves; it is never part of the tape
+            continue
         rel = str(p.relative_to(root))
         out[rel] = f"-> {os.readlink(p)}" if p.is_symlink() else (p.read_bytes() if p.is_file() else "dir")
     return out
@@ -222,8 +224,8 @@ def test_a_session_inside_the_retention_is_kept(tmp_path: Path) -> None:
     assert got["2026-11-16"].action == "deleted"
     assert got["2026-11-17"].codes == ["PRUNE_WITHIN_RETENTION"] and (tmp_path / "2026-11-17" / MANIFEST).exists()
     exactly = dt.datetime(2026, 12, 1, 22, 0, tzinfo=dt.UTC)  # 14 days to the second after 11-17's 17:00 close
-    assert prune(tmp_path, 14, now=exactly - dt.timedelta(seconds=1))["2026-11-17"].action == "kept"
-    assert prune(tmp_path, 14, now=exactly)["2026-11-17"].action == "deleted"
+    assert prune(tmp_path, 14, now=exactly)["2026-11-17"].action == "kept"
+    assert prune(tmp_path, 14, now=exactly + dt.timedelta(seconds=1))["2026-11-17"].action == "deleted"
 
 
 def test_the_current_and_the_most_recent_sessions_are_never_pruned(tmp_path: Path) -> None:
@@ -420,8 +422,8 @@ def test_a_prune_that_dies_half_way_leaves_a_record_and_the_next_run_finishes_it
     real, calls = os.unlink, {"n": 0}
 
     def dies(path: Any, *a: Any, **k: Any) -> None:
-        calls["n"] += 1
-        if calls["n"] == 2:
+        calls["n"] += not str(path).endswith(".tmp")  # the tape's files, not the record's temporary name
+        if calls["n"] == 2 and not str(path).endswith(".tmp"):
             raise OSError("the disk went away")
         real(path, *a, **k)
 
@@ -455,20 +457,24 @@ def test_what_a_dead_prune_left_is_held_to_the_receipt_again_before_it_is_delete
     (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)  # as a run that died right after the move left it
     part = tmp_path / PRUNING / OLD / "sip-0001.jsonl.gz"
     part.write_bytes(b"not what was uploaded")
-    before = tree(tmp_path)
+    before = tree(tmp_path / PRUNING / OLD)
+    assert prune(tmp_path, delete=False)[OLD].codes == ["PRUNE_SIZE_MISMATCH"] and (tmp_path / PRUNING / OLD).exists()
     got = prune(tmp_path)
-    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_SIZE_MISMATCH"] and tree(tmp_path) == before
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_SIZE_MISMATCH", "PRUNE_MOVED_BACK"]
+    assert tree(tmp_path / OLD) == before and not (tmp_path / PRUNING / OLD).exists()  # back in the root, untouched
+    assert record_of(tmp_path)["state"] == "kept" and record_of(tmp_path)["reason"] == "PRUNE_SIZE_MISMATCH"
 
 
 def test_what_a_dead_prune_left_is_kept_when_the_retention_has_been_raised_since(tmp_path: Path) -> None:
     archived(tmp_path, days=(OLD, "2026-11-30"))
     (tmp_path / PRUNING).mkdir()
     (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)  # moved by a run under a 7-day retention, then it stopped
-    before = tree(tmp_path)
+    before = tree(tmp_path / PRUNING / OLD)
     got = prune(tmp_path, retention=30)  # the owner now keeps 30 days: the session is inside the retention again
-    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_LEFTOVER_IN_RETENTION"]
-    assert tree(tmp_path) == before
-    assert prune(tmp_path, retention=7)[OLD].action == "deleted"
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_LEFTOVER_IN_RETENTION", "PRUNE_MOVED_BACK"]
+    assert tree(tmp_path / OLD) == before and not (tmp_path / PRUNING / OLD).exists()  # whole, and back in the root
+    assert record_of(tmp_path)["state"] == "kept"
+    assert prune(tmp_path, retention=7)[OLD].action == "deleted" and record_of(tmp_path)["state"] == "pruned"
 
 
 def test_a_manifest_that_does_not_list_exactly_the_receipted_parts_keeps_the_session(tmp_path: Path) -> None:
@@ -529,3 +535,340 @@ def test_each_session_gets_one_log_line_of_counts_and_bytes_and_no_file_name(
     assert total["deleted_bytes"] == per[OLD]["bytes"] + per["2026-11-17"]["bytes"] and total["retention_days"] == 7
     text = json.dumps(lines)
     assert "jsonl" not in text and "manifest" not in text and str(tmp_path) not in text and "qd-md" not in text
+
+
+# ---- review follow-ups ----
+THREE = ("2026-11-16", "2026-11-17", "2026-11-18")
+
+
+def record_of(root: Path, day: str = OLD) -> dict[str, Any]:
+    doc: dict[str, Any] = json.loads((root / RECEIPTS / f"{day}.pruned.json").read_text())
+    return doc
+
+
+def write_record(root: Path, state: str, day: str = OLD) -> Path:
+    p = root / RECEIPTS / f"{day}.pruned.json"
+    p.write_text(json.dumps({"session": day, "state": state, "files": 4, "bytes": 99, "started_at": "x"}))
+    return p
+
+
+@pytest.mark.parametrize("kind", ["link to a session in the root", "link to a sealed folder outside", "a plain file"])
+def test_a_date_named_symlink_or_file_in_the_root_does_not_remove_the_newest_sealed_protection(
+    tmp_path: Path, kind: str
+) -> None:
+    root = tmp_path / "tape"
+    archived(root, days=THREE)
+    if kind == "link to a session in the root":
+        (root / "2026-11-20").symlink_to("2026-11-16", target_is_directory=True)
+    elif kind == "link to a sealed folder outside":
+        archived(tmp_path / "elsewhere", days=("2026-11-10",))
+        (root / "2026-11-20").symlink_to(tmp_path / "elsewhere" / "2026-11-10", target_is_directory=True)
+    else:
+        (root / "2026-11-20").write_text("not a session")
+    got = prune(root)
+    assert got["2026-11-18"].codes == ["PRUNE_MOST_RECENT_SESSION"]  # still the newest real, sealed session
+    assert (root / "2026-11-18" / MANIFEST).exists()
+    assert [s for s, v in got.items() if v.action == "deleted"] == ["2026-11-16", "2026-11-17"]
+    assert got["2026-11-20"].action == "unproven"
+
+
+def test_a_prune_refuses_while_another_run_holds_the_tape_lock(tmp_path: Path) -> None:
+    import fcntl
+
+    archived(tmp_path / "tape")
+    fd = os.open(tmp_path / "tape" / "tape.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # another prune, or the archive job, is running
+    try:
+        before = tree(tmp_path)
+        with pytest.raises(PruneRefused) as e:
+            prune(tmp_path / "tape")
+        assert e.value.codes == ("TAPE_LOCKED",)
+        s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
+        assert _prune(s, True, NOW) == 2 and tree(tmp_path) == before
+    finally:
+        os.close(fd)
+    assert prune(tmp_path / "tape")[OLD].action == "deleted"  # the lock is free again: the run goes ahead
+
+
+def test_the_archive_job_refuses_while_a_prune_holds_the_tape_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    import time
+
+    from quantdesk_market_data.__main__ import _archive
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    r = rec(tmp_path / "tape")
+    r.record("sip", [{"T": "q"}], at(OLD))
+    r.flush()
+    store = MemoryStore()
+    fd = os.open(tmp_path / "tape" / "tape.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "x", store) == 2
+        assert store.puts == 0 and not (tmp_path / "tape" / OLD / MANIFEST).exists()  # nothing sealed, nothing sent
+    finally:
+        os.close(fd)
+    assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "x", store) == 0 and store.puts > 0
+
+
+def test_a_session_that_vanishes_during_the_archive_run_is_skipped_and_the_rest_are_uploaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.archive as archive_mod
+
+    r = rec(tmp_path)
+    for day in ("2026-11-17", "2026-11-18"):
+        r.record("sip", [{"T": "q"}], at(day))
+        r.flush()
+        r.seal(day)
+    real = archive_mod.sealed
+    monkeypatch.setattr(archive_mod, "sealed", lambda root: [root / "2026-11-16", *real(root)])  # listed, then gone
+    store = MemoryStore()
+    out = upload_all(tmp_path, store, BUCKET)
+    assert [(x["session"], x["verified"], x.get("skipped", False)) for x in out] == [
+        ("2026-11-16", False, True),
+        ("2026-11-17", True, False),
+        ("2026-11-18", True, False),
+    ]
+
+
+def test_a_rename_that_fails_leaves_the_session_whole_and_the_record_does_not_say_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    before = tree(tmp_path / OLD)
+    real = os.rename
+
+    def refuses(src: Any, dst: Any, **k: Any) -> None:
+        if k.get("dst_dir_fd") is not None:
+            raise OSError(errno.EXDEV, "another device")
+        real(src, dst, **k)
+
+    monkeypatch.setattr(os, "rename", refuses)
+    out = run(tmp_path, BUCKET, 7, NOW, delete=True)
+    monkeypatch.setattr(os, "rename", real)
+    v = next(x for x in out.sessions if x.session == OLD)
+    assert v.action == "failed" and v.codes == ["PRUNE_DELETE_FAILED"] and v.line()["errno"] == "EXDEV"
+    assert tree(tmp_path / OLD) == before and not (tmp_path / PRUNING / OLD).exists()
+    assert record_of(tmp_path)["state"] == "kept" and record_of(tmp_path)["reason"] == "PRUNE_DELETE_FAILED"
+
+
+def test_a_stale_pruning_record_is_reconciled_to_what_is_on_disk(tmp_path: Path) -> None:
+    archived(tmp_path)
+    write_record(tmp_path, "pruning", "2026-11-30")  # says a prune is under way; the session sits whole in the root
+    write_record(tmp_path, "pruning", "2026-11-10")  # says the same; the session is nowhere: it was deleted
+    prune(tmp_path)
+    kept = record_of(tmp_path, "2026-11-30")
+    assert (
+        kept["state"] == "kept"
+        and kept["reason"] == "PRUNE_NOT_MOVED"
+        and (tmp_path / "2026-11-30" / MANIFEST).exists()
+    )
+    gone = record_of(tmp_path, "2026-11-10")
+    assert gone["state"] == "pruned" and gone["files"] == 4 and gone["finished_at"]
+
+
+def test_a_pruned_record_is_never_overwritten(tmp_path: Path) -> None:
+    archived(tmp_path)
+    p = write_record(tmp_path, "pruned")  # the audit trail says this session was pruned; a folder of that name exists
+    body, before = p.read_bytes(), tree(tmp_path / OLD)
+    got = prune(tmp_path)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_RECORD_SAYS_PRUNED"]
+    assert p.read_bytes() == body and tree(tmp_path / OLD) == before
+
+
+def test_a_session_that_is_both_in_the_root_and_in_the_holding_folder_is_refused(tmp_path: Path) -> None:
+    archived(tmp_path)
+    archived(tmp_path / "copy", days=(OLD,))
+    (tmp_path / PRUNING).mkdir()
+    (tmp_path / "copy" / OLD).rename(tmp_path / PRUNING / OLD)
+    before = (tree(tmp_path / OLD), tree(tmp_path / PRUNING))
+    got = run(tmp_path, BUCKET, 7, NOW, delete=True)
+    both = [v for v in got.sessions if v.session == OLD]
+    assert len(both) == 2 and all(v.action == "unproven" and v.codes == ["PRUNE_IN_TWO_PLACES"] for v in both)
+    assert (tree(tmp_path / OLD), tree(tmp_path / PRUNING)) == before
+
+
+def test_a_holding_folder_on_another_device_refuses_the_whole_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.prune as prune_mod
+
+    archived(tmp_path)
+    (tmp_path / PRUNING).mkdir()
+    before = tree(tmp_path)
+    devices = iter(range(1, 100))
+    monkeypatch.setattr(prune_mod, "_device", lambda fd: next(devices))  # every folder on a device of its own
+    with pytest.raises(PruneRefused) as e:
+        prune(tmp_path)
+    assert e.value.codes == ("TAPE_PRUNING_OTHER_DEVICE",)
+    assert {k: v for k, v in tree(tmp_path).items() if k != "tape.lock"} == before
+
+
+def test_a_file_that_appears_while_a_session_is_being_pruned_strands_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    before = tree(tmp_path / OLD)
+    real, done = os.rename, {"n": 0}
+
+    def late_part(src: Any, dst: Any, **k: Any) -> None:
+        if k.get("dst_dir_fd") is not None and not done["n"]:
+            done["n"] = 1
+            (tmp_path / OLD / "sip-0009.jsonl.gz").write_bytes(b"late")  # after the check, before the move
+        real(src, dst, **k)
+
+    monkeypatch.setattr(os, "rename", late_part)
+    got = prune(tmp_path)
+    monkeypatch.setattr(os, "rename", real)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_CHANGED_DURING_PRUNE", "PRUNE_MOVED_BACK"]
+    assert tree(tmp_path / OLD) == {**before, "sip-0009.jsonl.gz": b"late"}  # back in the root, nothing unlinked
+    assert not (tmp_path / PRUNING / OLD).exists() and record_of(tmp_path)["state"] == "kept"
+    again = prune(tmp_path)  # the next run sees an ordinary session with a file no receipt covers
+    assert again[OLD].codes == ["PRUNE_FILE_WITHOUT_RECEIPT"] and (tmp_path / OLD / MANIFEST).exists()
+
+
+def test_the_manifest_is_never_unlinked_while_another_file_remains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archived(tmp_path, days=(OLD, "2026-11-30"))
+    real, done = os.unlink, {"n": 0}
+
+    def late_part(path: Any, *a: Any, **k: Any) -> None:
+        if not done["n"] and not str(path).endswith(".tmp"):  # at the first of the tape's files
+            done["n"] = 1
+            (tmp_path / PRUNING / OLD / "sip-0009.jsonl.gz").write_bytes(b"late")  # after the second check
+        real(path, *a, **k)
+
+    monkeypatch.setattr(os, "unlink", late_part)
+    got = prune(tmp_path)
+    monkeypatch.setattr(os, "unlink", real)
+    assert got[OLD].action == "failed" and "PRUNE_CHANGED_DURING_PRUNE" in got[OLD].codes
+    # the folder is back in the root with its manifest, so the recorder never seals it again and nothing is hidden
+    assert sorted(p.name for p in (tmp_path / OLD).iterdir()) == [MANIFEST, "sip-0009.jsonl.gz"]
+    assert not (tmp_path / PRUNING / OLD).exists() and record_of(tmp_path)["state"] == "kept"
+    assert rec(tmp_path).seal_due(NOW) == []
+
+
+def test_the_record_write_does_not_follow_a_planted_symlink(tmp_path: Path) -> None:
+    root, outside = tmp_path / "tape", tmp_path / "elsewhere"
+    archived(root)
+    outside.mkdir()
+    victim = outside / "victim"
+    victim.write_text("untouched")
+    (root / RECEIPTS / f"{OLD}.pruned.json.tmp").symlink_to(victim)
+    (root / RECEIPTS / "2026-11-17.pruned.json").symlink_to(victim)
+    got = prune(root)
+    assert victim.read_text() == "untouched"
+    assert got[OLD].action == "deleted" and record_of(root)["state"] == "pruned"
+    assert got["2026-11-17"].action == "deleted" and not (root / RECEIPTS / "2026-11-17.pruned.json").is_symlink()
+
+
+@pytest.mark.parametrize("raw", ["1000000", "9" * 5000, " 7 ", "007", "3651", "+7", "7\n"])
+def test_prune_refuses_a_retention_that_is_out_of_range_padded_or_not_plain_digits(tmp_path: Path, raw: str) -> None:
+    archived(tmp_path / "tape")
+    before = tree(tmp_path)
+    with pytest.raises(PruneRefused) as e:
+        retention_days(raw)
+    assert e.value.codes == ("TAPE_RETENTION_INVALID",)
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days=raw)
+    assert _prune(s, True, NOW) == 2 and tree(tmp_path) == before
+    with pytest.raises(PruneRefused):
+        run(tmp_path / "tape", BUCKET, 3651, NOW, delete=True)
+    assert retention_days("1") == 1 and retention_days("3650") == 3650
+
+
+def test_a_manifest_whose_part_entry_is_not_a_plain_name_keeps_the_session(tmp_path: Path) -> None:
+    archived(tmp_path)
+    man = tmp_path / OLD / MANIFEST
+    doc = json.loads(man.read_text())
+    doc["parts"][0]["file"] = ["sip-0001.jsonl.gz"]  # not a string
+    man.write_text(json.dumps(doc))
+
+    def follow(d: dict[str, Any]) -> None:
+        entry = next(o for o in d["objects"] if o["key"].endswith(MANIFEST))
+        entry["sha256"], entry["bytes"] = sha256_file(man), man.stat().st_size
+        d["manifest_sha256"] = entry["sha256"]
+
+    edit_receipt(tmp_path, follow)
+    assert prune(tmp_path)[OLD].codes == ["PRUNE_MANIFEST_MISMATCH"] and man.exists()
+
+
+def test_a_session_is_pruned_only_when_it_closed_strictly_more_than_the_retention_ago(tmp_path: Path) -> None:
+    archived(tmp_path)
+    exactly = dt.datetime(2026, 11, 23, 22, 0, tzinfo=dt.UTC)  # 7 days to the second after 11-16's 17:00 close
+    assert prune(tmp_path, 7, now=exactly)[OLD].codes == ["PRUNE_WITHIN_RETENTION"] and (tmp_path / OLD).exists()
+    assert prune(tmp_path, 7, now=exactly + dt.timedelta(seconds=1))[OLD].action == "deleted"
+
+
+def test_no_read_goes_through_a_symlink(tmp_path: Path) -> None:
+    import quantdesk_market_data.prune as prune_mod
+
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "f").write_text("{}")
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "flink").symlink_to(tmp_path / "real" / "f")
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert prune_mod._open_dir("link", fd) is None and prune_mod._read("flink", fd) is None
+        assert prune_mod._sha_and_size("flink", fd) is None and prune_mod._json("flink", fd) is None
+        real = prune_mod._open_dir("real", fd)
+        assert real is not None and prune_mod._json("f", real) == {}
+        os.close(real)
+    finally:
+        os.close(fd)
+
+
+def test_a_calendar_mark_with_any_other_key_keeps_the_session(tmp_path: Path) -> None:
+    archived(tmp_path, degraded=True)
+    mark = tmp_path / OLD / DEGRADED_MARK
+    mark.write_text(json.dumps({**json.loads(mark.read_text()), "note": "extra"}))
+    assert prune(tmp_path)[OLD].codes == ["PRUNE_MARK_NOT_IN_MANIFEST"] and mark.exists()
+
+
+def test_a_session_whose_successor_is_not_sealed_is_kept_so_the_chain_keeps_its_link(tmp_path: Path) -> None:
+    archived(tmp_path)  # 11-16, 11-17, 11-18, 11-30: sealed and receipted
+    (tmp_path / "2026-11-17" / MANIFEST).unlink()  # an older folder that is not sealed, newer ones are
+    got = prune(tmp_path)
+    assert got[OLD].codes == ["PRUNE_SUCCESSOR_NOT_SEALED"] and (tmp_path / OLD / MANIFEST).exists()
+    assert got["2026-11-18"].action == "deleted"  # its successor (11-30) is sealed
+    m = rec(tmp_path).seal("2026-11-17")
+    assert m is not None and m["previous_manifest_sha256"] == sha256_file(tmp_path / OLD / MANIFEST)
+
+
+def test_the_p2_report_says_a_pruned_day_was_pruned(tmp_path: Path) -> None:
+    from quantdesk_market_data.p2_report import _tape
+
+    archived(tmp_path / "tape")
+    prune(tmp_path / "tape")
+    assert _tape(tmp_path / "tape", OLD) == [
+        f"tape session={OLD} present=no pruned=yes files=4 bytes={record_of(tmp_path / 'tape')['bytes']}"
+    ]
+    assert _tape(tmp_path / "tape", "2026-11-01") == ["tape session=2026-11-01 present=no"]
+
+
+def test_a_record_temporary_name_planted_again_as_a_link_is_refused_not_written_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, victim = tmp_path / "tape", tmp_path / "victim"
+    archived(root, days=(OLD, "2026-11-30"))
+    victim.write_text("untouched")
+    before, real = tree(root / OLD), os.unlink
+
+    def plants(path: Any, *a: Any, **k: Any) -> None:
+        if str(path).endswith(".pruned.json.tmp"):  # the name is cleared, and a link is put there at once
+            if (root / RECEIPTS / str(path)).is_symlink():
+                real(root / RECEIPTS / str(path))
+            os.symlink(victim, root / RECEIPTS / str(path))
+            return
+        real(path, *a, **k)
+
+    monkeypatch.setattr(os, "unlink", plants)
+    got = prune(root)
+    monkeypatch.setattr(os, "unlink", real)
+    assert victim.read_text() == "untouched"
+    assert got[OLD].action == "failed" and got[OLD].line()["errno"] == "EEXIST" and tree(root / OLD) == before

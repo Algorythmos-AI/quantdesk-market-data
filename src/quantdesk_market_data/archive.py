@@ -149,10 +149,17 @@ def upload(folder: Path, store: Store, bucket: str, deadline: float | None = Non
 
 
 def upload_all(root: Path, store: Store, bucket: str, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Every sealed session without a receipt for this bucket. One bad session never stops the others."""
+    """Every sealed session without a receipt for this bucket. One bad session never stops the others, and a
+    session whose folder vanished after it was listed is reported `skipped`, not failed."""
     out = []
     for f in sealed(root):
-        if receipt_ok(f, bucket):
+        try:  # a session listed a moment ago may be gone (removed from local disk since): skip it, go on
+            if not (f / MANIFEST).exists():
+                raise FileNotFoundError
+            if receipt_ok(f, bucket):
+                continue
+        except OSError:
+            out.append({"session": f.name, "verified": False, "skipped": True, "problems": ["session folder gone"]})
             continue
         try:
             out.append(upload(f, store, bucket, deadline))

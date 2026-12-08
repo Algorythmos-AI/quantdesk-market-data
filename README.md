@@ -59,15 +59,17 @@ The container (`python -m quantdesk_market_data <command>`):
 ### Tape prune
 
 The recorder and the archive job never delete anything. `prune` is the only thing that removes tape from local disk,
-it is run by hand, and without `--delete` it only lists. It reaches no bucket and reads no secret.
+it is run by hand, and without `--delete` it only lists (no lock, no write). It reads no secret.
 
 A session folder is deleted only when all of this holds; otherwise the whole session is kept:
 
-- **Retention.** Its 17:00 New York close is more than `QD_MD_TAPE_RETENTION_DAYS` days ago. The variable has no
-  default: unset, under 1 or not a whole number, the command exits 2 (`TAPE_RETENTION_UNSET`,
-  `TAPE_RETENTION_INVALID`) and looks at nothing. It also exits 2 without `QD_MD_TAPE_BUCKET` (`TAPE_BUCKET_UNSET`).
-- **Not in use.** It is sealed, is not the current session, not the newest session on disk and not the newest sealed
-  one, and holds no `*.tmp` (a write in flight).
+- **Retention.** Its 17:00 New York close is strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago. The variable
+  has no default and must be plain digits from 1 to 3650 (no sign, padding or leading zero): otherwise the command
+  exits 2 (`TAPE_RETENTION_UNSET`, `TAPE_RETENTION_INVALID`) and looks at nothing. It also exits 2 without
+  `QD_MD_TAPE_BUCKET` (`TAPE_BUCKET_UNSET`).
+- **Not in use.** It is a real folder (a link or a file with a date for a name is never entered and never counts as
+  a session); it is sealed; it is not the current session, the newest session folder or the newest sealed one; the
+  session folder after it is sealed, so the next seal always finds the manifest it chains to; it holds no `*.tmp`.
 - **Receipt.** `receipts/<session>.json` is a verified receipt for the configured bucket, and for every part and the
   manifest it holds an object whose key is exactly `tape/<session>/<file>`, whose `bytes` equals the file's size and
   whose `sha256` equals the file's sha256, both read again at prune time. The manifest must list exactly those parts.
@@ -77,13 +79,17 @@ A session folder is deleted only when all of this holds; otherwise the whole ses
 The command compares local files with the local receipt the archive job wrote after it uploaded and verified each
 object; it never contacts the bucket.
 
-A session leaves the tape root in one rename to `tape/pruning/<session>` and is unlinked there, the manifest last;
-`receipts/<session>.pruned.json` records `pruning`, then `pruned`, with the file count and bytes. A run that stopped
-half way is finished by the next `prune --delete`, which holds what is left to the retention and the receipt again. Receipts,
-these records and `chain-head.json` are kept. One structured log line per session carries its date, action, file
-count, bytes and reason codes. Exit 0: nothing past retention is left unproven; 1: a session past retention could not
-be proven or deleted (it is kept; the line names the code); 2: refused. `p2-report` for a pruned day reports its
-tape as absent.
+`prune --delete` and the archive job each hold `tape/tape.lock` (an exclusive, non-blocking lock) for their whole
+run; whichever finds it held exits 2 (`TAPE_LOCKED`) and does nothing. A session leaves the tape root in one rename
+to `tape/pruning/<session>`, is checked against the receipt a second time there, and is unlinked, the manifest last
+and only when it is the one file left. A folder that changed on the way, or cannot be finished, is moved back to the
+root with nothing more unlinked. `receipts/<session>.pruned.json` is the record: `pruning` while under way, `pruned`
+with the file count and bytes when the folder is gone, `kept` with a reason code when it is still on local disk.
+Every `prune --delete` first makes the records say what the disk says and finishes or moves back what an earlier run
+left; a `pruned` record is never overwritten. Receipts, records and `chain-head.json` are kept. One structured log
+line per session carries its date, action, file count, bytes, reason codes and, for a failed step, the errno name.
+Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or deleted (it is
+kept; the line names the code); 2: refused. `p2-report` reports a pruned day as `present=no pruned=yes`.
 
 ### calendar: degraded
 

@@ -43,3 +43,7 @@ class QuoteNotFound(FailClosedError):
 
 class PruneRefused(FailClosedError):
     """The tape prune cannot decide anything safely (no retention set, no bucket, no tape root). Nothing is deleted."""
+
+
+class TapeLocked(FailClosedError):
+    """Another prune or archive run holds the tape root's lock. This run does nothing."""

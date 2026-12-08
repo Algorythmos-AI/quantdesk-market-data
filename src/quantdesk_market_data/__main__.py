@@ -32,7 +32,7 @@ from quantdesk_market_data import logs, pings
 from quantdesk_market_data.archive import bucket_of, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
-from quantdesk_market_data.errors import PruneRefused
+from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
 from quantdesk_market_data.prune import retention_days
@@ -41,6 +41,7 @@ from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import TapeRecorder, atomic_write
+from quantdesk_market_data.tapelock import tape_lock
 
 
 def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
@@ -99,6 +100,18 @@ async def _probe(settings: Settings, secrets_dir: Path) -> int:
 
 
 def _archive(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
+    """Seal and upload under the tape lock (`tapelock.py`), so no prune runs meanwhile. 2 when another run holds it."""
+    if not settings.tape_root.is_dir():
+        return _archive_locked(settings, secrets_dir, store)  # no tape yet: nothing to lock, nothing to upload
+    try:
+        with tape_lock(settings.tape_root):
+            return _archive_locked(settings, secrets_dir, store)
+    except TapeLocked as e:
+        logs.setup().error("archive refused", extra={"codes": ",".join(e.codes)})
+        return 2
+
+
+def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
     import os
 
     log = logs.setup()
@@ -115,8 +128,9 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         return 2
     recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
     results = upload_all(settings.tape_root, s, bucket, time.monotonic() + 20 * 60)  # type: ignore[arg-type]
-    bad = [r for r in results if not r["verified"]]
-    log.info("archive", extra={"sessions": len(results), "failed": len(bad)})
+    skipped = [r for r in results if r.get("skipped")]
+    bad = [r for r in results if not r["verified"] and not r.get("skipped")]
+    log.info("archive", extra={"sessions": len(results), "failed": len(bad), "skipped": len(skipped)})
     if bad:
         page(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED", 4)
     else:
@@ -128,7 +142,8 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
 def _prune(settings: Settings, delete: bool, now: dt.datetime | None = None) -> int:
     """List, or with `delete` remove, the local tape sessions the receipts account for (`prune.py`). It reaches no
     bucket and reads no secret. 0: nothing past retention is left unproven. 1: a session past retention could not be
-    proven or deleted (it is kept). 2: refused (no retention, no bucket, no tape root); nothing was looked at."""
+    proven or deleted (it is kept). 2: refused (no retention, no bucket, no tape root, the tape lock held by another
+    run); nothing was looked at."""
     import os
 
     log = logs.setup()
