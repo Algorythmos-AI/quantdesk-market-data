@@ -155,3 +155,17 @@ def test_jobs_yaml_that_breaks_the_rules_is_refused() -> None:
     with_zone = copy.deepcopy(good)
     with_zone["jobs"][0]["calendar"] = "Mon..Fri 06:30 America/New_York"
     assert check_jobs.problems(with_zone)
+
+
+def test_the_archive_stops_starting_work_600_s_before_its_unit_kills_it_and_has_room_for_a_backlog() -> None:
+    """The archive's deadline sits inside the unit's time limit (jobs.yaml `timeout_s`, rendered as RuntimeMaxSec), with
+    600 s for an object in flight (120 s client timeout per try), the manifest and the exit. One ~5 GiB session took
+    about 17 minutes to send, so the deadline must leave room for at least two: a missed night plus the new one."""
+    from quantdesk_market_data.__main__ import ARCHIVE_DEADLINE_S
+
+    doc = yaml.safe_load((ROOT / "jobs.yaml").read_text())
+    archive = {j["name"]: j for j in doc["jobs"]}["tape-archive"]
+    assert archive["timeout_s"] >= ARCHIVE_DEADLINE_S + 600
+    assert ARCHIVE_DEADLINE_S >= 2 * 17 * 60
+    # and it has ended (17:00 New York plus the limit) well before the 19:30 host backup and the 20:00 close
+    assert 17 * 3600 + archive["timeout_s"] + 60 <= 19 * 3600 + 30 * 60

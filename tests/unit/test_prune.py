@@ -47,6 +47,7 @@ def archived(root: Path, days: tuple[str, ...] = DAYS, degraded: bool = False) -
         r.flush()
         assert r.seal(day) is not None
         assert upload(root / day, store, BUCKET)["verified"]
+    store.heads = 0  # the archive asks before its first PUT of a session; only the prune's own HEADs are counted
     return store
 
 

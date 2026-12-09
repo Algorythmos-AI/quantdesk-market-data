@@ -34,6 +34,7 @@ class Response:
     body: bytes
     etag: str | None
     size: int | None = None  # Content-Length, when it is plain digits (a HEAD's answer: the object's size)
+    retry_after: float | None = None  # Retry-After in seconds, when it is plain digits (an HTTP date is ignored)
 
 
 def _hmac(key: bytes, msg: str) -> bytes:
@@ -112,7 +113,9 @@ class R2:
         r = self._client.request(method, f"https://{host}{path}", content=body or None, headers=signed)
         length = r.headers.get("Content-Length", "")
         size = int(length) if length.isascii() and length.isdigit() else None
-        return Response(r.status_code, r.content, strong_etag(r.headers.get("ETag")), size)
+        after = r.headers.get("Retry-After", "").strip()
+        retry_after = float(after) if after.isascii() and after.isdigit() and len(after) <= 6 else None
+        return Response(r.status_code, r.content, strong_etag(r.headers.get("ETag")), size, retry_after)
 
     def get(self, bucket: str, key: str) -> Response:
         return self._request("GET", bucket, key)

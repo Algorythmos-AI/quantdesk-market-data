@@ -15,7 +15,7 @@ jobs:
     project: market-data
     service: job
     args: ["archive"]
-    timeout_s: 1800
+    timeout_s: 7200
     memory_max: 512M
   - name: liveness-ping
     description: Service must answer /health 200 (ok or degraded) every 5 minutes; pings qd-market-data-live
