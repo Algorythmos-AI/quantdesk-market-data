@@ -7,7 +7,8 @@ python -m quantdesk_market_data healthcheck   the image HEALTHCHECK: GET /health
 python -m quantdesk_market_data live       the liveness job (every 5 min): GET /health on the service, then ping
 python -m quantdesk_market_data p2-report --day YYYY-MM-DD   numbers and codes for the P2 session record
 python -m quantdesk_market_data prune [--delete]   list the tape sessions past retention whose every file has a
-                                                   verified upload receipt; with --delete, remove them from local disk
+                                                   verified upload receipt; with --delete (the 20:30 job), confirm
+                                                   each file in the bucket, then remove them from local disk
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
-from quantdesk_market_data.prune import retention_days
+from quantdesk_market_data.prune import Remote, retention_days
 from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
@@ -112,6 +113,9 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         except TapeLocked as e:
             if not e.read_only:
                 logs.setup().error("archive refused", extra={"codes": ",".join(e.codes)})
+                pages = _pager(settings, secrets_dir)  # an overlapped run is never skipped silently
+                page(pages, "md-archive-locked", e.codes[0] if e.codes else "TAPE_LOCKED", 4)
+                time.sleep(2 if pages is not None else 0)
                 return 2
         return _archive_locked(settings, secrets_dir, store)
 
@@ -121,6 +125,7 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
 
     log = logs.setup()
     pages = _pager(settings, secrets_dir)
+    recovered(pages, "md-archive-locked", "ARCHIVE_LOCKED")  # this run went ahead: an earlier refusal is over
     rec = TapeRecorder(settings.tape_root, pages=pages)
     rec.seal_due(dt.datetime.now(dt.UTC), grace_s=120.0)
     try:
@@ -144,11 +149,19 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
     return 1 if bad else 0
 
 
-def _prune(settings: Settings, delete: bool, now: dt.datetime | None = None) -> int:
-    """List, or with `delete` remove, the local tape sessions the receipts account for (`prune.py`). It reaches no
-    bucket and reads no secret. 0: nothing past retention is left unproven. 1: a session past retention could not be
-    proven or deleted (it is kept). 2: refused (no retention, no bucket, no tape root, the tape lock held by another
-    run); nothing was looked at."""
+def _prune(
+    settings: Settings,
+    delete: bool,
+    now: dt.datetime | None = None,
+    *,
+    secrets_dir: Path = SECRETS_DIR,
+    store: Remote | None = None,
+) -> int:
+    """List, or with `delete` remove, the local tape sessions the receipts account for (`prune.py`). The listing
+    reaches no bucket and reads no secret. With `delete`, unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`, every file is
+    first confirmed in the bucket (a HEAD, with the archive's R2 credentials). 0: nothing past retention is left
+    unproven. 1: a session past retention could not be proven or deleted (it is kept). 2: refused (no retention, no
+    bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted."""
     import os
 
     log = logs.setup()
@@ -158,7 +171,21 @@ def _prune(settings: Settings, delete: bool, now: dt.datetime | None = None) -> 
             bucket = bucket_of({"QD_MD_TAPE_BUCKET": settings.tape_bucket or os.environ.get("QD_MD_TAPE_BUCKET", "")})
         except ValueError:
             raise PruneRefused("TAPE_BUCKET_UNSET", "receipts are checked against QD_MD_TAPE_BUCKET") from None
-        out = run_prune(settings.tape_root, bucket, days, now or dt.datetime.now(dt.UTC), delete=delete)
+        if delete and settings.tape_prune_remote_check and store is None:
+            try:
+                store = R2.from_secrets(secrets_dir)
+            except (ValueError, FailClosedError):
+                raise PruneRefused(
+                    "TAPE_PRUNE_REMOTE_UNSET", "the bucket check needs the archive's R2 credentials"
+                ) from None
+        out = run_prune(
+            settings.tape_root,
+            bucket,
+            days,
+            now or dt.datetime.now(dt.UTC),
+            delete=delete,
+            store=store if delete and settings.tape_prune_remote_check else None,
+        )
     except PruneRefused as e:
         log.error("tape prune refused", extra={"codes": ",".join(e.codes)})
         return 2
@@ -169,6 +196,7 @@ def _prune(settings: Settings, delete: bool, now: dt.datetime | None = None) -> 
         "tape prune",
         extra={
             "mode": "delete" if delete else "list",
+            "remote_check": bool(delete and settings.tape_prune_remote_check),
             "retention_days": days,
             "sessions": len(out.sessions),
             "deleted_sessions": sum(v.action == "deleted" for v in out.sessions),
@@ -226,7 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--delete belongs to prune")
     settings = Settings.from_env()
     if args.command == "prune":
-        return _prune(settings, args.delete)
+        return _prune(settings, args.delete, secrets_dir=SECRETS_DIR)
     if args.command == "healthcheck":
         return _healthcheck(settings)
     if args.command == "p2-report":

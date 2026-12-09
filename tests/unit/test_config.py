@@ -111,6 +111,28 @@ def test_jobs_yaml_is_valid_and_has_the_scheduled_jobs() -> None:
     assert not any(z in j["calendar"] for j in doc["jobs"] for z in ("UTC", "America"))
 
 
+def test_the_tape_prune_runs_on_weekdays_at_20_30_after_the_archive_and_outside_the_session() -> None:
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_jobs
+
+    doc = yaml.safe_load((ROOT / "jobs.yaml").read_text())
+    by = {j["name"]: j for j in doc["jobs"]}
+    prune, archive = by["tape-prune"], by["tape-archive"]
+    assert prune["args"] == ["prune", "--delete"] and prune["calendar"] == "Mon..Fri 20:30"
+    # the archive (17:00) has ended, by its own timeout, before the prune starts; both share one job address
+    assert 17 * 3600 + archive["timeout_s"] <= 20 * 3600 + 30 * 60
+    without = copy.deepcopy(doc)
+    without["jobs"] = [j for j in doc["jobs"] if j["name"] != "tape-prune"]
+    assert check_jobs.problems(without) == ["tape-prune: missing"]
+    listing_only = copy.deepcopy(doc)
+    next(j for j in listing_only["jobs"] if j["name"] == "tape-prune")["args"] = ["prune"]
+    assert check_jobs.problems(listing_only)
+    # the retention the timer runs with when the owner sets none
+    assert Settings.from_env({}).tape_retention_days == "7" and Settings().tape_retention_days == "7"
+
+
 def test_jobs_yaml_that_breaks_the_rules_is_refused() -> None:
     import sys
 

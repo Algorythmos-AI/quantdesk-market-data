@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 
@@ -20,7 +21,7 @@ from quantdesk_market_data.logs import JsonFormatter
 from quantdesk_market_data.prune import PRUNING, retention_days, run
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import DEGRADED_MARK, HEAD, MANIFEST, sha256_file
-from tests.unit.test_tape import MemoryStore, rec
+from tests.unit.test_tape import MemoryStore, Reply, rec
 
 BUCKET = "qd-md-tape"
 DAYS = ("2026-11-16", "2026-11-17", "2026-11-18", "2026-11-30")
@@ -181,7 +182,7 @@ def test_an_unsealed_session_is_kept_whatever_its_age(tmp_path: Path) -> None:
 
 # ---- retention ----
 @pytest.mark.parametrize("raw", [None, "", "  "])
-def test_prune_refuses_when_the_retention_is_unset_there_is_no_default(tmp_path: Path, raw: str | None) -> None:
+def test_prune_refuses_a_retention_that_is_unset_in_code(tmp_path: Path, raw: str | None) -> None:
     archived(tmp_path / "tape")
     before = tree(tmp_path)
     with pytest.raises(PruneRefused) as e:
@@ -189,7 +190,11 @@ def test_prune_refuses_when_the_retention_is_unset_there_is_no_default(tmp_path:
     assert e.value.codes == ("TAPE_RETENTION_UNSET",)
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days=raw)
     assert _prune(s, True, NOW) == 2 and tree(tmp_path) == before
-    assert Settings().tape_retention_days is None and Settings.from_env({}).tape_retention_days is None
+    # the environment cannot leave it unset: no value, or an empty one, is the default (7 days, the timer's)
+    assert (
+        Settings().tape_retention_days == "7"
+        and Settings.from_env({"QD_MD_TAPE_RETENTION_DAYS": ""}).tape_retention_days == "7"
+    )
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "abc", "1.5", "7d", "0x10", "\u0667"])
@@ -264,9 +269,15 @@ def test_the_command_lists_by_default_and_deletes_only_with_the_delete_flag(
     for k, v in {"QD_MD_DATA_DIR": str(tmp_path), "QD_MD_TAPE_BUCKET": BUCKET}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("QD_MD_TAPE_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("QD_MD_TAPE_PRUNE_REMOTE_CHECK", raising=False)
+    import quantdesk_market_data.__main__ as entry
+
+    monkeypatch.setattr(entry, "SECRETS_DIR", tmp_path / "no-secrets")
     before = tree(tmp_path)
-    assert main(["prune", "--delete"]) == 2  # no retention set: refused, whatever the flag
+    # the default retention (7 days) and the default bucket check: no R2 credentials, so the deletion is refused
+    assert main(["prune", "--delete"]) == 2 and tree(tmp_path) == before
     monkeypatch.setenv("QD_MD_TAPE_RETENTION_DAYS", "1")
+    monkeypatch.setenv("QD_MD_TAPE_PRUNE_REMOTE_CHECK", "0")  # main() cannot be handed a bucket: the local proof only
     assert main(["prune"]) == 0 and tree(tmp_path) == before
     assert main(["prune", "--delete"]) == 0 and not (tmp_path / "tape" / old).exists()
     assert (tmp_path / "tape" / newest / MANIFEST).exists()
@@ -274,9 +285,10 @@ def test_the_command_lists_by_default_and_deletes_only_with_the_delete_flag(
         main(["archive", "--delete"])  # the flag belongs to prune alone
 
 
-def test_the_prune_is_not_a_scheduled_job() -> None:
+def test_the_prune_is_scheduled_once_and_that_job_deletes() -> None:
     jobs = yaml.safe_load((Path(__file__).parents[2] / "jobs.yaml").read_text(encoding="utf-8"))["jobs"]
-    assert not [j["name"] for j in jobs if "prune" in j["name"] or "prune" in j.get("args", [])]
+    runs = [(j["name"], j["args"]) for j in jobs if "prune" in j["name"] or "prune" in j.get("args", [])]
+    assert runs == [("tape-prune", ["prune", "--delete"])]
 
 
 # ---- nothing outside the tape root, nothing through a link ----
@@ -505,17 +517,17 @@ def test_a_manifest_that_does_not_list_exactly_the_receipted_parts_keeps_the_ses
 
 # ---- the exit code and the log ----
 def test_the_exit_code_says_when_a_session_past_retention_could_not_be_proven(tmp_path: Path) -> None:
-    archived(tmp_path / "tape")
+    store = archived(tmp_path / "tape")
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
     receipt(tmp_path / "tape").unlink()
-    assert _prune(s, False, NOW) == 1 and _prune(s, True, NOW) == 1  # listed or deleting: it says so
+    assert _prune(s, False, NOW) == 1 and _prune(s, True, NOW, store=store) == 1  # listed or deleting: it says so
     assert (tmp_path / "tape" / OLD / MANIFEST).exists() and not (tmp_path / "tape" / "2026-11-17").exists()
 
 
 def test_each_session_gets_one_log_line_of_counts_and_bytes_and_no_file_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    archived(tmp_path / "tape")
+    store = archived(tmp_path / "tape")
     receipt(tmp_path / "tape", "2026-11-18").unlink()
     seen: list[logging.LogRecord] = []
 
@@ -531,7 +543,7 @@ def test_each_session_gets_one_log_line_of_counts_and_bytes_and_no_file_name(
         return log
 
     monkeypatch.setattr(logs, "setup", setup_and_keep)
-    assert _prune(Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7"), True, NOW) == 1
+    assert _prune(Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7"), True, NOW, store=store) == 1
     lines = [json.loads(JsonFormatter().format(r)) for r in seen]
     per = {x["session"]: x for x in lines if x["event"] == "tape prune session"}
     assert set(per) == set(DAYS)  # one line per session, kept or deleted
@@ -1246,3 +1258,149 @@ def test_a_pruned_session_still_shows_the_rows_it_dropped(tmp_path: Path) -> Non
     first, *rest = _tape(tmp_path, OLD)
     assert first.startswith(f"tape session={OLD} present=no pruned=yes")
     assert len(rest) == 1 and "dropped_late=2" in rest[0] and rest[0].endswith("complete=no")
+
+
+# ---- the bucket's own word: a HEAD per object, before anything is deleted (on by default) ----
+def _key(name: str, day: str = OLD) -> tuple[str, str]:
+    return (BUCKET, f"tape/{day}/{name}")
+
+
+class Unreachable(MemoryStore):
+    """The archive's store, except that a HEAD fails: a network error, or a 5xx."""
+
+    def __init__(self, inner: MemoryStore, error: bool) -> None:
+        super().__init__()
+        self.objects, self.error = inner.objects, error
+
+    def head(self, bucket: str, key: str) -> Any:
+        if self.error:
+            raise httpx.ConnectError("no route")
+        return Reply(503)
+
+
+def _remote(root: Path, store: Any) -> Any:
+    return {v.session: v for v in run(root, BUCKET, 7, NOW, delete=True, store=store).sessions}
+
+
+def _kept_whole(root: Path, before: dict[str, bytes | str]) -> bool:
+    return tree(root / OLD) == before and not (root / RECEIPTS / f"{OLD}.pruned.json").exists()
+
+
+def test_a_session_whose_objects_the_bucket_confirms_is_deleted(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    got = _remote(tmp_path, store)
+    assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists()
+    assert store.heads == 4 * 3  # every uploaded file of the three deleted sessions (the calendar mark is never sent)
+
+
+def test_a_session_whose_object_is_missing_from_the_bucket_is_kept(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+    del store.objects[_key("sip-0001.jsonl.gz")]
+    got = _remote(tmp_path, store)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"]
+    assert _kept_whole(tmp_path, before) and got["2026-11-17"].action == "deleted"  # the others go on
+
+
+def test_a_session_whose_object_has_another_size_in_the_bucket_is_kept(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+    store.objects[_key(MANIFEST)] += b" "
+    got = _remote(tmp_path, store)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_SIZE_MISMATCH"]
+    assert _kept_whole(tmp_path, before)
+
+
+def test_a_session_whose_object_has_other_bytes_of_the_same_size_in_the_bucket_is_kept(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+    body = store.objects[_key("opra-0001.jsonl.gz")]
+    store.objects[_key("opra-0001.jsonl.gz")] = bytes([body[0] ^ 1]) + body[1:]
+    got = _remote(tmp_path, store)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_CHECKSUM_MISMATCH"]
+    assert _kept_whole(tmp_path, before)
+
+
+@pytest.mark.parametrize("error", [True, False])
+def test_a_bucket_that_cannot_be_reached_keeps_every_session(tmp_path: Path, error: bool) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+    got = _remote(tmp_path, Unreachable(store, error))
+    assert {v.action for v in got.values() if v.codes != ["PRUNE_MOST_RECENT_SESSION"]} == {"unproven"}
+    assert got[OLD].codes == ["PRUNE_REMOTE_UNREACHABLE"] and _kept_whole(tmp_path, before)
+
+
+def test_what_a_dead_prune_left_is_not_finished_while_the_bucket_lacks_an_object(tmp_path: Path) -> None:
+    store = archived(tmp_path, days=(OLD, "2026-11-30"))
+    (tmp_path / PRUNING).mkdir()
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)  # as a run that died right after the move left it
+    before = tree(tmp_path / PRUNING / OLD)
+    del store.objects[_key("sip-0002.jsonl.gz")]
+    got = _remote(tmp_path, store)
+    assert got[OLD].action == "unproven" and got[OLD].codes[0] == "PRUNE_REMOTE_MISSING"
+    assert tree(tmp_path / OLD) == before  # whole and receipted locally: back in the root, not one file unlinked
+
+
+def test_the_command_checks_the_bucket_by_default_and_refuses_without_its_credentials(tmp_path: Path) -> None:
+    store = archived(tmp_path / "tape")
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
+    assert s.tape_prune_remote_check and Settings.from_env({}).tape_prune_remote_check
+    before = tree(tmp_path)
+    assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 2 and tree(tmp_path) == before
+    assert _prune(s, False, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and store.heads == 0  # the listing: offline
+    assert _prune(s, True, NOW, store=store) == 0 and store.heads > 0 and not (tmp_path / "tape" / OLD).exists()
+
+
+def test_the_bucket_check_is_off_only_when_the_owner_says_0(tmp_path: Path) -> None:
+    archived(tmp_path / "tape")
+    for raw, on in (("0", False), ("1", True), ("off", True), ("", True)):
+        assert Settings.from_env({"QD_MD_TAPE_PRUNE_REMOTE_CHECK": raw}).tape_prune_remote_check is on
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7", tape_prune_remote_check=False)
+    assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and not (tmp_path / "tape" / OLD).exists()
+
+
+def test_r2_head_reads_the_size_and_the_etag() -> None:
+    from quantdesk_market_data.r2 import R2
+    from tests.helpers import KEY, SECRET
+
+    seen: list[str] = []
+
+    def answer(req: httpx.Request) -> httpx.Response:
+        seen.append(req.method)
+        if req.url.path.endswith("/gone"):
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"Content-Length": "123", "ETag": '"' + "a" * 32 + '"'})
+
+    r2 = R2("0" * 32, KEY, SECRET, client=httpx.Client(transport=httpx.MockTransport(answer)))
+    got = r2.head(BUCKET, "tape/2026-11-16/manifest.json")
+    assert (got.status, got.size, got.etag) == (200, 123, '"' + "a" * 32 + '"') and seen == ["HEAD"]
+    assert r2.head(BUCKET, "tape/2026-11-16/gone").status == 404
+
+
+# ---- an archive the tape lock refuses is not silent ----
+def test_an_archive_refused_by_the_tape_lock_pages_like_a_failed_upload_and_resolves_when_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    import time
+
+    from quantdesk_market_data import __main__ as entry
+    from tests.helpers import RecordingPages
+
+    pages = RecordingPages()
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    r = rec(tmp_path / "tape")
+    r.record("sip", [{"T": "q"}], at(OLD))
+    r.flush()
+    s, store = Settings(data_dir=tmp_path, tape_bucket=BUCKET), MemoryStore()
+    fd = os.open(tmp_path / "tape" / "tape.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert entry._archive(s, tmp_path / "x", store) == 2
+    finally:
+        os.close(fd)
+    assert [(k, p) for k, _, _, p in pages.fired] == [("md-archive-locked", 4)]  # an upload failure's priority
+    assert "tape_locked" in pages.fired[0][2].lower()
+    assert entry._archive(s, tmp_path / "x", store) == 0
+    assert "md-archive-locked" in [k for k, _, _ in pages.resolved]

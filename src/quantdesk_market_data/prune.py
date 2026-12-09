@@ -1,10 +1,11 @@
 """The tape's prune: local session folders are deleted only when the archive's receipt accounts for every byte.
 
-`python -m quantdesk_market_data prune` lists; `prune --delete` deletes. A session is removed only when ALL hold:
+`python -m quantdesk_market_data prune` lists; `prune --delete` deletes (the `tape-prune` job, 20:30 New York). A
+session is removed only when ALL hold:
 
-  1. it closed strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago. The number is the owner's: there is no
-     default, and the command refuses (exit 2, `TAPE_RETENTION_UNSET` or `TAPE_RETENTION_INVALID`) unless it is plain
-     digits, 1 to 3650, with no padding;
+  1. it closed strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago (7 when the environment sets none, in
+     `Settings`). A value that is set is refused (exit 2, `TAPE_RETENTION_INVALID`; `TAPE_RETENTION_UNSET` when none
+     reaches this module) unless it is plain digits, 1 to 3650, with no padding; it never falls back to the default;
   2. it is a real folder (never a link), it is sealed, it is not the current session, not the newest session folder
      and not the newest sealed one, the session folder after it is sealed (so the manifest chain always has the link
      the next seal needs), and no write is in flight in it (no `*.tmp`);
@@ -12,10 +13,14 @@
      file: every part and the manifest has an object entry whose key is exactly `tape/<session>/<name>`, whose `bytes`
      is the file's size now and whose `sha256` is the file's sha256 recomputed now; the manifest lists exactly those
      parts with those hashes. The calendar mark (never uploaded) must say what the receipted manifest says. A file that
-     nothing accounts for, a symlink, a folder, or one mismatch keeps the WHOLE session.
+     nothing accounts for, a symlink, a folder, or one mismatch keeps the WHOLE session;
+  4. when `run` is given a store (the command gives it one with `--delete` unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`),
+     the bucket confirms every file about to be unlinked: a HEAD per object, which must exist with the receipt's size
+     and, when the ETag is an md5, the local file's md5 (`remote_check`). Unreachable, or any other answer, keeps the
+     session. It is asked after the local checks and before the record, the move or any unlink.
 
-Scope: the command compares local files with the local receipt the archive job wrote after it uploaded and verified
-each object. It never contacts the bucket and reads no secret.
+Scope: the listing compares local files with the local receipt the archive job wrote after it uploaded and verified
+each object; it never contacts the bucket and reads no secret. Only the deleting run asks the bucket.
 
 How a session goes (`--delete` holds the tape lock for the whole run, `tapelock.py`): a record
 `receipts/<session>.pruned.json` (state `pruning`) is written; the folder is moved in one rename to
@@ -50,7 +55,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from quantdesk_market_data.archive import RECEIPTS, key_of
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
@@ -64,6 +69,7 @@ _RETENTION: Final = re.compile(r"[1-9][0-9]{0,3}")
 _SESSION: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PART: Final = re.compile(r"[a-z]+-\d{4,}\.jsonl\.gz")
 _SHA: Final = re.compile(r"[0-9a-f]{64}")
+_MD5: Final = re.compile(r"[0-9a-f]{32}")
 _DIR: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW
 
@@ -179,6 +185,26 @@ def _sha_and_size(name: str, dir_fd: int) -> tuple[str, int] | None:
                 h.update(chunk)
                 n += len(chunk)
         return h.hexdigest(), n
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _md5(name: str, dir_fd: int) -> str | None:
+    """A regular file's md5 (what R2 gives as the ETag of an object written in one PUT), read through `dir_fd`."""
+    try:
+        fd = os.open(name, _FILE, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        h = hashlib.md5(usedforsecurity=False)
+        with os.fdopen(os.dup(fd), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
     except OSError:
         return None
     finally:
@@ -309,6 +335,42 @@ def examine(folder_fd: int, session: str, receipt: dict[str, Any] | None, bucket
     return v
 
 
+# ---- the bucket's own word ----
+def remote_check(
+    store: Remote, bucket: str, session: str, folder_fd: int, names: list[str], want: dict[str, tuple[str, int]]
+) -> str | None:
+    """None when the bucket holds every file in `names` (the calendar mark is never uploaded) at its receipted key,
+    with the receipt's size and, when the ETag is an md5 (one PUT, as the archive writes), the local file's md5.
+    Otherwise the first reason, and nothing more is asked: a HEAD that raises or answers anything but 200 or 404
+    is `PRUNE_REMOTE_UNREACHABLE`; an answer without a plain size is `PRUNE_REMOTE_UNREADABLE`."""
+    for name in names:
+        if name == DEGRADED_MARK:
+            continue
+        if name not in want:
+            return "PRUNE_FILE_WITHOUT_RECEIPT"
+        try:
+            r = store.head(bucket, key_of(session, name))
+        except Exception:  # noqa: BLE001 — a network, TLS or proxy error: the bucket was not asked, so nothing is known
+            return "PRUNE_REMOTE_UNREACHABLE"
+        status, size, etag = getattr(r, "status", None), getattr(r, "size", None), getattr(r, "etag", None)
+        if status == 404:
+            return "PRUNE_REMOTE_MISSING"
+        if status != 200:
+            return "PRUNE_REMOTE_UNREACHABLE"
+        if isinstance(size, bool) or not isinstance(size, int):
+            return "PRUNE_REMOTE_UNREADABLE"
+        if size != want[name][1]:
+            return "PRUNE_REMOTE_SIZE_MISMATCH"
+        tag = (etag if isinstance(etag, str) else "").removeprefix("W/").strip('"').lower()
+        if _MD5.fullmatch(tag):
+            local = _md5(name, folder_fd)
+            if local is None:
+                return "PRUNE_UNREADABLE"
+            if local != tag:
+                return "PRUNE_REMOTE_CHECKSUM_MISMATCH"
+    return None
+
+
 # ---- the records (receipts/<session>.pruned.json), written through the receipts folder's descriptor ----
 def _write_record(receipts_fd: int, session: str, doc: dict[str, Any]) -> None:
     """Write a record atomically without following a link: the temporary name is created new (`O_EXCL`,
@@ -361,6 +423,12 @@ class Outcome:
         return [v for v in self.sessions if v.action in ("unproven", "failed")]
 
 
+class Remote(Protocol):
+    """What the prune asks of the bucket: an object's size and ETag (`r2.R2.head`)."""
+
+    def head(self, bucket: str, key: str) -> Any: ...
+
+
 class _Changed(Exception):
     """The folder holds something other than what was checked: nothing more is unlinked."""
 
@@ -376,6 +444,7 @@ class _Run:
     stamp: str
     cutoff: dt.datetime
     delete: bool
+    store: Remote | None = None  # asked before a delete (`remote_check`); None: the local proof only
     real: list[str] = field(default_factory=list)  # date-named REAL folders in the root (no link, no file)
     held: list[str] = field(default_factory=list)  # date-named real folders under pruning/
     sealed: dict[str, bool] = field(default_factory=dict)
@@ -386,6 +455,16 @@ class _Run:
 
     def record(self, session: str) -> dict[str, Any] | None:
         return _json(f"{session}{RECORD_SUFFIX}", self.receipts_fd) if self.receipts_fd is not None else None
+
+    def confirm(self, v: Verdict, folder_fd: int) -> None:
+        """Before a delete, with a store: the bucket must hold every file about to be unlinked (`remote_check`).
+        A failure is a code on `v`, so the session is kept, exactly as a failed local check keeps it."""
+        if self.store is None or not self.delete or not v.ok:
+            return
+        want = receipt_objects(self.receipt(v.session), v.session, self.bucket, Verdict(v.session))
+        why = remote_check(self.store, self.bucket, v.session, folder_fd, v.names, want)
+        if why:
+            v.keep(why)
 
     # ---- writing ----
     def write(self, v: Verdict, state: str, reason: str = "", whole: Verdict | None = None) -> None:
@@ -511,6 +590,7 @@ class _Run:
                 if session_end(session) >= self.cutoff
                 else examine(folder_fd, session, self.receipt(session), self.bucket, leftover=True)
             )
+            self.confirm(v, folder_fd)
             if not v.ok:
                 v.action = "unproven"
                 if self.delete:
@@ -565,6 +645,7 @@ class _Run:
             return Verdict(session, codes=["PRUNE_NOT_A_FOLDER"], action="unproven")
         try:
             v = examine(folder_fd, session, self.receipt(session), self.bucket, leftover=False)
+            self.confirm(v, folder_fd)
             if not v.ok:
                 v.action = "unproven"
                 return v
@@ -630,7 +711,9 @@ def _protected(real: list[str], sealed: dict[str, bool], now: dt.datetime) -> di
     return out
 
 
-def run(root: Path, bucket: str, retention: int, now: dt.datetime, *, delete: bool) -> Outcome:
+def run(
+    root: Path, bucket: str, retention: int, now: dt.datetime, *, delete: bool, store: Remote | None = None
+) -> Outcome:
     """List (or, with `delete`, remove) every session the rules allow. Raises PruneRefused when nothing may be
     decided at all: a retention out of range, no tape root, a root or a working folder that is a link or on another
     device, a holding folder that cannot be read, or (with `delete`) the tape lock held by another run. Listing takes no lock and writes nothing."""
@@ -647,13 +730,19 @@ def run(root: Path, bucket: str, retention: int, now: dt.datetime, *, delete: bo
                     stack.enter_context(tape_lock(root))
                 except TapeLocked as e:
                     raise PruneRefused(e.codes, e.detail) from None
-            return _run(root_fd, bucket, retention, now, delete, stack)
+            return _run(root_fd, bucket, retention, now, delete, stack, store)
     finally:
         os.close(root_fd)
 
 
 def _run(
-    root_fd: int, bucket: str, retention: int, now: dt.datetime, delete: bool, stack: contextlib.ExitStack
+    root_fd: int,
+    bucket: str,
+    retention: int,
+    now: dt.datetime,
+    delete: bool,
+    stack: contextlib.ExitStack,
+    store: Remote | None,
 ) -> Outcome:
     for fixed in (RECEIPTS, PRUNING):
         if _lstat(fixed, root_fd) is not None and not _is_dir(fixed, root_fd):
@@ -687,6 +776,7 @@ def _run(
         stamp=now.astimezone(dt.UTC).isoformat(timespec="seconds"),
         cutoff=now - dt.timedelta(days=retention),
         delete=delete,
+        store=store,
         real=[n for n in dated if _is_dir(n, root_fd)],
         held=held,
     )

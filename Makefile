@@ -62,8 +62,8 @@ DAY ?= $(shell date +%Y-%m-%d)
 p2-report:
 	$(PY) -m quantdesk_market_data p2-report --day $(DAY)
 
-# The tape prune's LISTING (nothing is deleted): which local sessions are past QD_MD_TAPE_RETENTION_DAYS and fully
-# covered by verified upload receipts. Run by hand; it is not in jobs.yaml, so no timer runs it.
+# The tape prune's LISTING (nothing is deleted): which local sessions are past QD_MD_TAPE_RETENTION_DAYS (default 7)
+# and fully covered by verified upload receipts. The deletion runs as the tape-prune job (jobs.yaml, 20:30 New York).
 # (on the host: docker compose -p qd-market-data run --rm job prune            the listing
 #               docker compose -p qd-market-data run --rm job prune --delete   the deletion)
 tape-prune:
