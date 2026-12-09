@@ -88,9 +88,11 @@ SIP_FRAMES: list[Any] = [
         },
     ],
 ]
-# computed on the recorder before this change (2f06c87): part names and bytes, and the manifest without `sealed_at`
-GOLDEN_PARTS = "e871670b7c50ab82554653e39ee37eaae74286f46117e980c6b5c99f2e609273"
-GOLDEN_MANIFEST = "678eb4358ebad1ae8cc2f4538aab4b14c50354f264cb24b6a96f5f40503056fd"
+# computed on the recorder before this change (2f06c87). The gzip bytes depend on the zlib build (they differ between
+# macOS and Linux), so what is pinned is platform-free: each part's name and decompressed lines, and the manifest without
+# `sealed_at` and without each part's compressed sha256 and size (those are checked against the files by `verify`).
+GOLDEN_LINES = "bb848609a2bdbf529bd0c0a694f21fac4ac1aa518ec5cd9f1a0bf96175ba35e9"
+GOLDEN_MANIFEST = "1d196fd55a5484452ab320966f0b362b97fc8fdc0d9ad5cb9f4ec5681fc1e8db"
 
 
 def replay(root: Path) -> MarketState:
@@ -110,21 +112,27 @@ def replay(root: Path) -> MarketState:
     return state
 
 
+def tape_digests(root: Path) -> tuple[str, str]:
+    """The sha256 of every part's path and decompressed bytes, and of the sealed manifest without its time and its
+    compressed hashes and sizes (which `verify` checks against the files)."""
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*.jsonl.gz")):
+        h.update(p.relative_to(root).as_posix().encode() + b"\0" + gzip.decompress(p.read_bytes()) + b"\0")
+    doc = TapeRecorder(root).seal(SESSION)
+    assert doc is not None
+    assert tape.verify(root / SESSION) == []
+    doc.pop("sealed_at")
+    doc["parts"] = [{k: v for k, v in part.items() if k not in ("sha256", "bytes")} for part in doc["parts"]]
+    return h.hexdigest(), hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
+
+
 def test_the_tape_for_a_fixed_frame_sequence_is_byte_identical_to_before(tmp_path: Path) -> None:
     replay(tmp_path)
-    h = hashlib.sha256()
-    for p in sorted(tmp_path.rglob("*.jsonl.gz")):
-        h.update(p.relative_to(tmp_path).as_posix().encode() + b"\0" + p.read_bytes())
     assert [p.name for p in sorted((tmp_path / SESSION).glob("*.jsonl.gz"))] == [
         "opra-0001.jsonl.gz",
         "sip-0001.jsonl.gz",
     ]
-    assert h.hexdigest() == GOLDEN_PARTS
-    doc = TapeRecorder(tmp_path).seal(SESSION)
-    assert doc is not None
-    doc.pop("sealed_at")
-    assert hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest() == GOLDEN_MANIFEST
-    assert tape.verify(tmp_path / SESSION) == []
+    assert tape_digests(tmp_path) == (GOLDEN_LINES, GOLDEN_MANIFEST)
     lines = gzip.decompress((tmp_path / SESSION / "opra-0001.jsonl.gz").read_bytes()).decode().splitlines()
     assert [json.loads(x)["ev"]["T"] for x in lines] == ["gap", "q", "t", "q", "x", "q", "q", "gap"]  # in order, all
 
