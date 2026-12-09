@@ -83,6 +83,23 @@ TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour"
 ADJUSTMENTS: Final = ("raw", "split", "asof")
 
 
+CALENDAR_REFRESH_S: Final = 86_400.0  # after a good fetch
+CALENDAR_RETRY_S: Final = 60.0  # after the first failed fetch
+CALENDAR_RETRY_MAX_S: Final = 300.0
+
+
+def calendar_wait(failures: int) -> float:
+    """Seconds until the next calendar fetch, given how many fetches in a row have failed.
+
+    After a success: a day. After a failure: 60 s, then doubling (120, 240) to a cap of 300 s, so a source that comes
+    back is read within a minute at first and within five at worst, and a source that stays down is asked at most 12
+    times an hour. The fetch goes to the calendar source on its own client, never to the data host, so it takes no
+    token from the REST budget."""
+    if failures < 1:
+        return CALENDAR_REFRESH_S
+    return float(min(CALENDAR_RETRY_MAX_S, CALENDAR_RETRY_S * 2 ** min(failures - 1, 8)))
+
+
 def _iso(t: dt.datetime | None) -> str | None:
     return t.astimezone(dt.UTC).isoformat() if t is not None else None
 
@@ -231,13 +248,17 @@ class Service:
                 self._failed("entitlement", e)
 
     async def _calendar_loop(self) -> None:
+        """Refresh the calendar daily; after a failed fetch, retry on `calendar_wait`'s short cadence. No data is
+        served without a calendar (`require_serving`), so the retry is what brings the service back."""
+        failures = 0
         while True:
             ok = False
             try:
                 ok = await self.calendar.refresh()
             except Exception as e:  # noqa: BLE001
                 self._failed("calendar", e)
-            await asyncio.sleep(86_400.0 if ok else 3_600.0)
+            failures = 0 if ok else failures + 1
+            await asyncio.sleep(calendar_wait(failures))
 
     async def _tape_loop(self) -> None:
         while True:
