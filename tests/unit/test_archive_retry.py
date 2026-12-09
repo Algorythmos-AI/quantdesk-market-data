@@ -458,7 +458,185 @@ def test_sessions_not_attempted_by_the_deadline_are_listed_on_one_line(
     session(tape, "2026-11-30")
     import quantdesk_market_data.__main__ as entry
 
-    monkeypatch.setattr(entry, "ARCHIVE_DEADLINE_S", -1.0)
+    monkeypatch.setattr(entry, "archive_deadline_s", lambda env: -1.0)
     assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", Flaky()) == 1
     got = [x for x in lines if x["event"] == "archive_problem"]
     assert got == [{**got[0], "code": "deadline", "not_attempted": "2026-11-27,2026-11-30"}] and len(got) == 1
+
+
+# ---- review fixes: a same-size object with other bytes, a PUT's wrong ETag, the manifest last ----
+def _same_size_other_bytes(body: bytes) -> bytes:
+    return bytes([body[0] ^ 0xFF]) + body[1:]
+
+
+def test_a_same_size_object_with_other_bytes_on_the_first_part_is_a_mismatch_by_head(tmp_path: Path) -> None:
+    folder, store = session(tmp_path), Flaky()
+    k = keys(folder)[0]
+    other = _same_size_other_bytes((folder / files_of(folder)[0]).read_bytes())
+    store.objects[(BUCKET, k)] = other
+    out = go(folder, store)
+    assert not out["verified"] and out["code"] == "etag_mismatch" and out["index"] == 1
+    assert store.objects[(BUCKET, k)] == other and ("PUT", k) not in store.calls and store.gets == 0
+    assert not receipt_path(tmp_path, folder.name).exists()
+
+
+def test_a_same_size_object_with_other_bytes_after_the_gap_is_a_mismatch_by_the_412(tmp_path: Path) -> None:
+    folder, store = session(tmp_path, parts=3), Flaky()
+    ks = keys(folder)
+    other = _same_size_other_bytes((folder / files_of(folder)[2]).read_bytes())
+    store.objects[(BUCKET, ks[2])] = other  # the first two are missing, so the PUT is tried first and answers 412
+    out = go(folder, store)
+    assert not out["verified"] and out["code"] == "etag_mismatch" and out["index"] == 3
+    assert ("PUT", ks[2]) in store.calls and store.objects[(BUCKET, ks[2])] == other and store.gets == 0
+    assert not receipt_path(tmp_path, folder.name).exists()
+
+
+def test_a_put_answering_200_with_the_md5_of_other_bytes_fails_and_writes_no_receipt(tmp_path: Path) -> None:
+    folder, store = session(tmp_path), Flaky()
+    k = keys(folder)[1]
+    store.script[("PUT", k)] = [Reply(200, b"", '"' + "0" * 32 + '"')]
+    out = go(folder, store)
+    assert not out["verified"] and out["code"] == "etag_mismatch" and out["index"] == 2
+    assert not receipt_path(tmp_path, folder.name).exists()
+
+
+@pytest.mark.parametrize("step", [503, 403, "transport", "wrong-etag"])
+def test_no_receipt_when_the_manifest_the_last_object_is_not_confirmed(tmp_path: Path, step: Any) -> None:
+    folder, store = session(tmp_path), Flaky()
+    k = keys(folder)[-1]
+    assert k.endswith(MANIFEST)
+    if step == "transport":
+        store.script[("PUT", k)] = [httpx.ConnectError("x")] * TRIES
+    elif step == "wrong-etag":
+        store.script[("PUT", k)] = [Reply(200, b"", '"' + "0" * 32 + '"')]
+    else:
+        store.script[("PUT", k)] = [step] * TRIES
+    out = go(folder, store)
+    assert not out["verified"] and out["index"] == len(keys(folder)) and out["parts_uploaded"] == len(keys(folder)) - 1
+    assert not receipt_path(tmp_path, folder.name).exists() and not receipt_ok(folder, BUCKET)
+    assert "manifest_sha256" not in out
+
+
+# ---- review fixes: the deadline follows the unit's time limit ----
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        (None, 1200.0),  # absent: the 1800 s unit this job ran under before
+        ("", 1200.0),
+        ("abc", 1200.0),
+        ("-7200", 1200.0),
+        ("7200.0", 1200.0),
+        ("0600", 1200.0),
+        ("600", 1200.0),  # nothing would be left after the margin
+        ("1800", 1200.0),  # an unit not yet raised: 1800 - 600
+        ("3600", 3000.0),
+        ("7200", 6600.0),
+        ("43200", 6600.0),  # never more than the budget this job is written for
+    ],
+)
+def test_the_deadline_is_the_units_limit_less_600_s_capped_and_1200_s_without_one(raw: str | None, want: float) -> None:
+    from quantdesk_market_data.__main__ import archive_deadline_s
+
+    env = {} if raw is None else {"QD_JOB_TIMEOUT_S": raw}
+    assert archive_deadline_s(env) == want
+
+
+def test_the_job_reads_its_deadline_from_the_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import quantdesk_market_data.__main__ as entry
+
+    seen: list[float] = []
+    real = archive.upload_all
+
+    def spy(root: Path, store: Any, bucket: str, deadline: float | None = None, **kw: Any) -> Any:
+        assert deadline is not None
+        seen.append(deadline - time.monotonic())
+        return real(root, store, bucket, deadline, **kw)
+
+    monkeypatch.setattr(entry, "upload_all", spy)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    session(tmp_path / "tape")
+    for raw, want in (("3600", 3000.0), (None, 1200.0)):
+        if raw is None:
+            monkeypatch.delenv("QD_JOB_TIMEOUT_S", raising=False)
+        else:
+            monkeypatch.setenv("QD_JOB_TIMEOUT_S", raw)
+        seen.clear()
+        _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", Flaky())
+        assert len(seen) == 1 and want - 5 < seen[0] <= want
+
+
+# ---- review fixes: the deadline alone pages only when a session has waited a second night ----
+def _paged(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    import quantdesk_market_data.__main__ as entry
+    from quantdesk_market_data import pages
+
+    got: list[tuple[str, str]] = []
+
+    def page(p: Any, key: str, code: str, *a: Any, **k: Any) -> None:
+        got.append(("page", code))
+        pages.page(p, key, code, *a, **k)
+
+    def recovered(p: Any, key: str, code: str) -> None:
+        got.append(("recovered", code))
+        pages.recovered(p, key, code)
+
+    monkeypatch.setattr(entry, "page", page)
+    monkeypatch.setattr(entry, "recovered", recovered)
+    return got
+
+
+def test_only_the_newest_session_left_by_the_deadline_is_logged_not_paged(
+    tmp_path: Path, lines: Lines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.__main__ as entry
+
+    tape = tmp_path / "tape"
+    session(tape, "2026-11-27")
+    session(tape, "2026-11-30")
+    store = Flaky()
+    monkeypatch.setattr(entry, "archive_deadline_s", lambda env: 3600.0)
+    # the first session goes up; then time is up before the newest one is started
+    real = archive.upload_all
+
+    def first_only(root: Path, s: Any, bucket: str, deadline: float | None = None, **kw: Any) -> Any:
+        return real(
+            root,
+            s,
+            bucket,
+            deadline,
+            clock=lambda: 0.0 if s.puts < len(files_of(tape / "2026-11-27")) else 10**12,
+            **kw,
+        )
+
+    monkeypatch.setattr(entry, "upload_all", first_only)
+    got = _paged(monkeypatch)
+    assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", store) == 1
+    assert ("page", "ARCHIVE_UPLOAD_FAILED") not in got
+    problem = [x for x in lines if x["event"] == "archive_problem"]
+    assert problem and problem[-1]["not_attempted"] == "2026-11-30"
+
+
+def test_a_session_left_by_the_deadline_a_second_night_pages(
+    tmp_path: Path, lines: Lines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quantdesk_market_data.__main__ as entry
+
+    tape = tmp_path / "tape"
+    session(tape, "2026-11-27")
+    session(tape, "2026-11-30")  # 2026-11-27 is not the newest: it was there for an earlier night's run
+    monkeypatch.setattr(entry, "archive_deadline_s", lambda env: -1.0)
+    got = _paged(monkeypatch)
+    assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", Flaky()) == 1
+    assert ("page", "ARCHIVE_UPLOAD_FAILED") in got
+
+
+def test_a_real_failure_beside_a_deadline_still_pages(
+    tmp_path: Path, lines: Lines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tape = tmp_path / "tape"
+    a = session(tape, "2026-11-30")
+    store = Flaky()
+    store.script[("PUT", keys(a)[0])] = [403]
+    got = _paged(monkeypatch)
+    assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", store) == 1
+    assert ("page", "ARCHIVE_UPLOAD_FAILED") in got

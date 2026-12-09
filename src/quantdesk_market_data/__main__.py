@@ -19,13 +19,14 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 from quantdesk_core.alerts import Alerts, Pager
@@ -34,7 +35,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_core.sanitise import day as page_day
 
 from quantdesk_market_data import logs, pings
-from quantdesk_market_data.archive import bucket_of, upload_all
+from quantdesk_market_data.archive import bucket_of, sealed, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
@@ -123,10 +124,24 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         return _archive_locked(settings, secrets_dir, store)
 
 
-# The archive stops starting work this long after it began, 600 s inside the unit's time limit (jobs.yaml
-# `tape-archive`, timeout_s 7200, RuntimeMaxSec), so it ends cleanly; test_config pins the relation. That leaves room
-# for two ~5 GiB sessions (about 17 minutes each, sent one object at a time). A session cut short is resumed next run.
-ARCHIVE_DEADLINE_S: float = 7200 - 600
+# The archive stops starting work 600 s inside the unit's time limit, so that it ends cleanly. The unit passes that
+# limit in as QD_JOB_TIMEOUT_S (jobs.yaml `tape-archive` timeout_s, rendered as RuntimeMaxSec). ARCHIVE_DEADLINE_S is
+# the most this job is written for (timeout_s 7200 less the margin; test_config pins the relation): room for two
+# ~5 GiB sessions at about 17 minutes each. Without a readable limit the job assumes the 1800 s unit it ran under
+# before, whichever of the market-data image and the infra units is deployed first. A session cut short is resumed.
+ARCHIVE_DEADLINE_S: Final = 7200.0 - 600.0
+ARCHIVE_MARGIN_S: Final = 600
+ARCHIVE_DEADLINE_UNSET_S: Final = 1800.0 - 600.0
+_TIMEOUT_S: Final = re.compile(r"[1-9][0-9]{0,5}")
+
+
+def archive_deadline_s(env: Mapping[str, str]) -> float:
+    """Seconds from the start of the run to the archive's deadline: min(ARCHIVE_DEADLINE_S, QD_JOB_TIMEOUT_S - 600),
+    or 1200 when the limit is absent, not plain digits, or leaves nothing after the margin."""
+    raw = env.get("QD_JOB_TIMEOUT_S", "")
+    if not _TIMEOUT_S.fullmatch(raw) or int(raw) <= ARCHIVE_MARGIN_S:
+        return ARCHIVE_DEADLINE_UNSET_S
+    return min(ARCHIVE_DEADLINE_S, float(int(raw) - ARCHIVE_MARGIN_S))
 
 
 def _archive_problem_lines(log: logging.Logger, results: list[dict[str, Any]]) -> None:
@@ -152,10 +167,18 @@ def _archive_problem_lines(log: logging.Logger, results: list[dict[str, Any]]) -
         log.error("archive_problem", extra={"code": "deadline", "not_attempted": ",".join(left)})
 
 
+def _archive_pages(bad: list[dict[str, Any]], root: Path) -> bool:
+    """Whether a run's failures page. Any failure but the deadline does. A session the deadline left (not attempted,
+    or cut short) pages only when it is not the newest sealed session: then it was already due at an earlier
+    night's run, so this is its second night at least (sessions go oldest first). The newest one alone is logged."""
+    newest = max((f.name for f in sealed(root)), default="")
+    return any(r.get("code") != "deadline" or r["session"] != newest for r in bad)
+
+
 def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
     import os
 
-    deadline = time.monotonic() + ARCHIVE_DEADLINE_S  # from the start: sealing hashes too
+    deadline = time.monotonic() + archive_deadline_s(os.environ)  # from the start: sealing hashes too
     log = logs.setup()
     pages = _pager(settings, secrets_dir)
     recovered(pages, "md-archive-locked", "ARCHIVE_LOCKED")  # this run went ahead: an earlier refusal is over
@@ -184,8 +207,10 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
             "not_attempted": len(left),
         },
     )
-    if bad:
+    if _archive_pages(bad, settings.tape_root):
         page(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED", 4)
+    elif bad:  # only the newest session waits for the next run: no page, and no recovery either
+        log.info("archive deferred", extra={"code": "deadline", "sessions": ",".join(r["session"] for r in bad)})
     else:
         recovered(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED")
     time.sleep(2 if pages is not None else 0)
