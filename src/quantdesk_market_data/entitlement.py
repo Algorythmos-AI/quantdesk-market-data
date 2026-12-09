@@ -1,8 +1,9 @@
 """The entitlement gate: SIP and OPRA must each answer 200, or the service pages and refuses to serve.
 
 The probes are REST only (`feed=sip`, `feed=opra`): a stream probe would open a second connection and cost the
-running service a 406. A 401/403 seen anywhere on the data host marks the entitlement lost at once (`lost()`); the
-gate stays closed until a later probe answers 200 for both.
+running service a 406. A 403 on any data-host route that carries quote, bar or snapshot data (every route but the
+two in `rest.NON_GATING_ROUTES`) marks the entitlement lost at once (`lost()`); the gate stays closed until a later
+probe answers 200 for both. A 403 on the news or corporate-actions route does not reach the gate.
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ class EntitlementGate:
         )
 
     def lost(self) -> None:
-        """A 403 on the data host: the entitlement cannot be trusted until a probe answers 200 again."""
+        """A 403 on a gating data-host route: the entitlement cannot be trusted until a probe answers 200 again."""
         self._lost = True
 
     async def _one(self, feed: str, call: Callable[[], Any]) -> ProbeResult:

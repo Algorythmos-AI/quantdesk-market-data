@@ -13,8 +13,13 @@ is published on the host). No authentication: reachability is the control. Every
    exit into `unknown` or `halted` (plan section 4: nothing exits into a halt; on resumption, collared limits).
 3. **A 503 means serve nothing.** (`PAGE_LOST` is one reason: a priority-5 page was lost, so the owner cannot be told; the gate stays closed for 10 minutes after the last loss and reopens only if the probes answer 200.) The service refuses every data route (`/quote`, `/option/quote`, `/bars`, `/snapshots`, `/option/chain`,
    `/halt`, `/news`, `/corporate_actions`, `/assets`, `/option/contracts`, `/calendar`) until SIP and OPRA have both
-   answered 200 (`/entitlement`) and a validated broker calendar is loaded (see "calendar: degraded" below). Entitlement lost (a 403 anywhere,
-   a stream 409) closes it again at once. Execution disarms on lost entitlement.
+   answered 200 (`/entitlement`) and a validated broker calendar is loaded (see "calendar: degraded" below). Entitlement lost (a 403 on any
+   data-host route except the news and corporate-actions routes, or a stream 409) closes it again at once. A 403 on the
+   news or corporate-actions route makes only that route answer `503 DATA_ROUTE_FORBIDDEN_403`; quote, bar and
+   snapshot routes go on being served. For 5 minutes after such a 403 the route answers the same 503 without asking
+   the data host (no budget token, no further log line); then it is asked again. The owner gets one priority-2 page
+   per route class per New York day (resolved by the next 200 on that route), and `/health` carries a `degraded`
+   check `route_news` or `route_corporate_actions` until that 200. Execution disarms on lost entitlement.
 4. **Quality codes are reasons, not warnings.** Any code in `quality.codes` means "not fit to trade on".
 5. **`age_s` is computed by the service at `served_at`**, from the exchange timestamp. Stocks are fit up to 2.0 s,
    options up to 5.0 s; a quote stamped more than 2 s ahead of the host clock is `QUOTE_FUTURE` (#725), never fresh.
@@ -30,7 +35,7 @@ is published on the host). No authentication: reachability is the control. Every
 |---|---|---|
 | 400 | an input that is not a symbol, OCC symbol, date, timeframe or adjustment | `BAD_REQUEST` |
 | 404 | the feed holds no quote for the contract; an unknown route | `QUOTE_NOT_FOUND` |
-| 503 | serve nothing | `ENTITLEMENT_NOT_VERIFIED`, `REST_429` (with `Retry-After`), `BUDGET_EXHAUSTED`, `DATA_AUTH_401`, `DATA_FORBIDDEN_403`, `UPSTREAM_<status>`, `UPSTREAM_TRANSPORT`, `UPSTREAM_SHAPE`, `CALENDAR_UNAVAILABLE`, `CALENDAR_NOT_COVERED`, `CALENDAR_RANGE`, `FEED_PAUSED`, `FEED_NOT_NAMED` |
+| 503 | serve nothing | `ENTITLEMENT_NOT_VERIFIED`, `REST_429` (with `Retry-After`), `BUDGET_EXHAUSTED`, `DATA_AUTH_401`, `DATA_FORBIDDEN_403`, `DATA_ROUTE_FORBIDDEN_403` (`/news` and `/corporate_actions` only), `UPSTREAM_<status>`, `UPSTREAM_TRANSPORT`, `UPSTREAM_SHAPE`, `CALENDAR_UNAVAILABLE`, `CALENDAR_NOT_COVERED`, `CALENDAR_RANGE`, `FEED_PAUSED`, `FEED_NOT_NAMED` |
 
 ## `GET /quote/{symbol}`
 
@@ -209,7 +214,8 @@ Answered even when the gate is closed.
 ```
 
 `status` is the HTTP status of the probe (`feed=sip` latest-quote request; `feed=opra` option-chain request), or null
-with a `code` when no status came back. `ok` is true only when both are 200 and nothing since has been refused with a 403.
+with a `code` when no status came back. `ok` is true only when both are 200 and no quote, bar, snapshot or
+metadata request since has been refused with a 403 (a 403 on the news or corporate-actions route does not count).
 
 ## `GET /budget`
 
@@ -218,18 +224,25 @@ with a `code` when no status came back. `ok` is true only when both are 200 and 
   "rate_per_min": 1000, "default_per_min": 1000, "burst": 100, "tokens": 100, "used_last_min": 3,
   "halvings": 0, "cooldown_s": 0.0,
   "last_rate_headers": {"x-ratelimit-limit": "10000", "x-ratelimit-remaining": "9990", "x-ratelimit-reset": "1764514800"},
-  "requests_sent": 12
+  "requests_sent": 12,
+  "forbidden_by_route": {}
 }
 ```
 
 `rate_per_min` is halved by any 429 and never raised automatically; `halvings` counts them. A halved budget pages the
-owner.
+owner. `forbidden_by_route` counts the 403 answers of the data host on the routes that do not close the
+entitlement gate, by route class (`news`, `corporate_actions`), since the service started. A 503 answered from the
+5-minute cache is not a data-host answer and is not counted.
 
 ## `GET /health`
 
 The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
 `degraded`, `503` for `down`. Checks: `entitlement`, `stream_sip`, `stream_opra`, `halts`, `budget`, `calendar`,
-`tape`, each `ok`, `degraded` or `down` with a reason code or null.
+`tape`, each `ok`, `degraded` or `down` with a reason code or null. From a 403 on the news or the
+corporate-actions route until the next 200 on that same route, a check `route_news` or `route_corporate_actions` is
+added after the others: `degraded`, code `DATA_ROUTE_FORBIDDEN_403`. It stays through any other answer (a 429, a
+5xx, the end of the 5-minute cache) and while nobody asks the route; only a 200 removes it. It is never `down`, so
+it cannot make the service `down`.
 
 Two response headers carry the event-loop lag since the service started (`looplag.LoopLag`: a task that sleeps one
 second and records how late it woke): `x-qd-loop-lag-max-ms` and `x-qd-loop-lag-p99-ms`. The body is the contract and

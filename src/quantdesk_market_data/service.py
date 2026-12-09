@@ -722,6 +722,7 @@ class Service:
         s = self.budget.snapshot()
         s["last_rate_headers"] = dict(self.rest.last_rate_headers)
         s["requests_sent"] = self.rest.requests_sent
+        s["forbidden_by_route"] = dict(self.rest.forbidden_by_route)
         return s
 
     # ---- health (contract: health.schema.json) ----
@@ -769,6 +770,10 @@ class Service:
             if dropped
             else None,
         )
+        # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
+        # the desk can do without is degraded, never down, from its 403 until its next 200.
+        for cls in sorted(self.rest.routes_forbidden):
+            add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         rank = {"ok": 0, "degraded": 1, "down": 2}
         # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and
         # reports. Any other check that is down makes the service down.

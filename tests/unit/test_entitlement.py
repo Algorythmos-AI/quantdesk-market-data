@@ -107,7 +107,7 @@ async def test_nothing_is_served_before_the_first_probe(tmp_path: Path) -> None:
     assert mock.requests == []  # a refused request reaches nobody
 
 
-async def test_a_403_on_any_data_request_closes_the_gate_at_once(tmp_path: Path) -> None:
+async def test_a_403_on_a_quote_request_closes_the_gate_at_once(tmp_path: Path) -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         return data_handler()(r) if "SPY" in r.url.path else httpx.Response(403)
 
