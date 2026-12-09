@@ -6,6 +6,11 @@ Every part is uploaded, the manifest last, so a bucket holding a manifest holds 
 in `<tape root>/receipts/<session>.json`. This module deletes nothing, on disk or in the bucket. Local session folders
 are deleted only by `prune.py` (the `prune --delete` command), and only against these receipts; nothing in this
 repository ever deletes from the bucket.
+
+Each call to the bucket is tried up to `TRIES` times on a 429, a 5xx or a transport error, with backoff and jitter
+(or the bucket's Retry-After, capped), never past the run's deadline; any other answer is final. A session an
+earlier run left part way is resumed: an object the bucket already holds with the local md5 (its single-PUT ETag)
+and size is not sent again, and one it holds with other bytes fails the session and is never overwritten.
 """
 
 from __future__ import annotations
@@ -13,16 +18,27 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import random
+import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
+
+import httpx
 
 from quantdesk_market_data.tape import MANIFEST, atomic_write, sha256_file, verify
 
 RECEIPTS: Final = "receipts"
 MAX_PART_BYTES: Final = 64 * 1024 * 1024
 BUCKET_PREFIX: Final = "qd-"
+TRIES: Final = 4  # tries per call to the bucket for a 429, a 5xx or a transport error; any other answer is final
+BACKOFF_BASE_S: Final = 2.0  # before try n+1: min(max, base * 2**(n-1)), times a jitter in [0.5, 1)
+BACKOFF_MAX_S: Final = 30.0
+RETRY_AFTER_MAX_S: Final = 60.0  # the bucket's Retry-After is honoured up to this
+_MD5: Final = re.compile(r"[0-9a-f]{32}")
+_TRANSPORT: Final = (httpx.TransportError, OSError)
 
 
 class Reply(Protocol):
@@ -33,6 +49,8 @@ class Reply(Protocol):
 
 class Store(Protocol):
     def get(self, bucket: str, key: str) -> Reply: ...
+
+    def head(self, bucket: str, key: str) -> Reply: ...
 
     def put(
         self,
@@ -62,7 +80,7 @@ def bucket_of(env: Mapping[str, str]) -> str:
 
 
 def put_once(store: Store, bucket: str, key: str, body: bytes) -> str | None:
-    """None when the object now holds exactly `body`; otherwise why not."""
+    """None when the object now holds exactly `body`; otherwise why not. One try each, no retry (`upload` does not use it)."""
     r = store.put(bucket, key, body, if_none_match="*")
     if r.status in (200, 201):
         etag = (r.etag or "").strip('"')
@@ -80,6 +98,122 @@ def put_once(store: Store, bucket: str, key: str, body: bytes) -> str | None:
             return f"{key} exists but read back status {g.status} (retried next run)"
         return None if _sha(g.body) == _sha(body) else f"{key} exists with other bytes"
     return f"status {r.status} on {key}"
+
+
+class Failed(Exception):
+    """One object could not be confirmed. `code` is what the log line carries."""
+
+    def __init__(self, code: str, detail: str, exc: str = "", retry_after: float | None = None) -> None:
+        super().__init__(detail)
+        self.code, self.detail, self.exc, self.retry_after = code, detail, exc, retry_after
+
+
+class _Deadline(Exception):
+    pass
+
+
+def _md5_of(etag: str | None) -> str | None:
+    """The md5 a single-PUT ETag holds (quotes and a `W/` mark removed); None for a multipart ETag (`<hex>-<n>`) or
+    none at all."""
+    e = (etag or "").removeprefix("W/").strip('"').lower()
+    return e if _MD5.fullmatch(e) else None
+
+
+def _status_code(status: int) -> str:
+    if status == 429:
+        return "status_429"
+    return "status_5xx" if 500 <= status <= 599 else "status_4xx"
+
+
+@dataclass
+class _Retry:
+    """Bounded tries for one call to the bucket: a 429, a 5xx or a transport error is tried again, after a backoff
+    with jitter (or the bucket's Retry-After, capped), never past the deadline. Any other answer is returned."""
+
+    sleep: Callable[[float], None]
+    clock: Callable[[], float]
+    rand: Callable[[], float]
+    deadline: float | None
+
+    def call(self, fn: Callable[[], Reply], what: str) -> Reply:
+        last = Failed("transport", f"no try on {what}")
+        for attempt in range(TRIES):
+            if attempt:
+                self._wait(attempt, last)
+            try:
+                r = fn()
+            except _TRANSPORT as e:
+                last = Failed("transport", f"{e.__class__.__name__} on {what}", exc=e.__class__.__name__)
+                continue
+            if r.status == 429 or 500 <= r.status <= 599:
+                after = getattr(r, "retry_after", None)
+                last = Failed(
+                    _status_code(r.status),
+                    f"status {r.status} on {what}",
+                    retry_after=float(after) if isinstance(after, int | float) else None,
+                )
+                continue
+            return r
+        raise last
+
+    def _wait(self, attempt: int, last: Failed) -> None:
+        backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (attempt - 1)) * (0.5 + self.rand() / 2)
+        after = last.retry_after
+        pause = min(after, RETRY_AFTER_MAX_S) if after is not None and after >= 0 else backoff
+        if self.deadline is not None and self.clock() + pause > self.deadline:
+            raise _Deadline  # no try that would start past the deadline
+        self.sleep(pause)
+
+
+def _same_bytes(store: Store, bucket: str, key: str, body: bytes, md5: str, retry: _Retry) -> bool | None:
+    """Whether the bucket holds exactly `body` at `key`: True, False, or None when there is no object. A HEAD whose
+    ETag is an md5 and whose size is given decides; otherwise the object is read back and compared."""
+    h = retry.call(lambda: store.head(bucket, key), key)
+    if h.status == 404:
+        return None
+    if h.status != 200:
+        raise Failed(_status_code(h.status), f"HEAD status {h.status} on {key}")
+    tag, size = _md5_of(h.etag), getattr(h, "size", None)
+    if isinstance(size, int) and size != len(body):
+        return False
+    if tag is not None and tag != md5:
+        return False
+    if tag is not None and isinstance(size, int):
+        return True
+    g = retry.call(lambda: store.get(bucket, key), key)  # no md5 ETag or no size: the bytes themselves
+    if g.status != 200:
+        raise Failed(_status_code(g.status), f"GET status {g.status} on {key}")
+    return _sha(g.body) == _sha(body)
+
+
+def _confirm(store: Store, bucket: str, key: str, body: bytes, retry: _Retry, ask_first: bool) -> bool:
+    """Make sure the bucket holds `body` at `key`, write-once. True when it was sent now, False when it was already
+    there. `ask_first`: HEAD before the PUT (a resumed session); a session whose objects are known not to be there
+    yet goes straight to the conditional PUT, whose 412 is then proved the same way."""
+    md5 = hashlib.md5(body, usedforsecurity=False).hexdigest()
+    if ask_first:
+        same = _same_bytes(store, bucket, key, body, md5, retry)
+        if same is True:
+            return False
+        if same is False:
+            raise Failed("etag_mismatch", f"{key} exists with other bytes")
+    r = retry.call(lambda: store.put(bucket, key, body, if_none_match="*"), key)
+    if r.status in (200, 201):
+        tag = _md5_of(r.etag)
+        if tag is not None:
+            if tag != md5:
+                raise Failed("etag_mismatch", f"etag mismatch on {key}")
+            return True
+        g = retry.call(lambda: store.get(bucket, key), key)
+        if g.status == 200 and _sha(g.body) == _sha(body):
+            return True
+        raise Failed("verify", f"{key} unreadable after upload")
+    if r.status == 412:  # there already: an earlier run, or this run's try whose answer was lost
+        same = _same_bytes(store, bucket, key, body, md5, retry)
+        if same is True:
+            return False
+        raise Failed("etag_mismatch" if same is False else "verify", f"{key} exists with other bytes")
+    raise Failed(_status_code(r.status), f"status {r.status} on {key}")
 
 
 def sealed(root: Path) -> list[Path]:
@@ -114,27 +248,68 @@ def files_of(folder: Path) -> list[str]:
     return [*sorted(p.name for p in folder.glob("*.jsonl.gz")), MANIFEST]
 
 
-def upload(folder: Path, store: Store, bucket: str, deadline: float | None = None) -> dict[str, Any]:
-    """Upload one sealed session; write a receipt only when every object is in place."""
-    out: dict[str, Any] = {"session": folder.name, "objects": [], "problems": []}
+def upload(
+    folder: Path,
+    store: Store,
+    bucket: str,
+    deadline: float | None = None,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    rand: Callable[[], float] = random.random,
+) -> dict[str, Any]:
+    """Upload one sealed session; write a receipt only when every object is in place, the manifest last.
+
+    Resumable: while the bucket holds the session's first objects (an earlier run stopped part way), each object is
+    asked for by HEAD and an equal one is not sent again. A different one is a mismatch: never overwritten. A failed
+    result carries `code` (`status_429`, `status_5xx`, `status_4xx`, `transport`, `etag_mismatch`, `too_big`,
+    `verify`, `deadline`), `index` (1-based, of the object that stopped it) and the part counts."""
+    names = files_of(folder)
+    out: dict[str, Any] = {
+        "session": folder.name,
+        "objects": [],
+        "problems": [],
+        "parts_uploaded": 0,
+        "parts_present": 0,
+        "parts_total": len(names),
+    }
+    if deadline is not None and clock() > deadline:  # before the session is hashed (every part is read)
+        return {**out, "verified": False, "problems": ["deadline"], "code": "deadline", "index": 0}
     problems = verify(folder)
     if problems:
-        return {**out, "verified": False, "problems": problems}
-    names = files_of(folder)
-    for name in names:
-        if deadline is not None and time.monotonic() > deadline:
+        return {**out, "verified": False, "problems": problems, "code": "verify", "index": 0}
+    retry = _Retry(sleep or time.sleep, clock, rand, deadline)
+    ask_first = True  # until the first object the bucket lacks: objects go up in order, so the rest are not there
+    for i, name in enumerate(names, 1):
+        if deadline is not None and clock() > deadline:
+            out.update(code="deadline", index=i)
             out["problems"].append("deadline")
             break
         path = folder / name
         if path.stat().st_size > MAX_PART_BYTES:
+            out.update(code="too_big", index=i)
             out["problems"].append(f"{name} too large")
             break
         body = path.read_bytes()
-        why = put_once(store, bucket, key_of(folder.name, name), body)
-        if why:
-            out["problems"].append(why)
+        key = key_of(folder.name, name)
+        try:
+            sent = _confirm(store, bucket, key, body, retry, ask_first)
+        except _Deadline:
+            out.update(code="deadline", index=i)
+            out["problems"].append("deadline")
             break
-        out["objects"].append({"key": key_of(folder.name, name), "sha256": _sha(body), "bytes": len(body)})
+        except Failed as e:
+            out.update(code=e.code, index=i)
+            if e.exc:
+                out["exc"] = e.exc
+            out["problems"].append(e.detail)
+            break
+        if sent:
+            out["parts_uploaded"] += 1
+            ask_first = False
+        else:
+            out["parts_present"] += 1
+        out["objects"].append({"key": key, "sha256": _sha(body), "bytes": len(body)})
     out["verified"] = not out["problems"] and len(out["objects"]) == len(names)
     if out["verified"]:
         out.update(
@@ -142,17 +317,29 @@ def upload(folder: Path, store: Store, bucket: str, deadline: float | None = Non
             bucket=bucket,
             uploaded_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         )
+        receipt = {k: v for k, v in out.items() if not k.startswith("parts_")}
         rp = receipt_path(folder.parent, folder.name)
         rp.parent.mkdir(exist_ok=True)
-        atomic_write(rp, (json.dumps(out, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        atomic_write(rp, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return out
 
 
-def upload_all(root: Path, store: Store, bucket: str, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Every sealed session without a receipt for this bucket. One bad session never stops the others, and a
-    session whose folder vanished after it was listed is reported `skipped`, not failed."""
-    out = []
-    for f in sealed(root):
+def upload_all(
+    root: Path,
+    store: Store,
+    bucket: str,
+    deadline: float | None = None,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    rand: Callable[[], float] = random.random,
+) -> list[dict[str, Any]]:
+    """Every sealed session without a receipt for this bucket, oldest first, so a backlog drains in order. One bad
+    session never stops the others, and a session whose folder vanished after it was listed is reported `skipped`,
+    not failed. Once the deadline has passed, each session left is reported `attempted: False`, code `deadline`, and
+    is neither hashed nor sent: the next run resumes it."""
+    out: list[dict[str, Any]] = []
+    for f in sealed(root):  # sorted by name, and the names are ISO dates: the oldest first
         try:  # a session listed a moment ago may be gone (removed from local disk since): skip it, go on
             if not (f / MANIFEST).exists():
                 raise FileNotFoundError
@@ -161,8 +348,21 @@ def upload_all(root: Path, store: Store, bucket: str, deadline: float | None = N
         except (FileNotFoundError, NotADirectoryError):  # any other error is not a vanished folder: it is raised
             out.append({"session": f.name, "verified": False, "skipped": True, "problems": ["session folder gone"]})
             continue
+        if deadline is not None and clock() > deadline:
+            out.append(
+                {"session": f.name, "verified": False, "attempted": False, "code": "deadline", "problems": ["deadline"]}
+            )
+            continue
         try:
-            out.append(upload(f, store, bucket, deadline))
+            out.append(upload(f, store, bucket, deadline, sleep=sleep, clock=clock, rand=rand))
         except Exception as e:  # noqa: BLE001 — a network or disk error on one session: the next run retries
-            out.append({"session": f.name, "verified": False, "problems": [f"error {e.__class__.__name__}"]})
+            out.append(
+                {
+                    "session": f.name,
+                    "verified": False,
+                    "code": "error",
+                    "exc": e.__class__.__name__,
+                    "problems": [f"error {e.__class__.__name__}"],
+                }
+            )
     return out
