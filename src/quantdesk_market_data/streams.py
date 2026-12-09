@@ -94,7 +94,11 @@ def _plain(v: Any) -> Any:
 
 
 _SCALARS: Final = frozenset({str, int, float, bool, type(None)})
-_TIMESTAMP96: Final = b"\xc7\x0c\xff"  # ext 8, length 12, type -1: the only timestamp form with 64-bit seconds
+# The tail of every header of a 12-byte type -1 extension, the only timestamp form with 64-bit seconds: msgpack decodes
+# it as a Timestamp whether it comes as ext 8 (c7 0c ff), ext 16 (c8 00 0c ff) or ext 32 (c9 00 00 00 0c ff); the
+# 4- and 8-byte forms (fixext or ext) hold at most 2**34 - 1 seconds, and no other length is a timestamp. A match
+# elsewhere in a frame (inside a string, say) only sends that frame down the slower converting path.
+_TIMESTAMP96: Final = b"\x0c\xff"
 _CONTROL: Final = ("error", "subscription", "success")  # a tuple: `in` compares, so an unhashable "T" is no error
 
 
@@ -202,7 +206,7 @@ class MsgpackCodec:
 
         Only msgpack's 96-bit timestamp can carry seconds that `_plain` cannot format (out of `datetime`'s range, or
         negative): the 32- and 64-bit forms hold at most 2**34 - 1 seconds (year 2514). A frame holding the 96-bit
-        form's header bytes anywhere goes through `decode`, so it is converted or raises there, on the loop, exactly
+        form's header tail (`_TIMESTAMP96`, in any ext container) anywhere goes through `decode`, so it is converted or raises there, on the loop, exactly
         as before (the stream reconnects); no raw value the tape or the state cannot convert is ever let through."""
         raw = frame.encode() if isinstance(frame, str) else frame
         if _TIMESTAMP96 in raw:  # a timestamp that may be out of range: exactly `decode` (it raises where that does)

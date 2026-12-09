@@ -199,7 +199,22 @@ _mp = st.recursive(
 @settings(max_examples=300, deadline=None)
 @given(doc=_mp)
 def test_a_raw_option_frame_gives_the_tape_lines_and_values_of_the_converted_one(doc: Any) -> None:
-    frame = bytes(msgpack.packb(doc))
+    for frame in as_every_ext_container(bytes(msgpack.packb(doc))):
+        same_as_the_converting_decode(frame)
+
+
+EXT8_TS96 = b"\xc7\x0c\xff"
+EXT16_TS96 = b"\xc8\x00\x0c\xff"
+EXT32_TS96 = b"\xc9\x00\x00\x00\x0c\xff"
+
+
+def as_every_ext_container(frame: bytes) -> list[bytes]:
+    """The frame as packed (a 96-bit timestamp in ext 8), and with each such header as ext 16 and as ext 32 (msgpack
+    decodes all three as the same Timestamp). A match inside other bytes changes the frame for both decodes alike."""
+    return [frame, frame.replace(EXT8_TS96, EXT16_TS96), frame.replace(EXT8_TS96, EXT32_TS96)]
+
+
+def same_as_the_converting_decode(frame: bytes) -> None:
     codec = MsgpackCodec()
     try:
         want = codec.decode(frame)
@@ -218,8 +233,9 @@ GOOD = [{"T": "q", "S": A, "t": TS1, "bp": 1.25, "bs": 3, "ap": 1.3, "as": 4, "c
 OUT_OF_RANGE = msgpack.Timestamp(300_000_000_000, 0)  # year 11476: `datetime` cannot hold it
 
 
+@pytest.mark.parametrize("header", [EXT8_TS96, EXT16_TS96, EXT32_TS96], ids=["ext8", "ext16", "ext32"])
 def test_a_frame_with_an_out_of_range_timestamp_raises_at_decode_and_the_tape_keeps_every_earlier_row(
-    tmp_path: Path,
+    tmp_path: Path, header: bytes
 ) -> None:
     rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
     rec.start_writer()
@@ -229,7 +245,7 @@ def test_a_frame_with_an_out_of_range_timestamp_raises_at_decode_and_the_tape_ke
     opra._on_frame(bytes(msgpack.packb(GOOD)))
     bad = [{"T": "q", "S": B, "t": OUT_OF_RANGE, "bp": 0.5, "ap": 0.55}]
     with pytest.raises(ValueError):  # as before: the frame raises on the loop and the stream reconnects
-        opra._on_frame(bytes(msgpack.packb(bad)))
+        opra._on_frame(bytes(msgpack.packb(bad)).replace(EXT8_TS96, header))
     rec.close()
     assert B not in state.option_quotes and state.option_quotes[A].bid == 1.25  # nothing unreadable reached the book
     assert rec.writer_errors == 0 and rec.rows_recorded == 2
