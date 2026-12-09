@@ -66,16 +66,17 @@ def make_rest(
     mock: MockData,
     pages: RecordingPages | None = None,
     budget: RateBudget | None = None,
-    now: dt.datetime = T0,
+    now: dt.datetime | Callable[[], dt.datetime] = T0,
     on_forbidden: Callable[[], None] | None = None,
 ) -> DataRest:
+    clock = now if callable(now) else (lambda: now)
     return DataRest(
         KEY,
         SECRET,
         budget or RateBudget(1000, pages=pages),
         pages=pages,
         client=mock.client,
-        now=lambda: now,
+        now=clock,
         on_forbidden=on_forbidden,
     )
 
@@ -175,7 +176,7 @@ class Events:
         self.subs: list[dict[str, Any]] = []
         self.lost: list[str] = []
 
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None:
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
         self.events.append((stream, events))
 
     def on_up(self, stream: str) -> None:
@@ -241,12 +242,13 @@ def make_service(
     pages: RecordingPages | None = None,
     state_now: dt.datetime = T0,
     calendar: bool = True,
+    rest_now: Callable[[], dt.datetime] | None = None,
 ) -> tuple[Service, MockData, RecordingPages]:
     """`calendar=False` is the degraded state (no validated calendar); the default has a real one loaded."""
     pages = pages or RecordingPages()
     mock = MockData(handler or data_handler())
     holder: dict[str, EntitlementGate] = {}
-    rest = make_rest(mock, pages, on_forbidden=lambda: holder["g"].lost())  # noqa: PLW0108
+    rest = make_rest(mock, pages, now=rest_now or state_now, on_forbidden=lambda: holder["g"].lost())  # noqa: PLW0108
     gate = EntitlementGate(rest, pages, now=lambda: state_now)
     holder["g"] = gate
     state = MarketState(now=lambda: state_now, on_entitlement_lost=gate.lost)

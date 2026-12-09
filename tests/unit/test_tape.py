@@ -139,6 +139,81 @@ def test_low_disk_stops_recording_and_pages(tmp_path: Path) -> None:
     assert r._buf == {}
 
 
+def test_the_disk_latch_clears_itself_once_a_minute_check_finds_space_back_with_a_margin(tmp_path: Path) -> None:
+    from quantdesk_market_data.tape import DISK_CLEAR_MARGIN_BYTES, DISK_RECHECK_S, read_dropped
+    from tests.helpers import Clock
+
+    pages, clock, free = RecordingPages(), Clock(), [10]
+    r = TapeRecorder(tmp_path, pages=pages, min_free_bytes=1000, free_bytes=lambda p: free[0], monotonic=clock)
+
+    def latched() -> bool:
+        return r.stopped_for_disk
+
+    r.record("sip", [{"T": "q", "n": 1}], T)
+    assert r.flush() == 0 and latched()  # the row is held, compressed, until the disk has room
+    r.record("sip", [{"T": "q", "n": 2}], T)  # refused while latched
+    free[0] = 1000 + DISK_CLEAR_MARGIN_BYTES - 1  # above the minimum, not above the margin: still latched
+    clock.advance(DISK_RECHECK_S + 1)
+    assert r.flush() == 1 and latched()  # the held row lands (the minimum is met); new rows stay refused
+    free[0] = 10**12  # a prune freed space
+    clock.advance(DISK_RECHECK_S - 1)
+    assert r.flush() == 0 and latched()  # asked at most once a minute
+    clock.advance(2)
+    assert r.flush() == 0 and not latched()  # cleared
+    assert "md-tape-disk" in [k for k, _, _ in pages.resolved]
+    r.record("sip", [{"T": "q", "n": 3}], T)
+    assert r.flush() == 1 and r.rows_recorded == 2
+    assert r.disk_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["disk"] == 1  # the refused row stays counted
+
+
+def _pruned(root: Path, session: str, state: str) -> None:
+    """What a prune leaves: its record (written before the folder leaves the root), and no folder in the root."""
+    import shutil
+
+    (root / "receipts").mkdir(exist_ok=True)
+    (root / "receipts" / f"{session}.pruned.json").write_text(json.dumps({"session": session, "state": state}))
+    shutil.rmtree(root / session)
+
+
+@pytest.mark.parametrize("state", ["pruning", "pruned"])
+def test_rows_for_a_pruned_session_never_recreate_its_folder_and_are_counted_late(tmp_path: Path, state: str) -> None:
+    from quantdesk_market_data.tape import read_dropped
+
+    r = rec(tmp_path)
+    r.record("sip", [{"T": "q"}], T)
+    r.flush()
+    assert r.seal("2026-11-30") is not None
+    _pruned(tmp_path, "2026-11-30", state)
+    w = rec(tmp_path)  # another process, which never saw the session sealed
+    w.record("sip", [{"T": "q", "n": 2}], T)
+    assert w.flush() == 0 and not (tmp_path / "2026-11-30").exists()
+    assert w.late_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["late"] == 1
+
+
+def test_rows_held_on_a_low_disk_for_a_session_pruned_meanwhile_never_recreate_its_folder(tmp_path: Path) -> None:
+    from quantdesk_market_data.tape import read_dropped
+
+    free = [10**12]
+    r = TapeRecorder(tmp_path, min_free_bytes=1000, free_bytes=lambda p: free[0])
+    r.record("sip", [{"T": "q"}], T)
+    r.flush()
+    assert r.seal("2026-11-30") is not None
+    w = TapeRecorder(tmp_path, min_free_bytes=1000, free_bytes=lambda p: free[0])
+    free[0] = 10
+    (tmp_path / "2026-11-30" / MANIFEST).unlink()  # the row is compressed and held while the folder is unsealed
+    w.record("sip", [{"T": "q", "n": 2}], T)
+    w.flush()
+    assert w.held_rows() == 1
+    (tmp_path / "2026-11-30" / "sip.held").unlink()
+    _pruned(tmp_path, "2026-11-30", "pruned")
+    w.flush()  # the disk is still low: no `.held` mark may bring the folder back
+    assert not (tmp_path / "2026-11-30").exists()
+    free[0] = 10**12
+    w.stopped_for_disk = False
+    assert w.flush() == 0 and not (tmp_path / "2026-11-30").exists()
+    assert w.late_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["late"] == 1
+
+
 # ---- the writer thread (P2 defect 4: a full buffer was gzipped, listed and fsynced on the event loop) ----
 def read_parts(folder: Path, stream: str) -> list[list[dict[str, Any]]]:
     parts = sorted(folder.glob(f"{stream}-*.jsonl.gz"), key=lambda p: int(p.name.split("-")[1].split(".")[0]))
@@ -183,27 +258,42 @@ def test_rows_keep_their_order_within_a_feed_across_writer_flushes(tmp_path: Pat
     assert r.rows_recorded == 2 * i and r.inline_flushes == 0
 
 
-def test_the_writer_backlog_is_bounded_beyond_it_the_caller_flushes_as_before_and_is_counted(tmp_path: Path) -> None:
+def test_a_writer_behind_its_mark_is_only_woken_and_past_the_bound_the_caller_never_waits(tmp_path: Path) -> None:
+    """Loop CPU: a writer past its high-water mark used to make the event loop gzip the whole backlog. Now the caller
+    only wakes it (counted in `behind`) up to the memory bound; beyond that, with the writer inside a write (holding the
+    io lock), the caller does not wait for it: the rows are dropped and counted (`backlog`)."""
     gate = threading.Event()
+    flushers: list[str] = []
 
     def free(p: Path) -> int:
+        flushers.append(threading.current_thread().name)
         if threading.current_thread().name == "tape-writer":
             gate.wait(5.0)  # the writer's first flush is slow (a slow disk)
         return 10**12
 
     pages = RecordingPages()
-    r = TapeRecorder(tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, free_bytes=free)
+    r = TapeRecorder(
+        tmp_path, pages=pages, flush_rows=3, max_pending_parts=2, max_buffer_bytes=9 * 1024, free_bytes=free
+    )
     r.start_writer()
     r.record("sip", [{"T": "q", "n": i} for i in range(3)], T)  # the writer takes these and stalls
+    for _ in range(500):
+        if r.pending_rows() == 0 and flushers:
+            break
+        threading.Event().wait(0.01)
     r.record("sip", [{"T": "q", "n": i} for i in range(3, 6)], T)  # pending 3: wakes the writer again
-    threading.Timer(0.2, gate.set).start()
-    r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: the caller writes
-    assert r.inline_flushes == 1
+    r.record("sip", [{"T": "q", "n": i} for i in range(6, 9)], T)  # pending 6 = the mark: still only woken
+    assert r.inline_flushes == 0 and r.behind == 1 and flushers == ["tape-writer"]
+    r.record("sip", [{"T": "q", "n": i} for i in range(9, 12)], T)  # pending 9 = the memory bound: still taken
+    r.record("sip", [{"T": "q", "n": i} for i in range(12, 15)], T)  # past the bound, and the writer is stuck
+    assert r.inline_flushes == 0 and r.backlog_dropped == 3
+    gate.set()
     assert r.wait_idle(5.0)
     r.stop_writer()
     r.flush()
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
-    assert rows == list(range(9)) and r.rows_recorded == 9  # nothing lost, nothing out of order
+    assert rows == list(range(12)) and r.rows_recorded == 12  # in order; the 3 refused are counted, not lost unseen
+    assert r.dropped_in("2026-11-30") == 3
     assert pages.fired == []  # backpressure is counted, not paged
 
 
@@ -248,7 +338,8 @@ def test_a_failure_other_than_an_oserror_does_not_end_the_writer_thread(tmp_path
     r.record("sip", [{"T": "q", "n": 2}, {"T": "q", "n": 3}], T)  # the next full buffer is still written by the writer
     assert r.wait_idle(5.0) and r.writer_flushes == 2 and r.writer_errors == 1
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
-    assert rows == [2, 3] and r.rows_recorded == 2  # the failed flush's rows are gone, as before; counted, not silent
+    # the failed flush's part was already compressed and held: the next flush writes it first, so nothing is lost
+    assert rows == [0, 1, 2, 3] and r.rows_recorded == 4
     r.stop_writer()
 
 
@@ -282,6 +373,7 @@ class Reply:
     status: int
     body: bytes = b""
     etag: str | None = None
+    size: int | None = None
 
 
 class MemoryStore:
@@ -290,6 +382,7 @@ class MemoryStore:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.puts = 0
+        self.heads = 0
 
     def get(self, bucket: str, key: str) -> Reply:
         b = self.objects.get((bucket, key))
@@ -309,6 +402,13 @@ class MemoryStore:
             return Reply(412)
         self.objects[(bucket, key)] = body
         return Reply(200, b"", f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"')
+
+    def head(self, bucket: str, key: str) -> Reply:
+        self.heads += 1
+        b = self.objects.get((bucket, key))
+        if b is None:
+            return Reply(404)
+        return Reply(200, b"", f'"{hashlib.md5(b, usedforsecurity=False).hexdigest()}"', len(b))
 
 
 def sealed_session(root: Path) -> Path:

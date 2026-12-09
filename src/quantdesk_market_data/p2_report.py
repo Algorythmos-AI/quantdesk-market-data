@@ -7,6 +7,7 @@ stream states, REST 429s, entitlement probes), the 06:30 probe job's `entitlemen
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import gzip
 import json
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from quantdesk_market_data import ledger
-from quantdesk_market_data.tape import MANIFEST
+from quantdesk_market_data.tape import MANIFEST, dropped_path
 
 FEEDS = ("sip", "opra")
 WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
@@ -22,8 +23,22 @@ WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
 
 def _tape(root: Path, session: str) -> list[str]:
     folder = root / session
-    if not folder.is_dir():
-        return [f"tape session={session} present=no"]
+    if not folder.is_dir():  # no part ever written (the disk latch, say) or pruned: its drops still show
+        try:  # the prune's record: a session it removed from local disk is pruned, not missing
+            rec = json.loads((root / "receipts" / f"{session}.pruned.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = None
+        if isinstance(rec, dict) and rec.get("state") == "pruned":
+            out = [f"tape session={session} present=no pruned=yes files={rec.get('files')} bytes={rec.get('bytes')}"]
+        elif isinstance(rec, dict) and rec.get("state") == "partial":  # held by the prune, not finished
+            done = f"unlinked_files={rec.get('files')} unlinked_bytes={rec.get('bytes')}"
+            word = "held" if rec.get("files") == 0 else "partial"  # held: nothing unlinked, the session is whole
+            out = [f"tape session={session} present=no {word}=yes {done}"]
+        else:
+            out = [f"tape session={session} present=no"]
+        if dropped_path(root, session).exists():
+            out.append(_dropped(root, session, None))
+        return out
     try:
         man: Any = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -31,6 +46,7 @@ def _tape(root: Path, session: str) -> list[str]:
     out = [f"tape session={session} present=yes sealed={'yes' if man else 'no'}"]
     if isinstance(man, dict):
         out.append(f"tape session={session} calendar={man.get('calendar', 'unknown')} rows={man.get('rows', 0)}")
+    out.append(_dropped(root, session, man))
     for feed in FEEDS:
         parts = sorted(folder.glob(f"{feed}-*.jsonl.gz"))
         rows = 0
@@ -40,9 +56,38 @@ def _tape(root: Path, session: str) -> list[str]:
                     rows += sum(1 for _ in f)
             except OSError:
                 pass
-        size = sum(p.stat().st_size for p in parts)
+        size = 0
+        for p in parts:
+            with contextlib.suppress(OSError):  # gone since it was listed
+                size += p.stat().st_size
         out.append(f"tape session={session} feed={feed} parts={len(parts)} bytes={size} rows={rows}")
     return out
+
+
+DROP_CAUSES = ("late", "write", "stop", "disk", "backlog")
+DROP_KEYS = tuple(f"{c}_dropped" for c in DROP_CAUSES)
+
+
+def _dropped(root: Path, session: str, man: Any) -> str:
+    """Rows of the session the service dropped, per cause the larger of the manifest's `dropped_rows` and the dropped
+    file (which goes on counting after the seal): a session with any is never complete. A manifest without
+    `dropped_rows` was sealed before drops were counted: unknown, unless the file shows drops."""
+    sealed = isinstance(man, dict)
+    m = man.get("dropped_rows") if sealed else None
+    m = m if isinstance(m, dict) else {}
+    try:  # rows can be counted after the seal (late rows of a session sealed meanwhile): the file can be ahead
+        f = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        f = None
+    f = f if isinstance(f, dict) else {}
+    counts = {c: max(_int(m.get(c)), _int(f.get(c))) for c in DROP_CAUSES}
+    if any(counts.values()):
+        complete = "no"
+    elif sealed and "dropped_rows" not in man:
+        complete = "unknown"
+    else:
+        complete = "yes"
+    return f"tape session={session}" + "".join(f" dropped_{c}={n}" for c, n in counts.items()) + f" complete={complete}"
 
 
 def report(data_dir: Path, day: dt.date) -> list[str]:
@@ -99,6 +144,12 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             f"tape_writer inline_flushes={max(_int(x.get('inline')) for x in tape)}"
             f" pending_rows_max={max(_int(x.get('pending')) for x in tape)}"
             f" writer_errors={max(_int(x.get('errors')) for x in tape)}"
+        )
+        drops = {k: max(_int(x.get(k)) for x in tape) for k in DROP_KEYS}
+        out.append(
+            f"tape_drops held_rows_max={max(_int(x.get('held')) for x in tape)}"
+            + "".join(f" {k}={v}" for k, v in drops.items())
+            + f" flag={'DROPPED' if any(drops.values()) else 'none'}"
         )
     return out
 

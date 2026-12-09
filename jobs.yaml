@@ -25,3 +25,11 @@ jobs:
     args: ["live"]
     timeout_s: 60
     memory_max: 128M
+  - name: tape-prune
+    description: Remove local tape sessions past retention whose every file R2 holds under a verified receipt
+    calendar: "Mon..Fri 22:30"
+    project: market-data
+    service: job
+    args: ["prune", "--delete"]
+    timeout_s: 1800
+    memory_max: 256M

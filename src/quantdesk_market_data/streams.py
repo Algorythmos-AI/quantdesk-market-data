@@ -22,7 +22,7 @@ import datetime as dt
 import json
 import random
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, ClassVar, Final, Protocol
 
 import msgpack
@@ -68,7 +68,7 @@ async def connect_websocket(url: str, headers: dict[str, str]) -> Socket:
 
 
 class Handler(Protocol):
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime) -> None: ...
+    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
     def on_up(self, stream: str) -> None: ...
     def on_down(self, stream: str, reason: str) -> None: ...
     def on_subscription(self, stream: str, doc: dict[str, Any]) -> None: ...
@@ -93,6 +93,83 @@ def _plain(v: Any) -> Any:
     return v
 
 
+_SCALARS: Final = frozenset({str, int, float, bool, type(None)})
+# The tail of every header of a 12-byte type -1 extension, the only timestamp form with 64-bit seconds: msgpack decodes
+# it as a Timestamp whether it comes as ext 8 (c7 0c ff), ext 16 (c8 00 0c ff) or ext 32 (c9 00 00 00 0c ff); the
+# 4- and 8-byte forms (fixext or ext) hold at most 2**34 - 1 seconds, and no other length is a timestamp. A match
+# elsewhere in a frame (inside a string, say) only sends that frame down the slower converting path.
+_TIMESTAMP96: Final = b"\x0c\xff"
+_CONTROL: Final = ("error", "subscription", "success")  # a tuple: `in` compares, so an unhashable "T" is no error
+
+
+class _StampText:
+    """`_plain`'s string for a msgpack Timestamp, with the seconds part kept for the next call: events arrive in time
+    order, so most share their second with the one before and only the nanoseconds are formatted. The cache is one
+    tuple, replaced whole, so two threads sharing an instance never pair one second's text with another's."""
+
+    def __init__(self) -> None:
+        self._last: tuple[int, str] = (-1, "")
+
+    def __call__(self, v: msgpack.Timestamp) -> str:
+        sec, base = self._last
+        if v.seconds != sec:
+            base = dt.datetime.fromtimestamp(v.seconds, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            self._last = (v.seconds, base)
+        return f"{base}.{v.nanoseconds:09d}Z"
+
+
+def _ext_text(code: int, _data: bytes) -> str:
+    """msgpack's `ext_hook`: an extension other than the timestamp becomes `_plain`'s marker string at decode."""
+    return f"ext:{code}"
+
+
+def plain_doc(doc: Mapping[str, Any]) -> Mapping[str, Any]:
+    """An event from `MsgpackCodec.decode_raw` with `_plain`'s values: the same dict when every value is already a
+    plain scalar (a JSON event always is), else a converted copy. The decoded event itself is never changed: the tape
+    writer may be encoding it on its own thread."""
+    if all(v.__class__ in _SCALARS for v in doc.values()):
+        return doc
+    return {k: _plain(v) for k, v in doc.items()}
+
+
+def tape_default(stamp: Callable[[msgpack.Timestamp], str] | None = None) -> Callable[[Any], Any]:
+    """The JSON encoder's `default` for tape lines: a value `decode_raw` leaves raw (a msgpack Timestamp, raw bytes)
+    becomes `_plain`'s value, so the line has the bytes it had when the event was converted at decode; anything else
+    is `str()`, as before. (An unknown extension is already a string at decode: `_ext_text`.)
+
+    It never raises, so one value can never cost the writer a batch: a timestamp it cannot format (which `decode_raw`
+    does not let through) becomes its `str()`."""
+    text = stamp or _StampText()
+
+    def default(o: Any) -> Any:
+        if isinstance(o, msgpack.Timestamp):
+            try:
+                return text(o)
+            except (ValueError, OverflowError, OSError):
+                return str(o)
+        if isinstance(o, bytes):
+            return o.hex()
+        return str(o)
+
+    return default
+
+
+def _plain_docs(out: Any, stamp: _StampText) -> list[dict[str, Any]]:
+    """`_plain` over a decoded frame, the same values, without walking every value in Python: a stream event is a flat
+    map of strings and numbers, so only a value of another type (the timestamp extension, a list, raw bytes) is
+    converted, in place in the freshly decoded map, by `_plain` itself (a Timestamp by `stamp`, which gives the
+    same string)."""
+    if not isinstance(out, dict | list):  # not a frame of events: exactly the general path, errors included
+        p = _plain(out)
+        return [p] if isinstance(p, dict) else [m for m in p if isinstance(m, dict)]
+    docs = [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+    for d in docs:
+        fix = [(k, v) for k, v in d.items() if v.__class__ not in _SCALARS]
+        for k, v in fix:
+            d[k] = stamp(v) if v.__class__ is msgpack.Timestamp else _plain(v)
+    return docs
+
+
 class JsonCodec:
     headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
 
@@ -103,19 +180,43 @@ class JsonCodec:
         out = json.loads(frame)
         return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
 
+    decode_raw = decode  # a JSON event holds plain values only
+
 
 class MsgpackCodec:
     """The option stream is msgpack only: error 412 otherwise."""
 
     headers: ClassVar[dict[str, str]] = {"Content-Type": "application/msgpack"}
 
+    def __init__(self) -> None:
+        self._stamp = _StampText()
+
     def encode(self, msg: dict[str, Any]) -> bytes:
         return bytes(msgpack.packb(msg))
 
     def decode(self, frame: str | bytes) -> list[dict[str, Any]]:
         raw = frame.encode() if isinstance(frame, str) else frame
-        out = _plain(msgpack.unpackb(raw, raw=False))
-        return [out] if isinstance(out, dict) else [m for m in out if isinstance(m, dict)]
+        return _plain_docs(msgpack.unpackb(raw, raw=False), self._stamp)
+
+    def decode_raw(self, frame: str | bytes) -> list[dict[str, Any]]:
+        """The stream path's decode (`_on_frame`): the events as msgpack decodes them, with no pass over their values
+        in Python. A timestamp stays a msgpack Timestamp and raw bytes stay bytes (an unknown extension is already its
+        marker string): the tape encodes them as `decode` would have converted them (`tape_default`), and the state
+        converts an event when it is read (`plain_doc`). A frame that is no map or list of events: exactly `decode`.
+
+        Only msgpack's 96-bit timestamp can carry seconds that `_plain` cannot format (out of `datetime`'s range, or
+        negative): the 32- and 64-bit forms hold at most 2**34 - 1 seconds (year 2514). A frame holding the 96-bit
+        form's header tail (`_TIMESTAMP96`, in any ext container) anywhere goes through `decode`, so it is converted or raises there, on the loop, exactly
+        as before (the stream reconnects); no raw value the tape or the state cannot convert is ever let through."""
+        raw = frame.encode() if isinstance(frame, str) else frame
+        if _TIMESTAMP96 in raw:  # a timestamp that may be out of range: exactly `decode` (it raises where that does)
+            return self.decode(raw)
+        out = msgpack.unpackb(raw, raw=False, ext_hook=_ext_text)
+        if out.__class__ is list:
+            return [m for m in out if m.__class__ is dict]
+        if out.__class__ is dict:
+            return [out]
+        return _plain_docs(out, self._stamp)
 
 
 class Backoff:
@@ -346,25 +447,23 @@ class StreamClient:
 
     def _on_frame(self, frame: str | bytes) -> None:
         recv = self._now()
-        docs = self.codec.decode(frame)
-        data: list[dict[str, Any]] = []
-        for d in docs:
-            t = d.get("T")
-            if t == "error":
-                if d.get("code") == 405:  # over the symbol limit: the subscriptions are unchanged, keep running
-                    page(self._pages, f"md-stream-{self.name}-405", "STREAM_SYMBOL_LIMIT", 4)
-                    continue
-                self._raise_for_error(d)
-            elif t == "subscription":
-                self.subscribed = {k: list(v) for k, v in d.items() if isinstance(v, list)}
-                self._handler.on_subscription(self.name, d)
-            elif t == "success":
-                continue
-            else:
-                data.append(d)
+        docs = self.codec.decode_raw(frame)
+        data = [d for d in docs if d.get("T") not in _CONTROL]
+        if len(data) != len(docs):  # a control message (rare): handled in order, before the frame's events go on
+            for d in docs:
+                t = d.get("T")
+                if t == "error":
+                    if d.get("code") == 405:  # over the symbol limit: the subscriptions are unchanged, keep running
+                        page(self._pages, f"md-stream-{self.name}-405", "STREAM_SYMBOL_LIMIT", 4)
+                        continue
+                    self._raise_for_error(d)  # reads the code only
+                elif t == "subscription":
+                    sub: dict[str, Any] = _plain(d)
+                    self.subscribed = {k: list(v) for k, v in sub.items() if isinstance(v, list)}
+                    self._handler.on_subscription(self.name, sub)
         if data:
             self.last_message_at = recv
-            self._handler.on_events(self.name, data, recv)
+            self._handler.on_events(self.name, data, recv, size=len(frame))
 
     def status(self) -> dict[str, Any]:
         return {

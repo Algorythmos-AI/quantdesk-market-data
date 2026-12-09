@@ -5,7 +5,7 @@ PY := $(BIN)/python
 IMAGE ?= quantdesk-market-data:local
 CORE_SHA := $(shell cat CORE_SHA)
 
-.PHONY: p2-report lockpaths ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
+.PHONY: p2-report tape-prune lockpaths ci bootstrap core lint format typecheck test contracts contracts-write doubles jobs docker lock
 
 ci: lint typecheck test contracts doubles jobs lockpaths
 
@@ -61,3 +61,10 @@ lock:
 DAY ?= $(shell date +%Y-%m-%d)
 p2-report:
 	$(PY) -m quantdesk_market_data p2-report --day $(DAY)
+
+# The tape prune's LISTING (nothing is deleted): which local sessions are past QD_MD_TAPE_RETENTION_DAYS (default 7)
+# and fully covered by verified upload receipts. The deletion runs as the tape-prune job (jobs.yaml, 22:30 New York).
+# (on the host: docker compose -p qd-market-data run --rm job prune            the listing
+#               docker compose -p qd-market-data run --rm job prune --delete   the deletion)
+tape-prune:
+	$(PY) -m quantdesk_market_data prune

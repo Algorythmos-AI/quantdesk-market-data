@@ -12,7 +12,6 @@ import datetime as dt
 import json
 import logging
 import math
-import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +37,7 @@ from quantdesk_market_data.ledger import Ledger
 from quantdesk_market_data.looplag import LoopLag
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, num, parse_occ, when
+from quantdesk_market_data.offload import append_synced, read_json
 from quantdesk_market_data.p2 import P2Subscriber
 from quantdesk_market_data.pages import DatedPages, Pages
 from quantdesk_market_data.quality import QualityResult, check_bars_gap, check_quote
@@ -46,7 +46,7 @@ from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.state import MarketState
 from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
-from quantdesk_market_data.tape import TapeRecorder
+from quantdesk_market_data.tape import TapeRecorder, session_key
 from quantdesk_market_data.window import Window, recording_window
 
 log = logging.getLogger("qd")
@@ -83,8 +83,40 @@ TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour"
 ADJUSTMENTS: Final = ("raw", "split", "asof")
 
 
+CALENDAR_REFRESH_S: Final = 86_400.0  # after a good fetch
+CALENDAR_RETRY_S: Final = 60.0  # after the first failed fetch
+CALENDAR_RETRY_MAX_S: Final = 300.0
+
+
+def calendar_wait(failures: int) -> float:
+    """Seconds until the next calendar fetch, given how many fetches in a row have failed.
+
+    After a success: a day. After a failure: 60 s, then doubling (120, 240) to a cap of 300 s, so a source that comes
+    back is read within a minute at first and within five at worst, and a source that stays down is asked at most 12
+    times an hour. The fetch goes to the calendar source on its own client, never to the data host, so it takes no
+    token from the REST budget."""
+    if failures < 1:
+        return CALENDAR_REFRESH_S
+    return float(min(CALENDAR_RETRY_MAX_S, CALENDAR_RETRY_S * 2 ** min(failures - 1, 8)))
+
+
 def _iso(t: dt.datetime | None) -> str | None:
     return t.astimezone(dt.UTC).isoformat() if t is not None else None
+
+
+def _write_assets_cache(cache: Path, day: str, doc: dict[str, Any]) -> None:
+    """Write the day's assets file (atomically) and remove other days'. An unwritable cache only means the next call
+    asks again."""
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        tmp.replace(cache)
+        for old in cache.parent.glob("*.json"):  # one day's files only
+            if not old.name.startswith(day):
+                old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class Service:
@@ -132,6 +164,7 @@ class Service:
         await self._probe_gate()
         log.info("entitlement probed", extra={"ok": self.gate.ok})
         self.recorder.start_writer()  # full tape buffers are written on the recorder's thread, never on the loop
+        await asyncio.to_thread(self.recorder.refresh_drops, self._now())  # drop counts of open sessions, off the loop
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
@@ -162,8 +195,7 @@ class Service:
         for t in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
-        self.recorder.stop_writer()
-        self.recorder.flush()
+        self.recorder.close()  # held parts are written whatever the retry time; what cannot be is counted
         await self.rest.aclose()
         await self.calendar.aclose()
         if self.relay is not None:
@@ -216,13 +248,17 @@ class Service:
                 self._failed("entitlement", e)
 
     async def _calendar_loop(self) -> None:
+        """Refresh the calendar daily; after a failed fetch, retry on `calendar_wait`'s short cadence. No data is
+        served without a calendar (`require_serving`), so the retry is what brings the service back."""
+        failures = 0
         while True:
             ok = False
             try:
                 ok = await self.calendar.refresh()
             except Exception as e:  # noqa: BLE001
                 self._failed("calendar", e)
-            await asyncio.sleep(86_400.0 if ok else 3_600.0)
+            failures = 0 if ok else failures + 1
+            await asyncio.sleep(calendar_wait(failures))
 
     async def _tape_loop(self) -> None:
         while True:
@@ -230,6 +266,7 @@ class Service:
             try:
                 await asyncio.to_thread(self.recorder.flush)
                 await asyncio.to_thread(self.recorder.seal_due, self._now())
+                await asyncio.to_thread(self.recorder.refresh_drops, self._now())
             except Exception as e:  # noqa: BLE001
                 self._failed("tape", e)
 
@@ -273,7 +310,14 @@ class Service:
             tape={
                 "pending": self.recorder.pending_rows(),
                 "inline": self.recorder.inline_flushes,
+                "behind": self.recorder.behind,
                 "errors": self.recorder.writer_errors,
+                "held": self.recorder.held_rows(),
+                "write_dropped": self.recorder.write_dropped,
+                "late_dropped": self.recorder.late_dropped,
+                "stop_dropped": self.recorder.stop_dropped,
+                "disk_dropped": self.recorder.disk_dropped,
+                "backlog_dropped": self.recorder.backlog_dropped,
             },
         )
 
@@ -482,8 +526,8 @@ class Service:
         day = now.astimezone(ET).date().isoformat()
         cache = self.settings.assets_root / f"{day}-{st}-{ac}-{ex or 'all'}.json"
         rows: list[dict[str, Any]] | None = None
-        try:
-            rows = json.loads(cache.read_text(encoding="utf-8"))["assets"]
+        try:  # the file is the whole listed universe: read and parsed off the event loop
+            rows = (await read_json(cache))["assets"]
             cached = True
         except (OSError, ValueError, KeyError, TypeError):
             cached = False
@@ -492,16 +536,7 @@ class Service:
                 raise AssetsUnavailable("ASSETS_UNAVAILABLE", "no assets relay is configured")
             p = {"status": st, "asset_class": ac, **({"exchange": ex} if ex else {})}
             rows = await self.relay.assets(p)
-            try:
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cache.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"fetched_at": _iso(now), "assets": rows}), encoding="utf-8")
-                tmp.replace(cache)
-                for old in cache.parent.glob("*.json"):  # one day's files only
-                    if not old.name.startswith(day):
-                        old.unlink(missing_ok=True)
-            except OSError:
-                pass  # an unwritable cache only means the next call asks again
+            await asyncio.to_thread(_write_assets_cache, cache, day, {"fetched_at": _iso(now), "assets": rows})
         if tradable is not None:
             want = tradable.lower() == "true"
             rows = [r for r in rows if bool(r.get("tradable")) is want]
@@ -557,11 +592,7 @@ class Service:
         q = await (self.stock_quote(symbol) if symbol is not None else self.option_quote(occ or ""))
         row = {"intent_id": intent_id, "bid": q["bid"], "ask": q["ask"], "ts": q["ts"]}
         path = self.settings.arrivals_root / engine / f"{day.isoformat()}.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, separators=(",", ":")) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        await append_synced(path, json.dumps(row, separators=(",", ":")) + "\n")  # the fsync waits off the loop
         return {**row, "quality": q["quality"], "usable": q["usable"], "served_at": q["served_at"]}
 
     # ---- bars ----
@@ -691,6 +722,7 @@ class Service:
         s = self.budget.snapshot()
         s["last_rate_headers"] = dict(self.rest.last_rate_headers)
         s["requests_sent"] = self.rest.requests_sent
+        s["forbidden_by_route"] = dict(self.rest.forbidden_by_route)
         return s
 
     # ---- health (contract: health.schema.json) ----
@@ -727,11 +759,21 @@ class Service:
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
+        # rows dropped from the current session or one not sealed yet: that session's tape is not complete
+        dropped = self.recorder.open_dropped(session_key(now)) > 0
         add(
             "tape",
-            "down" if tape_bad else "ok",
-            ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED") if tape_bad else None,
+            "down" if tape_bad else "degraded" if dropped else "ok",
+            ("TAPE_DISK_LOW" if self.recorder.stopped_for_disk else "TAPE_WRITE_FAILED")
+            if tape_bad
+            else "TAPE_ROWS_DROPPED"
+            if dropped
+            else None,
         )
+        # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
+        # the desk can do without is degraded, never down, from its 403 until its next 200.
+        for cls in sorted(self.rest.routes_forbidden):
+            add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         rank = {"ok": 0, "degraded": 1, "down": 2}
         # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and
         # reports. Any other check that is down makes the service down.

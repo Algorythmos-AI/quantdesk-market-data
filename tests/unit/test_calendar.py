@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from pathlib import Path
@@ -206,3 +207,93 @@ async def test_the_internal_relay_is_read_without_a_credential_and_validated_thr
         now=lambda: T0,
     )
     assert not await s2.refresh() and s2.calendar is None
+
+
+# ---- the refresh loop's cadence (a fake clock: every sleep is recorded and moves the clock, nothing waits) ----
+class LoopClock:
+    """The loop's `asyncio.sleep` double: records each wait, advances the clock by it, and ends the loop after
+    `stop_after` waits."""
+
+    def __init__(self, stop_after: int) -> None:
+        self.t = 0.0
+        self.waits: list[float] = []
+        self._stop_after = stop_after
+
+    async def sleep(self, s: float) -> None:
+        self.waits.append(s)
+        self.t += s
+        if len(self.waits) >= self._stop_after:
+            raise asyncio.CancelledError
+
+
+async def run_calendar_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: list[int], stop_after: int
+) -> tuple[LoopClock, list[float], Any]:
+    """Run the service's calendar loop against a source that answers `answers` in turn (the last one repeats).
+    Returns the clock, the clock time of every fetch, and the service."""
+    clock = LoopClock(stop_after)
+    fetched_at: list[float] = []
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        status = answers[min(len(fetched_at), len(answers) - 1)]
+        fetched_at.append(clock.t)
+        return httpx.Response(status, json=rows() if status == 200 else {})
+
+    svc, _, _ = make_service(tmp_path, calendar=False)
+    svc.calendar = store(tmp_path, handler)
+    monkeypatch.setattr("quantdesk_market_data.service.asyncio.sleep", clock.sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._calendar_loop()
+    return clock, fetched_at, svc
+
+
+async def test_a_failed_calendar_fetch_is_retried_after_60_s_not_an_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clock, fetched_at, svc = await run_calendar_loop(tmp_path, monkeypatch, [503, 200], stop_after=2)
+    assert fetched_at == [0.0, 60.0]  # the second fetch is one minute after the failed one
+    assert svc.calendar.calendar is not None  # and the calendar is back a minute after the source is
+
+
+async def test_calendar_retries_back_off_to_a_cap_of_five_minutes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, fetched_at, _ = await run_calendar_loop(tmp_path, monkeypatch, [503], stop_after=6)
+    assert clock.waits == [60.0, 120.0, 240.0, 300.0, 300.0, 300.0]  # never faster than a minute, never slower than 5
+    assert len(fetched_at) == 6
+
+
+async def test_after_a_success_the_calendar_refresh_returns_to_the_daily_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, _, _ = await run_calendar_loop(tmp_path, monkeypatch, [503, 503, 200, 503, 200, 200], stop_after=6)
+    # two failures, a success (a day), a failure that starts again at one minute, then the daily cadence
+    assert clock.waits == [60.0, 120.0, 86_400.0, 60.0, 86_400.0, 86_400.0]
+
+
+async def test_calendar_retries_spend_no_rest_budget_and_nothing_is_served_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clock, fetched_at, svc = await run_calendar_loop(tmp_path, monkeypatch, [503], stop_after=20)
+    assert len(fetched_at) == 20
+    assert svc.budget.granted_total == 0 and svc.rest.requests_sent == 0  # the calendar source is not the data host
+    assert svc.calendar_degraded
+    await svc.gate.probe()
+    with pytest.raises(CalendarError):  # entitlement proven, still no calendar: no data
+        svc.require_serving()
+
+
+async def test_a_calendar_loop_iteration_that_raises_is_retried_on_the_failure_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = LoopClock(stop_after=3)
+    svc, _, _ = make_service(tmp_path, calendar=False)
+
+    async def broken() -> bool:
+        raise RuntimeError("bug")
+
+    svc.calendar.refresh = broken  # type: ignore[method-assign]
+    monkeypatch.setattr("quantdesk_market_data.service.asyncio.sleep", clock.sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._calendar_loop()
+    assert clock.waits == [60.0, 120.0, 240.0]

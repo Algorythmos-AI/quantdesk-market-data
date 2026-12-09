@@ -4,18 +4,28 @@
 Order of every request: (1) `require_feed` refuses an unnamed, wrong or paused feed (no request, no token spent);
 (2) the budget hands out a token or the request is not sent; (3) one GET, no redirects, no retry. A 429 halves the
 budget and pages and raises `RateLimited`; the caller decides what to do, nothing is retried behind its back. A 403
-means the subscription does not cover the data: `on_forbidden` tells the entitlement gate.
+means the subscription does not cover the data: on every route but the two in `NON_GATING_ROUTES`, `on_forbidden`
+tells the entitlement gate and the owner is paged. On those two (news, corporate actions) the 403 is logged and
+counted by route class (`forbidden_by_route`) and raised as `DATA_ROUTE_FORBIDDEN_403`; the gate is not told.
+
+The owner is told about such a route in two ways that cannot close the gate: one page per route class per New York
+day at ROUTE_PAGE_PRIORITY (core raises `PageLostError`, which closes the gate, for a priority-5 page only), resolved
+by the next 200 on that route; and `routes_forbidden`, which `/health` shows as a `degraded` check until that 200.
+For ROUTE_403_HOLD after the 403 the route is not asked again: the same refusal is raised before a budget token is
+taken, and no further line is logged.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import SecretStr
+from quantdesk_core.clock import ET
 from quantdesk_core.config import Environment, FileSecrets, Host, base_url_for
 
 from quantdesk_market_data.budget import RateBudget
@@ -23,14 +33,35 @@ from quantdesk_market_data.errors import DataAuthError, RateLimited, UpstreamErr
 from quantdesk_market_data.feeds import DATA_HOST, OPTION_FEED, STOCK_FEED, require_feed
 from quantdesk_market_data.models import Quote, quote_from
 from quantdesk_market_data.occ import is_stock_symbol, parse_occ
+from quantdesk_market_data.offload import json_of
 from quantdesk_market_data.pages import Pages, page, recovered
 
+log = logging.getLogger("qd")
 TIMEOUT_S: Final = 10.0
 MAX_PAGES: Final = 50
 OPTION_SYMBOLS_PER_REQUEST: Final = 100
 STOCK_SYMBOLS_PER_REQUEST: Final = 200
 # SPY and one SPY option underlying: the probe asks for a chain page, which costs one call and needs no contract id.
 PROBE_STOCK: Final = "SPY"
+# Route classes. A 403 on a GATING route closes the entitlement gate. The routes set apart below carry data the desk
+# can do without (no quote, trade, bar or snapshot); a 403 there makes that route unavailable and nothing else.
+GATING: Final = "market_data"
+NON_GATING_ROUTES: Final[Mapping[str, str]] = {
+    "/v1beta1/news": "news",
+    "/v1/corporate-actions": "corporate_actions",
+}
+ROUTE_403_CODE: Final = "DATA_ROUTE_FORBIDDEN_403"
+ROUTE_403_HOLD: Final = dt.timedelta(minutes=5)  # how long a forbidden non-gating route answers from cache
+ROUTE_PAGE_PRIORITY: Final = 2  # must stay under 5: a lost priority-5 page closes the entitlement gate
+ROUTE_PAGE_KEY: Final = "md-route-403-"  # + the route class
+
+
+def route_class(path: str) -> str:
+    """The class of a data-host path: `news`, `corporate_actions`, or GATING for every other path.
+
+    Only the exact, case-sensitive path of a route named in NON_GATING_ROUTES is set apart. Anything else (a quote,
+    bar, snapshot or metadata route, a path under one of the two, a route added later) is GATING: fail closed."""
+    return NON_GATING_ROUTES.get(path, GATING)
 
 
 class DataSecrets(FileSecrets):
@@ -61,6 +92,11 @@ class DataRest:
         self.budget = budget
         self.requests_sent = 0
         self.last_rate_headers: dict[str, str] = {}
+        self.forbidden_by_route: dict[str, int] = {}  # 403 answers of the data host, by non-gating route class
+        self.routes_forbidden: set[str] = set()  # non-gating route classes whose last answer of the two was a 403
+        self._route_hold: dict[str, dt.datetime] = {}  # route class -> when it may be asked again
+        self._route_paged_on: dict[str, dt.date] = {}  # route class -> the New York day of its last page
+        self._route_page_open: set[str] = set()  # route classes paged and not yet resolved
         self._pages = pages
         self._paged: set[str] = set()
         self._on_forbidden = on_forbidden
@@ -79,6 +115,12 @@ class DataRest:
         """One guarded GET; the decoded JSON. Raises a coded refusal for anything else."""
         url = f"{self.base_url}{path}"
         require_feed(url, params)  # first: a refused request costs no token and goes nowhere
+        cls = route_class(path)
+        until = self._route_hold.get(cls)
+        # Inside the interval after a 403 on this non-gating route: no token, no request, no line. A clock that went
+        # backwards cannot stretch it: the interval is the ROUTE_403_HOLD before `until` and nothing earlier.
+        if until is not None and until - ROUTE_403_HOLD <= self._now() < until:
+            raise DataAuthError(ROUTE_403_CODE, "the subscription does not cover this route")
         await self.budget.acquire()
         self.requests_sent += 1
         try:
@@ -101,6 +143,9 @@ class DataRest:
             page(self._pages, "md-data-401", "DATA_AUTH_401", 5)
             raise DataAuthError("DATA_AUTH_401", "the data host refused the credentials")
         if r.status_code == 403:
+            if cls != GATING:  # this route's data is unavailable; the gate that guards quote data is not touched
+                self._route_forbidden(cls)
+                raise DataAuthError(ROUTE_403_CODE, "the subscription does not cover this route")
             if self._on_forbidden is not None:
                 self._on_forbidden()
             self._paged.add("md-data-403")
@@ -108,13 +153,34 @@ class DataRest:
             raise DataAuthError("DATA_FORBIDDEN_403", "the subscription does not cover this data")
         if r.status_code != 200:
             raise UpstreamError(f"UPSTREAM_{r.status_code}", "unexpected status")
-        for key in sorted(self._paged):  # a 200 means the credentials and the subscription work again
+        # A 200 means the credentials work again; only a 200 on a gating route says the subscription does.
+        cleared = {k for k in self._paged if k != "md-data-403" or cls == GATING}
+        for key in sorted(cleared):
             recovered(self._pages, key, key.replace("md-data-", "DATA_").replace("-", "_").upper())
-        self._paged.clear()
+        self._paged -= cleared
+        if cls != GATING:  # this route answers again; only its own 200 says so
+            self._route_hold.pop(cls, None)
+            self.routes_forbidden.discard(cls)
+            if cls in self._route_page_open:
+                self._route_page_open.discard(cls)
+                recovered(self._pages, ROUTE_PAGE_KEY + cls, ROUTE_403_CODE)
         try:
-            return r.json()
+            return await json_of(r)
         except ValueError:
             raise UpstreamError("UPSTREAM_NOT_JSON") from None
+
+    def _route_forbidden(self, cls: str) -> None:
+        """A 403 from the data host on a non-gating route: count it, log one line, hold the route, tell the owner."""
+        now = self._now()
+        n = self.forbidden_by_route[cls] = self.forbidden_by_route.get(cls, 0) + 1
+        log.warning("403 on a non-gating route", extra={"route": cls, "count": n})
+        self._route_hold[cls] = now + ROUTE_403_HOLD
+        self.routes_forbidden.add(cls)
+        day = now.astimezone(ET).date()
+        if self._route_paged_on.get(cls) != day:  # core's own latch lasts 30 minutes: the day is kept here
+            self._route_paged_on[cls] = day
+            self._route_page_open.add(cls)
+            page(self._pages, ROUTE_PAGE_KEY + cls, ROUTE_403_CODE, ROUTE_PAGE_PRIORITY, cls)
 
     # ---- quotes ----
     async def stock_latest_quote(self, symbol: str, feed: str = STOCK_FEED) -> Quote:

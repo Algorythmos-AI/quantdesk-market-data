@@ -14,6 +14,7 @@ from quantdesk_market_data.occ import is_stock_symbol
 
 # The ten most liquid option underlyings (stocks and ETFs; an index root has no SIP quote).
 DEFAULT_P2_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "IWM", "TSLA", "NVDA", "AAPL", "AMD", "AMZN", "META", "MSFT")
+DEFAULT_TAPE_RETENTION_DAYS = "7"  # local tape kept a week: about five sessions, the disk fills in about ten
 MAX_P2_QUOTES = 900  # roots * contracts per root stays under the OPRA quote cap (950 kept by the client)
 
 
@@ -31,6 +32,13 @@ class Settings:
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
+    # The prune's retention as written (default 7 days, which the 22:30 tape-prune job runs with when the variable is
+    # not set; set but empty is malformed and refused), or None. Not parsed here: only the prune command reads it (`prune.retention_days`), so a wrong value
+    # refuses that command (it never falls back to the default) and never stops the service.
+    tape_retention_days: str | None = DEFAULT_TAPE_RETENTION_DAYS
+    # Before deleting, the prune asks the bucket (a HEAD per object) that each file is there with the receipt's size
+    # and checksum. On unless QD_MD_TAPE_PRUNE_REMOTE_CHECK is exactly "0".
+    tape_prune_remote_check: bool = True
     entitlement_recheck_s: float = 600.0
     p2_symbols: tuple[str, ...] = DEFAULT_P2_SYMBOLS
     p2_contracts_per_root: int = 40
@@ -88,6 +96,9 @@ class Settings:
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
             ),
             tape_bucket=e.get("QD_MD_TAPE_BUCKET") or None,
+            # unset is the default; set (even empty) is the owner's value, and an empty one is refused by the prune
+            tape_retention_days=e.get("QD_MD_TAPE_RETENTION_DAYS", DEFAULT_TAPE_RETENTION_DAYS),
+            tape_prune_remote_check=e.get("QD_MD_TAPE_PRUNE_REMOTE_CHECK") != "0",
             entitlement_recheck_s=float(e.get("QD_MD_ENTITLEMENT_RECHECK_S", "600")),
             p2_symbols=syms,
             p2_contracts_per_root=per_root,
