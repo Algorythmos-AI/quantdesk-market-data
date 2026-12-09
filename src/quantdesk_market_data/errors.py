@@ -39,3 +39,14 @@ class StreamError(FailClosedError):
 
 class QuoteNotFound(FailClosedError):
     """The feed answered but holds no quote for the symbol asked about."""
+
+
+class PruneRefused(FailClosedError):
+    """The tape prune cannot decide anything safely (no retention set, no bucket, no tape root). Nothing is deleted."""
+
+
+class TapeLocked(FailClosedError):
+    """The tape root's lock is held by another prune or archive run, or cannot be taken. This run does nothing.
+    `read_only` says the lock file could not be created because the file system is read-only."""
+
+    read_only: bool = False

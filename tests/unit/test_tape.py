@@ -139,6 +139,81 @@ def test_low_disk_stops_recording_and_pages(tmp_path: Path) -> None:
     assert r._buf == {}
 
 
+def test_the_disk_latch_clears_itself_once_a_minute_check_finds_space_back_with_a_margin(tmp_path: Path) -> None:
+    from quantdesk_market_data.tape import DISK_CLEAR_MARGIN_BYTES, DISK_RECHECK_S, read_dropped
+    from tests.helpers import Clock
+
+    pages, clock, free = RecordingPages(), Clock(), [10]
+    r = TapeRecorder(tmp_path, pages=pages, min_free_bytes=1000, free_bytes=lambda p: free[0], monotonic=clock)
+
+    def latched() -> bool:
+        return r.stopped_for_disk
+
+    r.record("sip", [{"T": "q", "n": 1}], T)
+    assert r.flush() == 0 and latched()  # the row is held, compressed, until the disk has room
+    r.record("sip", [{"T": "q", "n": 2}], T)  # refused while latched
+    free[0] = 1000 + DISK_CLEAR_MARGIN_BYTES - 1  # above the minimum, not above the margin: still latched
+    clock.advance(DISK_RECHECK_S + 1)
+    assert r.flush() == 1 and latched()  # the held row lands (the minimum is met); new rows stay refused
+    free[0] = 10**12  # a prune freed space
+    clock.advance(DISK_RECHECK_S - 1)
+    assert r.flush() == 0 and latched()  # asked at most once a minute
+    clock.advance(2)
+    assert r.flush() == 0 and not latched()  # cleared
+    assert "md-tape-disk" in [k for k, _, _ in pages.resolved]
+    r.record("sip", [{"T": "q", "n": 3}], T)
+    assert r.flush() == 1 and r.rows_recorded == 2
+    assert r.disk_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["disk"] == 1  # the refused row stays counted
+
+
+def _pruned(root: Path, session: str, state: str) -> None:
+    """What a prune leaves: its record (written before the folder leaves the root), and no folder in the root."""
+    import shutil
+
+    (root / "receipts").mkdir(exist_ok=True)
+    (root / "receipts" / f"{session}.pruned.json").write_text(json.dumps({"session": session, "state": state}))
+    shutil.rmtree(root / session)
+
+
+@pytest.mark.parametrize("state", ["pruning", "pruned"])
+def test_rows_for_a_pruned_session_never_recreate_its_folder_and_are_counted_late(tmp_path: Path, state: str) -> None:
+    from quantdesk_market_data.tape import read_dropped
+
+    r = rec(tmp_path)
+    r.record("sip", [{"T": "q"}], T)
+    r.flush()
+    assert r.seal("2026-11-30") is not None
+    _pruned(tmp_path, "2026-11-30", state)
+    w = rec(tmp_path)  # another process, which never saw the session sealed
+    w.record("sip", [{"T": "q", "n": 2}], T)
+    assert w.flush() == 0 and not (tmp_path / "2026-11-30").exists()
+    assert w.late_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["late"] == 1
+
+
+def test_rows_held_on_a_low_disk_for_a_session_pruned_meanwhile_never_recreate_its_folder(tmp_path: Path) -> None:
+    from quantdesk_market_data.tape import read_dropped
+
+    free = [10**12]
+    r = TapeRecorder(tmp_path, min_free_bytes=1000, free_bytes=lambda p: free[0])
+    r.record("sip", [{"T": "q"}], T)
+    r.flush()
+    assert r.seal("2026-11-30") is not None
+    w = TapeRecorder(tmp_path, min_free_bytes=1000, free_bytes=lambda p: free[0])
+    free[0] = 10
+    (tmp_path / "2026-11-30" / MANIFEST).unlink()  # the row is compressed and held while the folder is unsealed
+    w.record("sip", [{"T": "q", "n": 2}], T)
+    w.flush()
+    assert w.held_rows() == 1
+    (tmp_path / "2026-11-30" / "sip.held").unlink()
+    _pruned(tmp_path, "2026-11-30", "pruned")
+    w.flush()  # the disk is still low: no `.held` mark may bring the folder back
+    assert not (tmp_path / "2026-11-30").exists()
+    free[0] = 10**12
+    w.stopped_for_disk = False
+    assert w.flush() == 0 and not (tmp_path / "2026-11-30").exists()
+    assert w.late_dropped == 1 and read_dropped(tmp_path, "2026-11-30")["late"] == 1
+
+
 # ---- the writer thread (P2 defect 4: a full buffer was gzipped, listed and fsynced on the event loop) ----
 def read_parts(folder: Path, stream: str) -> list[list[dict[str, Any]]]:
     parts = sorted(folder.glob(f"{stream}-*.jsonl.gz"), key=lambda p: int(p.name.split("-")[1].split(".")[0]))
@@ -298,6 +373,7 @@ class Reply:
     status: int
     body: bytes = b""
     etag: str | None = None
+    size: int | None = None
 
 
 class MemoryStore:
@@ -306,6 +382,7 @@ class MemoryStore:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.puts = 0
+        self.heads = 0
 
     def get(self, bucket: str, key: str) -> Reply:
         b = self.objects.get((bucket, key))
@@ -325,6 +402,13 @@ class MemoryStore:
             return Reply(412)
         self.objects[(bucket, key)] = body
         return Reply(200, b"", f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"')
+
+    def head(self, bucket: str, key: str) -> Reply:
+        self.heads += 1
+        b = self.objects.get((bucket, key))
+        if b is None:
+            return Reply(404)
+        return Reply(200, b"", f'"{hashlib.md5(b, usedforsecurity=False).hexdigest()}"', len(b))
 
 
 def sealed_session(root: Path) -> Path:

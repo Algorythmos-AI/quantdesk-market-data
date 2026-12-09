@@ -1,6 +1,6 @@
 # Ported from trading-lab-research@96b66c09 src/wt/ops/r2.py; changes: httpx without redirects instead of requests, credentials only from qd_ secret files (never the environment), https only, no lease or clock helpers.
-"""A minimal S3 client for Cloudflare R2 (AWS Signature V4): GET, and PUT with If-Match / If-None-Match (a conditional
-create is what makes the tape archive write-once)."""
+"""A minimal S3 client for Cloudflare R2 (AWS Signature V4): GET, HEAD, and PUT with If-Match / If-None-Match (a
+conditional create is what makes the tape archive write-once)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class Response:
     status: int
     body: bytes
     etag: str | None
+    size: int | None = None  # Content-Length, when it is plain digits (a HEAD's answer: the object's size)
 
 
 def _hmac(key: bytes, msg: str) -> bytes:
@@ -109,10 +110,16 @@ class R2:
             dt.datetime.now(dt.UTC),
         )
         r = self._client.request(method, f"https://{host}{path}", content=body or None, headers=signed)
-        return Response(r.status_code, r.content, strong_etag(r.headers.get("ETag")))
+        length = r.headers.get("Content-Length", "")
+        size = int(length) if length.isascii() and length.isdigit() else None
+        return Response(r.status_code, r.content, strong_etag(r.headers.get("ETag")), size)
 
     def get(self, bucket: str, key: str) -> Response:
         return self._request("GET", bucket, key)
+
+    def head(self, bucket: str, key: str) -> Response:
+        """The object's size and ETag, without its bytes."""
+        return self._request("HEAD", bucket, key)
 
     def put(
         self,

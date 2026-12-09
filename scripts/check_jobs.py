@@ -3,7 +3,8 @@
     python scripts/check_jobs.py jobs.yaml
 
 The schema is the renderer's own; here we also require project `market-data`, service `job`, arguments the image
-accepts, and the jobs the plan names at their New York times (probe 06:30, archive 17:00, liveness every 5 minutes 04:00-20:00).
+accepts, and the jobs the plan names at their New York times (probe 06:30, archive 17:00, liveness every 5 minutes
+04:00-20:00, the tape prune 20:30, after the archive and outside the session).
 """
 
 from __future__ import annotations
@@ -18,10 +19,12 @@ from jsonschema import Draft202012Validator
 
 SCHEMA = Path(__file__).resolve().parent / "jobs.schema.json"
 COMMANDS = {"probe", "archive", "live"}
+PRUNE = ["prune", "--delete"]  # the one job with a flag: the prune that deletes (a timer has no use for the listing)
 REQUIRED = {
-    "entitlement-probe": ("Mon..Fri 06:30", "probe"),
-    "tape-archive": ("Mon..Fri 17:00", "archive"),
-    "liveness-ping": ("Mon..Fri 04..19:00/5:00", "live"),
+    "entitlement-probe": ("Mon..Fri 06:30", ["probe"]),
+    "tape-archive": ("Mon..Fri 17:00", ["archive"]),
+    "liveness-ping": ("Mon..Fri 04..19:00/5:00", ["live"]),
+    "tape-prune": ("Mon..Fri 20:30", PRUNE),
 }
 
 
@@ -37,14 +40,15 @@ def problems(doc: Any) -> list[str]:
         seen[j["name"]] = j
         if j["project"] != "market-data" or j["service"] != "job":
             out.append(f"{j['name']}: project must be market-data and service job")
-        if not set(j.get("args", [])) <= COMMANDS or len(j.get("args", [])) != 1:
-            out.append(f"{j['name']}: args must be exactly one of {sorted(COMMANDS)}")
-    for name, (cal, arg) in REQUIRED.items():
+        args = j.get("args", [])
+        if args != PRUNE and (not set(args) <= COMMANDS or len(args) != 1):
+            out.append(f"{j['name']}: args must be exactly one of {sorted(COMMANDS)}, or {PRUNE}")
+    for name, (cal, want) in REQUIRED.items():
         j = seen.get(name)
         if j is None:
             out.append(f"{name}: missing")
-        elif j["calendar"] != cal or j.get("args") != [arg]:
-            out.append(f"{name}: must run '{arg}' at '{cal}'")
+        elif j["calendar"] != cal or j.get("args") != want:
+            out.append(f"{name}: must run '{' '.join(want)}' at '{cal}'")
     return out
 
 

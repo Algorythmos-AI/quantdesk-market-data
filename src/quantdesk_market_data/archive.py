@@ -1,9 +1,11 @@
-# Ported from trading-lab-research@96b66c09 src/wt/lab/archive.py; changes: gzip JSONL sessions sealed by tape.py, bucket and credentials from qd_ secret files and QD_MD_TAPE_BUCKET, upload and verify only (no prune or weekly check).
+# Ported from trading-lab-research@96b66c09 src/wt/lab/archive.py; changes: gzip JSONL sessions sealed by tape.py, bucket and credentials from qd_ secret files and QD_MD_TAPE_BUCKET, upload and verify only (prune: prune.py).
 """The tape's archive: each sealed session uploaded write-once, verified, and only then marked with a receipt.
 
 Every object is a conditional create (`If-None-Match: *`); an object that already exists must hold the same bytes.
 Every part is uploaded, the manifest last, so a bucket holding a manifest holds the whole session. Receipts are kept
-in `<tape root>/receipts/<session>.json`. Nothing is ever deleted from disk or from the bucket by this module.
+in `<tape root>/receipts/<session>.json`. This module deletes nothing, on disk or in the bucket. Local session folders
+are deleted only by `prune.py` (the `prune --delete` command), and only against these receipts; nothing in this
+repository ever deletes from the bucket.
 """
 
 from __future__ import annotations
@@ -147,10 +149,17 @@ def upload(folder: Path, store: Store, bucket: str, deadline: float | None = Non
 
 
 def upload_all(root: Path, store: Store, bucket: str, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Every sealed session without a receipt for this bucket. One bad session never stops the others."""
+    """Every sealed session without a receipt for this bucket. One bad session never stops the others, and a
+    session whose folder vanished after it was listed is reported `skipped`, not failed."""
     out = []
     for f in sealed(root):
-        if receipt_ok(f, bucket):
+        try:  # a session listed a moment ago may be gone (removed from local disk since): skip it, go on
+            if not (f / MANIFEST).exists():
+                raise FileNotFoundError
+            if receipt_ok(f, bucket):
+                continue
+        except (FileNotFoundError, NotADirectoryError):  # any other error is not a vanished folder: it is raised
+            out.append({"session": f.name, "verified": False, "skipped": True, "problems": ["session folder gone"]})
             continue
         try:
             out.append(upload(f, store, bucket, deadline))

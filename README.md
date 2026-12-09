@@ -51,9 +51,84 @@ The container (`python -m quantdesk_market_data <command>`):
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
 | `live` | job `liveness-ping`, every 5 min 04:00-20:00 New York | `GET /health` on the service (`QD_MD_SELF_URL`, default `http://market-data:8081`); 200 (ok or degraded) pings `qd-market-data-live`, anything else pings `/fail` |
 | `p2-report --day YYYY-MM-DD` | `make p2-report DAY=...` | prints numbers and codes only (entitlement results, stream uptime per feed, tape parts and sizes, 429 count, heartbeat count, event-loop lag, tape writer backpressure) for the P2 session record |
+| `prune` / `prune --delete` | job `tape-prune` (`prune --delete`), 20:30 New York, Mon-Fri; `make tape-prune` lists by hand | lists, or with `--delete` removes from local disk, the tape sessions older than `QD_MD_TAPE_RETENTION_DAYS` (default 7) whose every file is accounted for by a verified upload receipt and confirmed in the bucket; see "Tape prune" |
 
 `probe` and `archive` also ping `qd-market-data-probe` and `qd-market-data-archive` with their exit code (core's
-`HealthChecks`, key `qd_hc_ping_key`, proxy `QD_PROXY_URL`); a ping never changes an exit code.
+`HealthChecks`, key `qd_hc_ping_key`, proxy `QD_PROXY_URL`); a ping never changes an exit code. An archive run the
+tape lock refuses pages (`md-archive-locked`, priority 4, the priority of a failed upload); the next run that goes
+ahead resolves it.
+
+### Tape prune
+
+The recorder and the archive job never delete anything. `prune` is the only thing that removes tape from local disk.
+The `tape-prune` job runs `prune --delete` at 20:30 New York on weekdays: after the 17:00 archive (whose timeout
+ends it by 17:30) and outside the 04:00-20:00 recording window. Without `--delete` it only lists (no lock, no write,
+no secret, no request to the bucket).
+
+A session folder is deleted only when all of this holds; otherwise the whole session is kept:
+
+- **Retention.** Its 17:00 New York close is strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago. Not set,
+  the variable is 7 (about five sessions on disk; the disk fills in about ten). A value that is set, an empty one
+  included, must be plain digits from 1 to 3650 (no sign, padding or leading zero): otherwise the command exits 2
+  (`TAPE_RETENTION_INVALID`) and looks at nothing; it never falls back to the default. It also exits 2 without
+  `QD_MD_TAPE_BUCKET` (`TAPE_BUCKET_UNSET`).
+- **Not in use.** It is a real folder (a link or a file with a date for a name is never entered and never counts as
+  a session); it is sealed; it is not the current session, the newest session folder or the newest sealed one; the
+  session folder after it is sealed, so the next seal always finds the manifest it chains to; it holds no `*.tmp`.
+- **Receipt.** `receipts/<session>.json` is a verified receipt for the configured bucket, and for every part and the
+  manifest it holds an object whose key is exactly `tape/<session>/<file>`, whose `bytes` equals the file's size and
+  whose `sha256` equals the file's sha256, both read again at prune time. The manifest must list exactly those parts.
+  `calendar-degraded.json` is never uploaded; it is deleted only when the receipted manifest records the same
+  `calendar` and `window`. Any other file, a symlink or a folder inside the session keeps it.
+
+- **The bucket.** With `--delete`, after the local checks pass and before anything is moved or unlinked, the bucket
+  is asked (a HEAD, with the archive's R2 credentials) for every file about to be deleted: the object at
+  `tape/<session>/<file>` must exist (`PRUNE_REMOTE_MISSING`) with the receipt's size
+  (`PRUNE_REMOTE_SIZE_MISMATCH`), and when its ETag is an md5 (one PUT, as the archive writes), the local file's md5
+  (`PRUNE_REMOTE_CHECKSUM_MISMATCH`). A request that fails or an answer other than 200 or 404 keeps the session
+  (`PRUNE_REMOTE_UNREACHABLE`, `PRUNE_REMOTE_UNREADABLE` for an answer without a size). This holds for a session in
+  the root and for one an earlier run left under `tape/pruning/`. The check is on unless
+  `QD_MD_TAPE_PRUNE_REMOTE_CHECK` is exactly `0`; while it is on, `prune --delete` without the R2 credential files
+  exits 2 (`TAPE_PRUNE_REMOTE_UNSET`) and deletes nothing.
+
+`prune --delete` and the archive job each hold `tape/tape.lock` (an exclusive, non-blocking lock) for their whole
+run; whichever finds it held exits 2 (`TAPE_LOCKED`) and does nothing. An archive run skipped this way is not
+retried: the next scheduled run uploads what it left. The lock file is opened read-only and created with mode 0644
+whatever the umask, so a prune run by another user never leaves a file the archive job cannot lock; its owner is
+never changed. A lock error that is not a held lock is `TAPE_LOCK_FAILED`; a lock file that cannot be opened is
+`TAPE_LOCK_UNAVAILABLE`. On a read-only file system, where no lock file can be created and no prune can run, the
+archive job runs without the lock.
+
+A session leaves the tape root in one rename to `tape/pruning/<session>`, is checked against the receipt a second
+time there, and is unlinked, the manifest last and only when it is the one file left.
+`receipts/<session>.pruned.json` is the record: `pruning` while under way; `pruned` with the file count and bytes
+when the folder is gone; `kept` with a reason code when it is whole in the tape root; `partial` with a reason code
+when it is held under `tape/pruning/`, where the count and bytes are those of the receipted files already unlinked.
+
+A folder under `tape/pruning/` that is not deleted (it changed on the way, a step failed, the retention was raised)
+goes back to the root only when it is complete and receipted, exactly as a session in the root must be. Any other
+folder stays there (`PRUNE_HELD`, record `partial`), so the root never holds a session with files missing. A later
+`prune --delete` finishes a held folder once it is past the retention and every file left in it is receipted; a
+file without a receipt is never deleted, and the folder waits until the owner has dealt with that file by hand.
+
+Every `prune --delete` first makes the `pruning` records say what the disk says, and closes a `partial` record
+whose folder is no longer anywhere on local disk: `pruned`, with the counts it had (what the prune unlinked; a
+folder removed by hand is not counted) and reason `PRUNE_CLOSED_BY_RECONCILE`. If `tape/pruning/` exists and
+cannot be opened or listed, the run exits 2 (`TAPE_PRUNING_UNREADABLE`). A `pruned` record is never overwritten: a
+session restored into the root after a prune is kept (`PRUNE_RECORD_SAYS_PRUNED`) and stays unprunable until its
+`receipts/<session>.pruned.json` is removed by hand. Receipts, records and `chain-head.json` are kept. One
+structured log line per session carries its date, action, file count, bytes, reason codes and, for a failed step,
+the errno name. Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or
+deleted (the line names the code); 2: refused. A deleting run is never silent: a refusal pages `md-prune-refused`
+with its code, a session past retention kept unproven pages `md-prune-unproven` with the session's date and its code,
+and a clean run resolves both (priority 4, as the archive's failures); it also pings `qd-market-data-prune` with its
+exit code. A listing by hand neither pages nor pings.
+
+After the first deploy with the bucket check (it has not yet met the real R2), run one deleting pass by hand
+(`docker compose -p qd-market-data run --rm job prune --delete`) and read its log before relying on the timer: the
+`tape prune` line's `deleted_sessions`, and any session line whose codes include `PRUNE_REMOTE_UNREADABLE` (an
+answer without a size), `PRUNE_REMOTE_UNREACHABLE` or `PRUNE_UNREADABLE`. `p2-report` reports a pruned day as `present=no pruned=yes` and a
+held one as `present=no partial=yes`, or `present=no held=yes` when nothing was unlinked from it.
 
 ### calendar: degraded
 
@@ -73,7 +148,7 @@ the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, 
 and the first full gap check.
 
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_HOST` (bind address, `0.0.0.0`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
-`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
+`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_TAPE_RETENTION_DAYS` (7 when not set; read only by `prune`, which refuses a set value, empty included, that is not plain digits 1 to 3650), `QD_MD_TAPE_PRUNE_REMOTE_CHECK` (on; `0` turns off the prune's HEAD check), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
 Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
 `qd_hc_ping_key` (healthchecks pings); `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).

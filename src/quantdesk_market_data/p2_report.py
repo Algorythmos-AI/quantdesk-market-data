@@ -7,6 +7,7 @@ stream states, REST 429s, entitlement probes), the 06:30 probe job's `entitlemen
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import gzip
 import json
@@ -23,7 +24,18 @@ WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
 def _tape(root: Path, session: str) -> list[str]:
     folder = root / session
     if not folder.is_dir():  # no part ever written (the disk latch, say) or pruned: its drops still show
-        out = [f"tape session={session} present=no"]
+        try:  # the prune's record: a session it removed from local disk is pruned, not missing
+            rec = json.loads((root / "receipts" / f"{session}.pruned.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = None
+        if isinstance(rec, dict) and rec.get("state") == "pruned":
+            out = [f"tape session={session} present=no pruned=yes files={rec.get('files')} bytes={rec.get('bytes')}"]
+        elif isinstance(rec, dict) and rec.get("state") == "partial":  # held by the prune, not finished
+            done = f"unlinked_files={rec.get('files')} unlinked_bytes={rec.get('bytes')}"
+            word = "held" if rec.get("files") == 0 else "partial"  # held: nothing unlinked, the session is whole
+            out = [f"tape session={session} present=no {word}=yes {done}"]
+        else:
+            out = [f"tape session={session} present=no"]
         if dropped_path(root, session).exists():
             out.append(_dropped(root, session, None))
         return out
@@ -44,7 +56,10 @@ def _tape(root: Path, session: str) -> list[str]:
                     rows += sum(1 for _ in f)
             except OSError:
                 pass
-        size = sum(p.stat().st_size for p in parts)
+        size = 0
+        for p in parts:
+            with contextlib.suppress(OSError):  # gone since it was listed
+                size += p.stat().st_size
         out.append(f"tape session={session} feed={feed} parts={len(parts)} bytes={size} rows={rows}")
     return out
 

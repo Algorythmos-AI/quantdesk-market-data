@@ -11,8 +11,10 @@ the unflushed buffer; a part is never rewritten, and a restart continues at the 
 every part with its sha256 and row count and the previous manifest's sha256 (a chain), and is written last,
 atomically; an event for a sealed session is dropped and counted (nothing already sealed changes); recording stops,
 with a page, when the disk has less than the configured free space, and every row refused from then on is counted
-(`disk`). Parts are cut at about `FLUSH_ROWS` rows per flush, so a part's grouping of rows can differ from before
-(each part is still a complete gzip JSONL file with the same line bytes; readers take all parts in order).
+(`disk`); the flush asks again at most once a minute and recording resumes, with the page resolved, once free space
+is back above the minimum plus `DISK_CLEAR_MARGIN_BYTES`. Parts are cut at about `FLUSH_ROWS` rows per flush, so a
+part's grouping of rows can differ from before (each part is still a complete gzip JSONL file with the same line
+bytes; readers take all parts in order).
 
 Writing is off the caller's thread once `start_writer()` is called (the service does; the archive job does not): a
 full buffer wakes one dedicated writer thread, which flushes everything buffered, as parts of about `FLUSH_ROWS` rows
@@ -26,8 +28,10 @@ session key is cached until the session's 17:00 boundary, and whether a session 
 once a second per session (this recorder's own `seal` marks it at once). Before every part the writer takes the
 session's flock (`<root>/locks/<session>.lock`, outside the session folder), asks for the manifest and writes the part
 under it; `seal` writes the manifest under the same flock. So in any process a part lands before the manifest (and is
-listed in it) or not at all (its rows are counted late). The lock files are kept (empty, one per session): removing a
-flock file safely needs every user of it to agree, and #17's prune is the place to delete it with its session.
+listed in it) or not at all (its rows are counted late). The lock files are kept (empty, one per session), the prune
+included: removing a flock file safely needs every user of it to agree, so nothing deletes `locks/` or `dropped/`.
+A session the prune has taken (its `receipts/<session>.pruned.json` exists) is closed like a sealed one: its folder is
+never made again, and rows for it are counted late.
 
 Backpressure is bounded and explicit. With `MAX_PENDING_PARTS` parts' worth of rows waiting the writer is behind:
 the caller still only wakes it, and `behind` counts it. Memory is bounded in bytes, by one total: each buffered frame
@@ -86,7 +90,7 @@ from typing import Any, Final
 
 from quantdesk_core.clock import ET, et, require_aware
 
-from quantdesk_market_data.pages import Pages, page
+from quantdesk_market_data.pages import Pages, page, recovered
 from quantdesk_market_data.window import fixed_window
 
 log = logging.getLogger("qd")
@@ -95,6 +99,8 @@ HEAD: Final = "chain-head.json"
 DEGRADED_MARK: Final = "calendar-degraded.json"  # written beside the parts while no real calendar is loaded
 SESSION_ROLL_HHMM: Final = "17:00"
 MIN_FREE_BYTES: Final = 2 * 1024**3
+DISK_RECHECK_S: Final = 60.0  # while the disk-low latch is set, free space is asked again at most this often
+DISK_CLEAR_MARGIN_BYTES: Final = 1024**3  # the latch clears once free space is the minimum plus this margin
 FLUSH_ROWS: Final = 5000
 MAX_PENDING_PARTS: Final = 40  # the writer's high-water mark, in parts of FLUSH_ROWS: beyond it the writer is behind
 ROW_BYTES: Final = 1024  # memory a buffered row is counted at (measured: 986 B for a SIP event, 462 B for OPRA)
@@ -185,6 +191,12 @@ def add_dropped(root: Path, session: str, counts: dict[str, int]) -> dict[str, i
     return total
 
 
+def prune_record_path(root: Path, session: str) -> Path:
+    """The prune's record of a session (`prune.py`). It is written before the folder leaves the root, so a session
+    with one, whatever its state, is closed: no row may be written for it again."""
+    return root / "receipts" / f"{session}.pruned.json"
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -257,6 +269,7 @@ class TapeRecorder:
         self._wake = threading.Event()  # a full buffer is waiting for the writer
         self._idle = threading.Event()  # the writer has written everything it was woken for
         self.stopped_for_disk = False
+        self._disk_checked_at = 0.0  # monotonic time free space was last asked while the latch was set
         self.late_dropped = 0
         self.disk_dropped = 0  # rows refused while the disk-low latch is set
         self.backlog_dropped = 0  # rows refused at the bound while the writer held the io lock (the caller never waits)
@@ -427,6 +440,10 @@ class TapeRecorder:
         self._unsealed_at[session] = now
         return False
 
+    def _closed(self, session: str) -> bool:
+        """Sealed (its manifest is there) or taken by the prune (its record is there): rows for it are late."""
+        return (self.root / session / MANIFEST).exists() or prune_record_path(self.root, session).exists()
+
     def _add(self, stream: str, at: dt.datetime, events: tuple[Any, ...], size: int = 0) -> None:
         if not events:
             return
@@ -496,7 +513,24 @@ class TapeRecorder:
     def flush(self) -> int:
         """Write every buffer as a new part. Returns rows written. Never raises: a failure is kept in `last_error`."""
         with self._io_lock:
+            self._recheck_disk()
             return self._flush()
+
+    def _recheck_disk(self) -> None:
+        """While the disk-low latch is set, ask for free space at most once every `DISK_RECHECK_S` (from the flush,
+        never on the caller's thread), and clear the latch once it is back above the minimum plus a margin. Rows
+        refused while it was set stay counted (`disk`)."""
+        if not self.stopped_for_disk or self._monotonic() - self._disk_checked_at < DISK_RECHECK_S:
+            return
+        self._disk_checked_at = self._monotonic()
+        try:
+            free = self._free(self.root)
+        except OSError:
+            return
+        if free >= self._min_free + DISK_CLEAR_MARGIN_BYTES:
+            self.stopped_for_disk = False
+            log.info("tape disk latch cleared", extra={"free_bytes": free})
+            recovered(self._pages, "md-tape-disk", "TAPE_DISK_LOW")
 
     def close(self) -> int:
         """Stop the writer and write everything, held parts included, whatever the retry time. Rows that still cannot
@@ -539,7 +573,7 @@ class TapeRecorder:
                         part.append(frames.popleft())
                         rows += len(part[-1][1])
                         charge += part[-1][2]
-                    if session in self._sealed or (self.root / session / MANIFEST).exists():  # sealed (archive job)
+                    if session in self._sealed or self._closed(session):  # sealed (archive job) or pruned
                         self._sealed.add(session)
                         self._drop(session, "late", rows)
                     elif self._held_bytes >= self._max_held_bytes:  # the disk has failed for long: the memory bound
@@ -581,14 +615,16 @@ class TapeRecorder:
                 folder = self.root / session
                 while queue:
                     body, rows = queue[0]
-                    folder.mkdir(parents=True, exist_ok=True)
+                    self.root.mkdir(parents=True, exist_ok=True)  # the root; the session folder waits for the check
                     if self._free(self.root) < self._min_free:
+                        if not self.stopped_for_disk:
+                            self._disk_checked_at = self._monotonic()
                         self.stopped_for_disk = True
                         page(self._pages, "md-tape-disk", "TAPE_DISK_LOW", 5)
                         self._mark_held()  # the rows stay held: no other process may seal over them
                         return written
                     with session_lock(self.root, session):  # no seal, in any process, between the check and the write
-                        if (folder / MANIFEST).exists():
+                        if self._closed(session):  # checked before the folder is made: a pruned one never returns
                             self._sealed.add(session)
                             with self._lock:
                                 for b, r in queue:
@@ -598,6 +634,7 @@ class TapeRecorder:
                                 queue.clear()
                             self._drop(session, "late", dropped)
                             break
+                        folder.mkdir(parents=True, exist_ok=True)
                         self._mark_degraded(folder, session)
                         n = self._part_number(folder, session, stream)
                         atomic_write(folder / f"{stream}-{n:04d}.jsonl.gz", body)
@@ -628,6 +665,8 @@ class TapeRecorder:
         with self._lock:
             held = [(k, sum(r for _, r in q)) for k, q in self._held.items() if q]
         for (session, stream), rows in held:
+            if prune_record_path(self.root, session).exists():
+                continue  # pruned since its rows were held: no folder is made for it (the write counts them late)
             try:
                 (self.root / session).mkdir(parents=True, exist_ok=True)
                 atomic_write(self.root / session / f"{stream}{HELD_MARK_SUFFIX}", f'{{"rows":{rows}}}\n'.encode())
