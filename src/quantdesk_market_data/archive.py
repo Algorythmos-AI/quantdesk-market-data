@@ -80,7 +80,7 @@ def bucket_of(env: Mapping[str, str]) -> str:
 
 
 def put_once(store: Store, bucket: str, key: str, body: bytes) -> str | None:
-    """None when the object now holds exactly `body`; otherwise why not. One try each, no retry (`upload` retries)."""
+    """None when the object now holds exactly `body`; otherwise why not. One try each, no retry (`upload` does not use it)."""
     r = store.put(bucket, key, body, if_none_match="*")
     if r.status in (200, 201):
         etag = (r.etag or "").strip('"')
@@ -273,7 +273,7 @@ def upload(
         "parts_present": 0,
         "parts_total": len(names),
     }
-    if deadline is not None and clock() > deadline:  # before the session is hashed, which takes minutes at 5 GiB
+    if deadline is not None and clock() > deadline:  # before the session is hashed (every part is read)
         return {**out, "verified": False, "problems": ["deadline"], "code": "deadline", "index": 0}
     problems = verify(folder)
     if problems:

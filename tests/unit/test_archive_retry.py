@@ -1,6 +1,6 @@
 """The tape archive under a flaky bucket: per-object retries, resume by HEAD, the cause logged, the deadline kept.
 
-The failure this file names (2026-12-08): one ~5 GiB session, thousands of parts, one PUT each. A single 429, 5xx or
+The failure this file names: one ~5 GiB session, thousands of parts, one PUT each. A single 429, 5xx or
 transport error on one part failed the whole session; the cause was never logged; the next run re-sent every part
 already in the bucket and read each one back in full; and the session was hashed before the deadline was looked at.
 """
