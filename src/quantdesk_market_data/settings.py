@@ -32,8 +32,8 @@ class Settings:
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
-    # The prune's retention as written (default 7 days, which the 20:30 tape-prune job runs with when the owner sets
-    # none), or None. Not parsed here: only the prune command reads it (`prune.retention_days`), so a wrong value
+    # The prune's retention as written (default 7 days, which the 20:30 tape-prune job runs with when the variable is
+    # not set; set but empty is malformed and refused), or None. Not parsed here: only the prune command reads it (`prune.retention_days`), so a wrong value
     # refuses that command (it never falls back to the default) and never stops the service.
     tape_retention_days: str | None = DEFAULT_TAPE_RETENTION_DAYS
     # Before deleting, the prune asks the bucket (a HEAD per object) that each file is there with the receipt's size
@@ -96,7 +96,8 @@ class Settings:
                 h for h in e.get("QD_MD_CALENDAR_INTERNAL_HOSTS", "execution").split(",") if h
             ),
             tape_bucket=e.get("QD_MD_TAPE_BUCKET") or None,
-            tape_retention_days=e.get("QD_MD_TAPE_RETENTION_DAYS") or DEFAULT_TAPE_RETENTION_DAYS,
+            # unset is the default; set (even empty) is the owner's value, and an empty one is refused by the prune
+            tape_retention_days=e.get("QD_MD_TAPE_RETENTION_DAYS", DEFAULT_TAPE_RETENTION_DAYS),
             tape_prune_remote_check=e.get("QD_MD_TAPE_PRUNE_REMOTE_CHECK") != "0",
             entitlement_recheck_s=float(e.get("QD_MD_ENTITLEMENT_RECHECK_S", "600")),
             p2_symbols=syms,

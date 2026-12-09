@@ -75,11 +75,11 @@ _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW
 
 
 def retention_days(raw: str | None) -> int:
-    """The owner's retention, in whole days. No default: unset is a refusal, and so is anything but plain digits
-    from 1 to 3650 exactly as written (no sign, no padding, no leading zero: a value that needs interpreting is not
-    one to delete by)."""
-    if raw is None or not raw.strip():
-        raise PruneRefused("TAPE_RETENTION_UNSET", "QD_MD_TAPE_RETENTION_DAYS is not set; there is no default")
+    """The owner's retention, in whole days (`Settings` gives 7 when the variable is not set). None is a refusal, and
+    so is anything but plain digits from 1 to 3650 exactly as written, an empty value included (no sign, no padding,
+    no leading zero: a value that needs interpreting is not one to delete by)."""
+    if raw is None:
+        raise PruneRefused("TAPE_RETENTION_UNSET", "no retention reached the prune")
     if not _RETENTION.fullmatch(raw) or not 1 <= int(raw) <= MAX_RETENTION_DAYS:
         raise PruneRefused("TAPE_RETENTION_INVALID", "QD_MD_TAPE_RETENTION_DAYS must be plain digits, 1 to 3650")
     return int(raw)

@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 import yaml
+from quantdesk_core.sanitise import is_page_safe
 
 from quantdesk_market_data import logs
 from quantdesk_market_data.__main__ import _prune, main
@@ -181,20 +182,29 @@ def test_an_unsealed_session_is_kept_whatever_its_age(tmp_path: Path) -> None:
 
 
 # ---- retention ----
-@pytest.mark.parametrize("raw", [None, "", "  "])
-def test_prune_refuses_a_retention_that_is_unset_in_code(tmp_path: Path, raw: str | None) -> None:
+def test_prune_refuses_a_retention_that_is_unset_in_code(tmp_path: Path) -> None:
     archived(tmp_path / "tape")
     before = tree(tmp_path)
     with pytest.raises(PruneRefused) as e:
-        retention_days(raw)
+        retention_days(None)
     assert e.value.codes == ("TAPE_RETENTION_UNSET",)
-    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days=raw)
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days=None)
     assert _prune(s, True, NOW) == 2 and tree(tmp_path) == before
-    # the environment cannot leave it unset: no value, or an empty one, is the default (7 days, the timer's)
-    assert (
-        Settings().tape_retention_days == "7"
-        and Settings.from_env({"QD_MD_TAPE_RETENTION_DAYS": ""}).tape_retention_days == "7"
+    assert Settings().tape_retention_days == "7" and Settings.from_env({}).tape_retention_days == "7"  # not set: 7
+
+
+@pytest.mark.parametrize("raw", ["", "  "])
+def test_a_retention_set_but_empty_is_malformed_and_refused_not_the_default(tmp_path: Path, raw: str) -> None:
+    archived(tmp_path / "tape")
+    before = tree(tmp_path)
+    s = Settings.from_env(
+        {"QD_MD_DATA_DIR": str(tmp_path), "QD_MD_TAPE_BUCKET": BUCKET, "QD_MD_TAPE_RETENTION_DAYS": raw}
     )
+    assert s.tape_retention_days == raw  # what the owner wrote, not 7
+    with pytest.raises(PruneRefused) as e:
+        retention_days(raw)
+    assert e.value.codes == ("TAPE_RETENTION_INVALID",)
+    assert _prune(s, True, NOW) == 2 and tree(tmp_path) == before
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "abc", "1.5", "7d", "0x10", "\u0667"])
@@ -1404,3 +1414,61 @@ def test_an_archive_refused_by_the_tape_lock_pages_like_a_failed_upload_and_reso
     assert "tape_locked" in pages.fired[0][2].lower()
     assert entry._archive(s, tmp_path / "x", store) == 0
     assert "md-archive-locked" in [k for k, _, _ in pages.resolved]
+
+
+# ---- the nightly prune is not silent: pages and a healthchecks ping ----
+def test_the_deleting_prune_pages_a_refusal_and_an_unproven_session_and_resolves_on_a_clean_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from quantdesk_market_data import __main__ as entry
+    from tests.helpers import RecordingPages
+
+    pages = RecordingPages()
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    store = archived(tmp_path / "tape")
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
+    # a listing by hand never pages, even when refused
+    assert _prune(Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="x"), False, NOW) == 2
+    assert pages.fired == []
+    # refused: no R2 credentials for the bucket check
+    assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 2
+    assert [(k, p) for k, _, _, p in pages.fired] == [("md-prune-refused", 4)]
+    assert "tape_prune_remote_unset" in pages.fired[-1][2]
+    # a session past retention kept unproven: the page names the session and the code
+    body = store.objects.pop(_key("sip-0001.jsonl.gz"))
+    assert _prune(s, True, NOW, store=store) == 1
+    assert pages.fired[-1][0] == "md-prune-unproven" and pages.fired[-1][3] == 4
+    assert "prune_remote_missing" in pages.fired[-1][2] and OLD in pages.fired[-1][2]
+    for _, title, message, _ in pages.fired:
+        assert is_page_safe(title) and is_page_safe(message)
+    # a clean run resolves both
+    store.objects[_key("sip-0001.jsonl.gz")] = body
+    assert _prune(s, True, NOW, store=store) == 0
+    assert {"md-prune-refused", "md-prune-unproven"} <= {k for k, _, _ in pages.resolved}
+
+
+def test_the_deleting_prune_pings_its_healthchecks_check_and_the_listing_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_market_data import __main__ as entry
+    from quantdesk_market_data import pings
+
+    sent: list[tuple[str, int]] = []
+
+    def report(hc: object, slug: str, rc: int) -> bool:
+        sent.append((slug, rc))
+        return True
+
+    monkeypatch.setattr(pings, "report", report)
+    monkeypatch.setattr(entry, "SECRETS_DIR", tmp_path / "no-secrets")
+    archived(tmp_path / "tape")
+    for k, v in {"QD_MD_DATA_DIR": str(tmp_path), "QD_MD_TAPE_BUCKET": BUCKET}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("QD_MD_TAPE_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("QD_MD_TAPE_PRUNE_REMOTE_CHECK", raising=False)
+    assert main(["prune"]) == 0 and sent == []
+    assert main(["prune", "--delete"]) == 2  # no R2 credentials: refused, and the check is told
+    assert sent == [("qd-market-data-prune", 2)] and pings.PRUNE == "qd-market-data-prune"

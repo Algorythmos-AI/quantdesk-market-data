@@ -67,9 +67,9 @@ no secret, no request to the bucket).
 
 A session folder is deleted only when all of this holds; otherwise the whole session is kept:
 
-- **Retention.** Its 17:00 New York close is strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago. Unset or
-  empty, the variable is 7 (about five sessions on disk; the disk fills in about ten). A value that is set must be
-  plain digits from 1 to 3650 (no sign, padding or leading zero): otherwise the command exits 2
+- **Retention.** Its 17:00 New York close is strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago. Not set,
+  the variable is 7 (about five sessions on disk; the disk fills in about ten). A value that is set, an empty one
+  included, must be plain digits from 1 to 3650 (no sign, padding or leading zero): otherwise the command exits 2
   (`TAPE_RETENTION_INVALID`) and looks at nothing; it never falls back to the default. It also exits 2 without
   `QD_MD_TAPE_BUCKET` (`TAPE_BUCKET_UNSET`).
 - **Not in use.** It is a real folder (a link or a file with a date for a name is never entered and never counts as
@@ -119,7 +119,15 @@ session restored into the root after a prune is kept (`PRUNE_RECORD_SAYS_PRUNED`
 `receipts/<session>.pruned.json` is removed by hand. Receipts, records and `chain-head.json` are kept. One
 structured log line per session carries its date, action, file count, bytes, reason codes and, for a failed step,
 the errno name. Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or
-deleted (the line names the code); 2: refused. `p2-report` reports a pruned day as `present=no pruned=yes` and a
+deleted (the line names the code); 2: refused. A deleting run is never silent: a refusal pages `md-prune-refused`
+with its code, a session past retention kept unproven pages `md-prune-unproven` with the session's date and its code,
+and a clean run resolves both (priority 4, as the archive's failures); it also pings `qd-market-data-prune` with its
+exit code. A listing by hand neither pages nor pings.
+
+After the first deploy with the bucket check (it has not yet met the real R2), run one deleting pass by hand
+(`docker compose -p qd-market-data run --rm job prune --delete`) and read its log before relying on the timer: the
+`tape prune` line's `deleted_sessions`, and any session line whose codes include `PRUNE_REMOTE_UNREADABLE` (an
+answer without a size), `PRUNE_REMOTE_UNREACHABLE` or `PRUNE_UNREADABLE`. `p2-report` reports a pruned day as `present=no pruned=yes` and a
 held one as `present=no partial=yes`, or `present=no held=yes` when nothing was unlinked from it.
 
 ### calendar: degraded
@@ -138,7 +146,7 @@ the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, 
 and the first full gap check.
 
 Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_HOST` (bind address, `0.0.0.0`), `QD_MD_PORT` (8081), `QD_MD_BUDGET_PER_MIN` (1000),
-`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_TAPE_RETENTION_DAYS` (7; read only by `prune`, which refuses a value that is not plain digits 1 to 3650), `QD_MD_TAPE_PRUNE_REMOTE_CHECK` (on; `0` turns off the prune's HEAD check), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
+`QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_TAPE_RETENTION_DAYS` (7 when not set; read only by `prune`, which refuses a set value, empty included, that is not plain digits 1 to 3650), `QD_MD_TAPE_PRUNE_REMOTE_CHECK` (on; `0` turns off the prune's HEAD check), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
 Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
 `qd_hc_ping_key` (healthchecks pings); `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).

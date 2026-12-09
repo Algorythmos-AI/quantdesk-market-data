@@ -1,6 +1,7 @@
 """Dead-man pings to healthchecks.io for the jobs and the liveness check, through core's `HealthChecks`.
 
-Slugs: `qd-market-data-live` (the liveness job, every 5 minutes), `qd-market-data-probe` and `qd-market-data-archive`.
+Slugs: `qd-market-data-live` (the liveness job, every 5 minutes), `qd-market-data-probe`, `qd-market-data-archive`
+and `qd-market-data-prune`.
 The key is the secret file `qd_hc_ping_key`; the proxy is `QD_PROXY_URL`. A ping never raises and never changes an
 exit code; a missing key means no pings (logged once), not a failed job."""
 
@@ -18,6 +19,7 @@ log = logging.getLogger("qd")
 LIVE: Final = "qd-market-data-live"
 PROBE: Final = "qd-market-data-probe"
 ARCHIVE: Final = "qd-market-data-archive"
+PRUNE: Final = "qd-market-data-prune"  # the deleting prune (the 20:30 tape-prune job); a listing by hand never pings
 HOST_ID: Final = "market-data"
 
 

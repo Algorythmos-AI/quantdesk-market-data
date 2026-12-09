@@ -29,6 +29,7 @@ import httpx
 from quantdesk_core.alerts import Alerts, Pager
 from quantdesk_core.config import SECRETS_DIR
 from quantdesk_core.errors import FailClosedError
+from quantdesk_core.sanitise import day as page_day
 
 from quantdesk_market_data import logs, pings
 from quantdesk_market_data.archive import bucket_of, upload_all
@@ -37,7 +38,7 @@ from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
-from quantdesk_market_data.prune import Remote, retention_days
+from quantdesk_market_data.prune import Remote, Verdict, retention_days
 from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
@@ -161,7 +162,11 @@ def _prune(
     reaches no bucket and reads no secret. With `delete`, unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`, every file is
     first confirmed in the bucket (a HEAD, with the archive's R2 credentials). 0: nothing past retention is left
     unproven. 1: a session past retention could not be proven or deleted (it is kept). 2: refused (no retention, no
-    bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted."""
+    bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted.
+
+    A deleting run (the nightly job) is never silent: a refusal pages `md-prune-refused` with its code, a session past
+    retention that is kept unproven pages `md-prune-unproven` with the session's date and its code, and a run that
+    ends clean resolves both (priority 4, as the archive's failures). A listing by hand never pages."""
     import os
 
     log = logs.setup()
@@ -188,6 +193,10 @@ def _prune(
         )
     except PruneRefused as e:
         log.error("tape prune refused", extra={"codes": ",".join(e.codes)})
+        if delete:
+            pages = _pager(settings, secrets_dir)
+            page(pages, "md-prune-refused", e.codes[0] if e.codes else "TAPE_PRUNE_REFUSED", 4)
+            time.sleep(2 if pages is not None else 0)
         return 2
     for v in out.sessions:
         log.info("tape prune session", extra=v.line())
@@ -208,7 +217,23 @@ def _prune(
             "unproven_sessions": len(out.unproven),
         },
     )
+    if delete:
+        _prune_page(settings, secrets_dir, out.unproven)
     return 1 if out.unproven else 0
+
+
+def _prune_page(settings: Settings, secrets_dir: Path, unproven: list[Verdict]) -> None:
+    """A deleting run that went ahead: the refusal page is over; a session kept unproven pages with its date and code
+    (the first one, and how many more), otherwise that page is resolved too."""
+    pages = _pager(settings, secrets_dir)
+    recovered(pages, "md-prune-refused", "TAPE_PRUNE_REFUSED")
+    if unproven:
+        v = unproven[0]
+        more = f" and {len(unproven) - 1} more" if len(unproven) > 1 else ""
+        page(pages, "md-prune-unproven", v.codes[0] if v.codes else "PRUNE_UNPROVEN", 4, f"{page_day(v.session)}{more}")
+    else:
+        recovered(pages, "md-prune-unproven", "PRUNE_UNPROVEN")
+    time.sleep(2 if pages is not None else 0)  # let the pager's thread send before the process exits
 
 
 def _healthcheck(settings: Settings) -> int:
@@ -254,7 +279,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--delete belongs to prune")
     settings = Settings.from_env()
     if args.command == "prune":
-        return _prune(settings, args.delete, secrets_dir=SECRETS_DIR)
+        if not args.delete:
+            return _prune(settings, False, secrets_dir=SECRETS_DIR)  # a listing by hand: no ping, no page
+        return _with_ping(lambda: _prune(settings, True, secrets_dir=SECRETS_DIR), pings.PRUNE, settings, SECRETS_DIR)
     if args.command == "healthcheck":
         return _healthcheck(settings)
     if args.command == "p2-report":
