@@ -1,6 +1,6 @@
 """The tape's prune: local session folders are deleted only when the archive's receipt accounts for every byte.
 
-`python -m quantdesk_market_data prune` lists; `prune --delete` deletes (the `tape-prune` job, 20:30 New York). A
+`python -m quantdesk_market_data prune` lists; `prune --delete` deletes (the `tape-prune` job, 22:30 New York). A
 session is removed only when ALL hold:
 
   1. it closed strictly more than `QD_MD_TAPE_RETENTION_DAYS` days ago (7 when the environment sets none, in

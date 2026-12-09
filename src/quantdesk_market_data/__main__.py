@@ -7,7 +7,7 @@ python -m quantdesk_market_data healthcheck   the image HEALTHCHECK: GET /health
 python -m quantdesk_market_data live       the liveness job (every 5 min): GET /health on the service, then ping
 python -m quantdesk_market_data p2-report --day YYYY-MM-DD   numbers and codes for the P2 session record
 python -m quantdesk_market_data prune [--delete]   list the tape sessions past retention whose every file has a
-                                                   verified upload receipt; with --delete (the 20:30 job), confirm
+                                                   verified upload receipt; with --delete (the 22:30 job), confirm
                                                    each file in the bucket, then remove them from local disk
 """
 

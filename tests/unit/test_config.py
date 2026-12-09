@@ -120,7 +120,7 @@ def test_the_tape_prune_runs_on_weekdays_at_20_30_after_the_archive_and_outside_
     doc = yaml.safe_load((ROOT / "jobs.yaml").read_text())
     by = {j["name"]: j for j in doc["jobs"]}
     prune, archive = by["tape-prune"], by["tape-archive"]
-    assert prune["args"] == ["prune", "--delete"] and prune["calendar"] == "Mon..Fri 20:30"
+    assert prune["args"] == ["prune", "--delete"] and prune["calendar"] == "Mon..Fri 22:30"
     # the archive (17:00) has ended, by its own timeout, before the prune starts; both share one job address
     assert 17 * 3600 + archive["timeout_s"] <= 20 * 3600 + 30 * 60
     without = copy.deepcopy(doc)

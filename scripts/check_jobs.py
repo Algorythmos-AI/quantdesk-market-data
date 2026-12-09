@@ -4,7 +4,7 @@
 
 The schema is the renderer's own; here we also require project `market-data`, service `job`, arguments the image
 accepts, and the jobs the plan names at their New York times (probe 06:30, archive 17:00, liveness every 5 minutes
-04:00-20:00, the tape prune 20:30, after the archive and outside the session).
+04:00-20:00, the tape prune 22:30, after the archive, outside the session and after the evening p2-report).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ REQUIRED = {
     "entitlement-probe": ("Mon..Fri 06:30", ["probe"]),
     "tape-archive": ("Mon..Fri 17:00", ["archive"]),
     "liveness-ping": ("Mon..Fri 04..19:00/5:00", ["live"]),
-    "tape-prune": ("Mon..Fri 20:30", PRUNE),
+    "tape-prune": ("Mon..Fri 22:30", PRUNE),
 }
 
 

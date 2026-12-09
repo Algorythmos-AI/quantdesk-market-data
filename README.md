@@ -51,7 +51,7 @@ The container (`python -m quantdesk_market_data <command>`):
 | `healthcheck` | the image `HEALTHCHECK` | `GET /health` on loopback |
 | `live` | job `liveness-ping`, every 5 min 04:00-20:00 New York | `GET /health` on the service (`QD_MD_SELF_URL`, default `http://market-data:8081`); 200 (ok or degraded) pings `qd-market-data-live`, anything else pings `/fail` |
 | `p2-report --day YYYY-MM-DD` | `make p2-report DAY=...` | prints numbers and codes only (entitlement results, stream uptime per feed, tape parts and sizes, 429 count, heartbeat count, event-loop lag, tape writer backpressure) for the P2 session record |
-| `prune` / `prune --delete` | job `tape-prune` (`prune --delete`), 20:30 New York, Mon-Fri; `make tape-prune` lists by hand | lists, or with `--delete` removes from local disk, the tape sessions older than `QD_MD_TAPE_RETENTION_DAYS` (default 7) whose every file is accounted for by a verified upload receipt and confirmed in the bucket; see "Tape prune" |
+| `prune` / `prune --delete` | job `tape-prune` (`prune --delete`), 22:30 New York, Mon-Fri; `make tape-prune` lists by hand | lists, or with `--delete` removes from local disk, the tape sessions older than `QD_MD_TAPE_RETENTION_DAYS` (default 7) whose every file is accounted for by a verified upload receipt and confirmed in the bucket; see "Tape prune" |
 
 `probe` and `archive` also ping `qd-market-data-probe` and `qd-market-data-archive` with their exit code (core's
 `HealthChecks`, key `qd_hc_ping_key`, proxy `QD_PROXY_URL`); a ping never changes an exit code. An archive run the
@@ -61,8 +61,9 @@ ahead resolves it.
 ### Tape prune
 
 The recorder and the archive job never delete anything. `prune` is the only thing that removes tape from local disk.
-The `tape-prune` job runs `prune --delete` at 20:30 New York on weekdays: after the 17:00 archive (whose timeout
-ends it by 17:30) and outside the 04:00-20:00 recording window. Without `--delete` it only lists (no lock, no write,
+The `tape-prune` job runs `prune --delete` at 22:30 New York on weekdays: after the 17:00 archive (whose timeout
+ends it by 17:30), outside the 04:00-20:00 recording window, and after the evening `p2-report` run by hand (40 minutes
+or more), which uses the same `job` service and its one fixed address on the host. Without `--delete` it only lists (no lock, no write,
 no secret, no request to the bucket).
 
 A session folder is deleted only when all of this holds; otherwise the whole session is kept:

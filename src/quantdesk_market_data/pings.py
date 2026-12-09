@@ -19,7 +19,7 @@ log = logging.getLogger("qd")
 LIVE: Final = "qd-market-data-live"
 PROBE: Final = "qd-market-data-probe"
 ARCHIVE: Final = "qd-market-data-archive"
-PRUNE: Final = "qd-market-data-prune"  # the deleting prune (the 20:30 tape-prune job); a listing by hand never pings
+PRUNE: Final = "qd-market-data-prune"  # the deleting prune (the 22:30 tape-prune job); a listing by hand never pings
 HOST_ID: Final = "market-data"
 
 

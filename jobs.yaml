@@ -27,7 +27,7 @@ jobs:
     memory_max: 128M
   - name: tape-prune
     description: Remove local tape sessions past retention whose every file R2 holds under a verified receipt
-    calendar: "Mon..Fri 20:30"
+    calendar: "Mon..Fri 22:30"
     project: market-data
     service: job
     args: ["prune", "--delete"]

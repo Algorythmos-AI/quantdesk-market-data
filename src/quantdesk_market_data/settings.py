@@ -32,7 +32,7 @@ class Settings:
     proxy_url: str | None = None  # core's alert client ignores HTTPS_PROXY: it takes this one explicitly
     calendar_internal_hosts: tuple[str, ...] = ("execution",)
     tape_bucket: str | None = None
-    # The prune's retention as written (default 7 days, which the 20:30 tape-prune job runs with when the variable is
+    # The prune's retention as written (default 7 days, which the 22:30 tape-prune job runs with when the variable is
     # not set; set but empty is malformed and refused), or None. Not parsed here: only the prune command reads it (`prune.retention_days`), so a wrong value
     # refuses that command (it never falls back to the default) and never stops the service.
     tape_retention_days: str | None = DEFAULT_TAPE_RETENTION_DAYS
