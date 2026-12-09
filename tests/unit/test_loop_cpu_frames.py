@@ -186,6 +186,7 @@ _mp_leaf = (
     | st.text(max_size=8)
     | st.binary(max_size=8)
     | st.builds(msgpack.Timestamp, st.integers(0, 2**34 - 1), st.integers(0, 999_999_999))
+    | st.builds(msgpack.Timestamp, st.integers(-(2**63), 2**63 - 1), st.integers(0, 999_999_999))  # 96-bit form
     | st.builds(msgpack.ExtType, st.integers(0, 127), st.binary(max_size=4))
 )
 _mp = st.recursive(
@@ -202,8 +203,8 @@ def test_a_raw_option_frame_gives_the_tape_lines_and_values_of_the_converted_one
     codec = MsgpackCodec()
     try:
         want = codec.decode(frame)
-    except TypeError:  # a frame that is no list or map of events fails the same way
-        with pytest.raises(TypeError):
+    except Exception as e:  # noqa: BLE001 — no events, or a timestamp out of range: fails the same way, at decode
+        with pytest.raises(type(e)):
             codec.decode_raw(frame)
         return
     raw = codec.decode_raw(frame)
@@ -211,3 +212,53 @@ def test_a_raw_option_frame_gives_the_tape_lines_and_values_of_the_converted_one
     old = [json.dumps({"recv_ns": ns, "stream": "opra", "ev": e}, separators=(",", ":"), default=str) for e in want]
     assert tape.encode_lines("opra", ns, raw) == old
     assert [streams.plain_doc(d) for d in raw] == want
+
+
+GOOD = [{"T": "q", "S": A, "t": TS1, "bp": 1.25, "bs": 3, "ap": 1.3, "as": 4, "c": "A"}]
+OUT_OF_RANGE = msgpack.Timestamp(300_000_000_000, 0)  # year 11476: `datetime` cannot hold it
+
+
+def test_a_frame_with_an_out_of_range_timestamp_raises_at_decode_and_the_tape_keeps_every_earlier_row(
+    tmp_path: Path,
+) -> None:
+    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    rec.start_writer()
+    state = MarketState(sink=rec, now=lambda: T)
+    sip, opra = sip_client(KEY, SECRET, state, now=lambda: T), opra_client(KEY, SECRET, state, now=lambda: T)
+    sip._on_frame(json.dumps(SIP_FRAMES[0]))
+    opra._on_frame(bytes(msgpack.packb(GOOD)))
+    bad = [{"T": "q", "S": B, "t": OUT_OF_RANGE, "bp": 0.5, "ap": 0.55}]
+    with pytest.raises(ValueError):  # as before: the frame raises on the loop and the stream reconnects
+        opra._on_frame(bytes(msgpack.packb(bad)))
+    rec.close()
+    assert B not in state.option_quotes and state.option_quotes[A].bid == 1.25  # nothing unreadable reached the book
+    assert rec.writer_errors == 0 and rec.rows_recorded == 2
+    assert not (tmp_path / "dropped").exists()
+    text = {
+        s: gzip.decompress((tmp_path / SESSION / f"{s}-0001.jsonl.gz").read_bytes()).decode() for s in ("sip", "opra")
+    }
+    assert text["sip"].count("\n") == 1 and text["opra"].count("\n") == 1
+
+
+def test_an_in_range_96_bit_timestamp_reads_and_records_as_before(tmp_path: Path) -> None:
+    ts = msgpack.Timestamp(2**34, 7)  # past the 64-bit form: packed as 96-bit, still a year datetime holds
+    frame = bytes(msgpack.packb([{"T": "q", "S": A, "t": ts, "bp": 1.0, "ap": 1.1, "bs": 1, "as": 1}]))
+    assert b"\xc7\x0c\xff" in frame
+    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    state = MarketState(sink=rec, now=lambda: T)
+    opra_client(KEY, SECRET, state, now=lambda: T)._on_frame(frame)
+    rec.flush()
+    assert state.option_quotes[A].ts == dt.datetime(2514, 5, 30, 1, 53, 4, tzinfo=dt.UTC)
+    line = gzip.decompress(next(tmp_path.rglob("opra-*.jsonl.gz")).read_bytes()).decode()
+    assert json.loads(line)["ev"]["t"] == _plain(ts) == "2514-05-30T01:53:04.000000007Z"
+
+
+def test_the_tape_encoder_never_raises_on_a_value_it_cannot_format() -> None:
+    default = streams.tape_default()
+    assert default(OUT_OF_RANGE) == str(OUT_OF_RANGE) and default(b"\x00\xff") == "00ff" and default(1j) == "1j"
+
+
+def test_a_subscription_message_reaches_the_client_with_plain_values() -> None:
+    client = opra_client(KEY, SECRET, MarketState(now=lambda: T), now=lambda: T)
+    client._on_frame(bytes(msgpack.packb([{"T": "subscription", "quotes": [A, b"\x01"], "trades": []}])))
+    assert client.subscribed == {"quotes": [A, "01"], "trades": []}

@@ -94,6 +94,7 @@ def _plain(v: Any) -> Any:
 
 
 _SCALARS: Final = frozenset({str, int, float, bool, type(None)})
+_TIMESTAMP96: Final = b"\xc7\x0c\xff"  # ext 8, length 12, type -1: the only timestamp form with 64-bit seconds
 _CONTROL: Final = ("error", "subscription", "success")  # a tuple: `in` compares, so an unhashable "T" is no error
 
 
@@ -130,14 +131,20 @@ def plain_doc(doc: Mapping[str, Any]) -> Mapping[str, Any]:
 def tape_default(stamp: Callable[[msgpack.Timestamp], str] | None = None) -> Callable[[Any], Any]:
     """The JSON encoder's `default` for tape lines: a value `decode_raw` leaves raw (a msgpack Timestamp, raw bytes)
     becomes `_plain`'s value, so the line has the bytes it had when the event was converted at decode; anything else
-    is `str()`, as before. (An unknown extension is already a string: `_ext_text`.)"""
+    is `str()`, as before. (An unknown extension is already a string at decode: `_ext_text`.)
+
+    It never raises, so one value can never cost the writer a batch: a timestamp it cannot format (which `decode_raw`
+    does not let through) becomes its `str()`."""
     text = stamp or _StampText()
 
     def default(o: Any) -> Any:
-        if o.__class__ is msgpack.Timestamp:
-            return text(o)
-        if isinstance(o, msgpack.Timestamp | msgpack.ExtType | bytes):
-            return _plain(o)
+        if isinstance(o, msgpack.Timestamp):
+            try:
+                return text(o)
+            except (ValueError, OverflowError, OSError):
+                return str(o)
+        if isinstance(o, bytes):
+            return o.hex()
         return str(o)
 
     return default
@@ -191,8 +198,15 @@ class MsgpackCodec:
         """The stream path's decode (`_on_frame`): the events as msgpack decodes them, with no pass over their values
         in Python. A timestamp stays a msgpack Timestamp and raw bytes stay bytes (an unknown extension is already its
         marker string): the tape encodes them as `decode` would have converted them (`tape_default`), and the state
-        converts an event when it is read (`plain_doc`). A frame that is no map or list of events: exactly `decode`."""
+        converts an event when it is read (`plain_doc`). A frame that is no map or list of events: exactly `decode`.
+
+        Only msgpack's 96-bit timestamp can carry seconds that `_plain` cannot format (out of `datetime`'s range, or
+        negative): the 32- and 64-bit forms hold at most 2**34 - 1 seconds (year 2514). A frame holding the 96-bit
+        form's header bytes anywhere goes through `decode`, so it is converted or raises there, on the loop, exactly
+        as before (the stream reconnects); no raw value the tape or the state cannot convert is ever let through."""
         raw = frame.encode() if isinstance(frame, str) else frame
+        if _TIMESTAMP96 in raw:  # a timestamp that may be out of range: exactly `decode` (it raises where that does)
+            return self.decode(raw)
         out = msgpack.unpackb(raw, raw=False, ext_hook=_ext_text)
         if out.__class__ is list:
             return [m for m in out if m.__class__ is dict]
