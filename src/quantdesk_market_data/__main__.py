@@ -123,9 +123,10 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         return _archive_locked(settings, secrets_dir, store)
 
 
-# The archive stops starting work this long after it began, so that it ends cleanly well inside the unit's time limit
-# (jobs.yaml `tape-archive`, timeout_s 1800, RuntimeMaxSec). A session cut short is resumed by the next run.
-ARCHIVE_DEADLINE_S: float = 20 * 60
+# The archive stops starting work this long after it began, 600 s inside the unit's time limit (jobs.yaml
+# `tape-archive`, timeout_s 7200, RuntimeMaxSec), so it ends cleanly; test_config pins the relation. That leaves room
+# for two ~5 GiB sessions (about 17 minutes each, sent one object at a time). A session cut short is resumed next run.
+ARCHIVE_DEADLINE_S: float = 7200 - 600
 
 
 def _archive_problem_lines(log: logging.Logger, results: list[dict[str, Any]]) -> None:
