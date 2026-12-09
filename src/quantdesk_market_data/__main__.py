@@ -18,12 +18,14 @@ import asyncio
 import contextlib
 import datetime as dt
 import json
+import logging
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import httpx
 from quantdesk_core.alerts import Alerts, Pager
@@ -121,9 +123,38 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         return _archive_locked(settings, secrets_dir, store)
 
 
+# The archive stops starting work this long after it began, so that it ends cleanly well inside the unit's time limit
+# (jobs.yaml `tape-archive`, timeout_s 1800, RuntimeMaxSec). A session cut short is resumed by the next run.
+ARCHIVE_DEADLINE_S: float = 20 * 60
+
+
+def _archive_problem_lines(log: logging.Logger, results: list[dict[str, Any]]) -> None:
+    """One `archive_problem` line per failed session: its date, the code, the index of the object that stopped it and
+    the part counts. Never a key, a path, a host or the text of a remote's answer (a transport error: its class)."""
+    for r in results:
+        if r["verified"] or r.get("skipped") or r.get("attempted") is False:
+            continue
+        log.error(
+            "archive_problem",
+            extra={
+                "session": r["session"],
+                "code": r.get("code", "error"),
+                "index": r.get("index", 0),
+                "uploaded": r.get("parts_uploaded", 0),
+                "skipped": r.get("parts_present", 0),
+                "total": r.get("parts_total", 0),
+                **({"exc": r["exc"]} if r.get("exc") else {}),
+            },
+        )
+    left = [r["session"] for r in results if r.get("attempted") is False]
+    if left:
+        log.error("archive_problem", extra={"code": "deadline", "not_attempted": ",".join(left)})
+
+
 def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
     import os
 
+    deadline = time.monotonic() + ARCHIVE_DEADLINE_S  # from the start: sealing hashes too
     log = logs.setup()
     pages = _pager(settings, secrets_dir)
     recovered(pages, "md-archive-locked", "ARCHIVE_LOCKED")  # this run went ahead: an earlier refusal is over
@@ -138,10 +169,20 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
         time.sleep(2 if pages is not None else 0)
         return 2
     recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
-    results = upload_all(settings.tape_root, s, bucket, time.monotonic() + 20 * 60)  # type: ignore[arg-type]
+    results = upload_all(settings.tape_root, s, bucket, deadline)  # type: ignore[arg-type]
     skipped = [r for r in results if r.get("skipped")]
+    left = [r for r in results if r.get("attempted") is False]
     bad = [r for r in results if not r["verified"] and not r.get("skipped")]
-    log.info("archive", extra={"sessions": len(results), "failed": len(bad), "skipped": len(skipped)})
+    _archive_problem_lines(log, results)
+    log.info(
+        "archive",
+        extra={
+            "sessions": len(results),
+            "failed": len(bad) - len(left),
+            "skipped": len(skipped),
+            "not_attempted": len(left),
+        },
+    )
     if bad:
         page(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED", 4)
     else:
