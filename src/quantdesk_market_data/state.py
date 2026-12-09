@@ -5,7 +5,9 @@ sink, so every rule here is tested by feeding it events.
 
 It runs on the event loop for every stream event, so it does only what the next event needs: a quote (stock or option)
 and an option trade are kept as received and parsed on first read (`LatestBook`); only the latest per symbol is ever
-read, and the parsers cannot fail on a decoded event. A stock trade is parsed at once, because whether it is a regular
+read, and the parsers cannot fail on a decoded event. An option frame is applied in one loop with no call per event,
+and its events are kept as msgpack decoded them (a timestamp still a msgpack Timestamp): `plain_doc` converts one when
+it is read. A stock trade is parsed at once, because whether it is a regular
 print is halt evidence.
 """
 
@@ -18,6 +20,7 @@ from typing import Any, Protocol, TypeVar
 from quantdesk_market_data.halts import HaltBook
 from quantdesk_market_data.models import Quote, Trade, quote_from, trade_from
 from quantdesk_market_data.quality import BAD_TRADE_CONDITIONS, StreamGap, check_trade
+from quantdesk_market_data.streams import plain_doc
 
 
 class TapeSink(Protocol):
@@ -71,9 +74,10 @@ class MarketState:
         self._now = now
         self._on_lost = on_entitlement_lost
         self.stock_quotes: LatestBook[Quote] = LatestBook(lambda s, d, r: quote_from(s, d, "stock", r))
-        self.option_quotes: LatestBook[Quote] = LatestBook(lambda s, d, r: quote_from(s, d, "option", r))
+        # option events come raw from the msgpack decode (a timestamp is still a msgpack Timestamp): converted on read
+        self.option_quotes: LatestBook[Quote] = LatestBook(lambda s, d, r: quote_from(s, plain_doc(d), "option", r))
         self.stock_trades: dict[str, Trade] = {}
-        self.option_trades: LatestBook[Trade] = LatestBook(lambda s, d, r: trade_from(s, d, "option", r))
+        self.option_trades: LatestBook[Trade] = LatestBook(lambda s, d, r: trade_from(s, plain_doc(d), "option", r))
         self.gaps: list[StreamGap] = []
         self.up: dict[str, bool] = {"sip": False, "opra": False}
         self.last_gap_end: dict[str, dt.datetime] = {}
@@ -118,11 +122,27 @@ class MarketState:
                 self._sink.record(stream, events, recv, size=size)
             except Exception:  # noqa: BLE001 — a tape that cannot take an event must never stop the stream
                 self.tape_errors += 1
+        if stream != "sip":
+            self._apply_options(events, recv)
+            return
         for e in events:
             try:
                 self._apply(stream, e, recv)
             except (KeyError, TypeError, ValueError):
                 self.dropped_events += 1  # an event that cannot be read is dropped, never half-applied
+
+    def _apply_options(self, events: list[dict[str, Any]], recv: dt.datetime) -> None:
+        """`_apply` for an option frame, in one loop: an option quote or trade is only kept (nothing here can fail), so
+        the frame costs no call per event."""
+        quotes, trades = self.option_quotes._d, self.option_trades._d
+        for e in events:
+            sym = e.get("S")
+            if isinstance(sym, str):
+                t = e.get("T")
+                if t == "q":
+                    quotes[sym] = (e, recv)
+                elif t == "t":
+                    trades[sym] = (e, recv)
 
     def _apply(self, stream: str, e: dict[str, Any], recv: dt.datetime) -> None:
         t, sym = e.get("T"), e.get("S")

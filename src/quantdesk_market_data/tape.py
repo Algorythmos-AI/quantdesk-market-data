@@ -23,7 +23,8 @@ because every flush takes the whole buffer under the lock and the flushes themse
 part number is cached per session and stream after one directory listing, re-listed only if the cached name exists.
 
 The caller's thread (the event loop, for the service) does no encoding: `record` keeps a reference to the decoded
-events with their receive time, and the flush turns them into lines, the same bytes as before (`encode_lines`). The
+events with their receive time, and the flush turns them into lines, the same bytes as before (`encode_lines`; an option
+event's msgpack timestamp or raw bytes, left raw by the loop's decode, become here the string the loop used to make). The
 session key is cached until the session's 17:00 boundary, and whether a session is sealed is asked of the disk at most
 once a second per session (this recorder's own `seal` marks it at once). Before every part the writer takes the
 session's flock (`<root>/locks/<session>.lock`, outside the session folder), asks for the manifest and writes the part
@@ -91,6 +92,7 @@ from typing import Any, Final
 from quantdesk_core.clock import ET, et, require_aware
 
 from quantdesk_market_data.pages import Pages, page, recovered
+from quantdesk_market_data.streams import tape_default
 from quantdesk_market_data.window import fixed_window
 
 log = logging.getLogger("qd")
@@ -118,7 +120,9 @@ HELD_MARK_SUFFIX: Final = ".held"  # `<stream>.held` in a session folder: anothe
 HELD_MARK_TTL_S: Final = 900.0  # a `.held` file older than this is from a process that is gone
 DROPPED_DIR: Final = "dropped"  # `<root>/dropped/<session>.json`: rows of the session that were dropped, by cause
 SEALED_RECHECK_S: Final = 1.0  # how long "not sealed" is believed before the disk is asked again
-_ENCODE = json.JSONEncoder(separators=(",", ":"), default=str).encode  # what json.dumps(..., these options) calls
+# what json.dumps(..., these options) calls, with `default` giving a value the option stream's decode leaves raw (a
+# msgpack timestamp, raw bytes) the plain value it had when the loop converted it, and `str()` for anything else
+_ENCODE = json.JSONEncoder(separators=(",", ":"), default=tape_default()).encode
 
 
 def session_key(ts: dt.datetime) -> str:

@@ -6,7 +6,7 @@ No network and no keys: the frames are built here, shaped like the SIP (JSON) an
 extension) streams, with made-up symbols and numbers. Each stage runs the service's own code on the same frames:
 
   ws         the websocket library parsing the frames off the wire (`ws_deflate`: with permessage-deflate)
-  decode     the stream codec (`JsonCodec` / `MsgpackCodec`), per frame
+  decode     the stream codec's decode on the loop (`decode_raw` of `JsonCodec` / `MsgpackCodec`), per frame
   state      `MarketState` applying the events (latest quotes and trades, halt evidence), no tape
   record     the tape's work on the caller's thread (`TapeRecorder.record`), no flush
   frame      the whole per-frame path on the event loop: `StreamClient._on_frame` -> decode -> state -> tape record
@@ -168,14 +168,14 @@ def recorder(root: Path) -> TapeRecorder:
 
 def measure(stream: str, raw: list[str | bytes], n: int, repeat: int, root: Path) -> dict[str, float]:
     codec = JsonCodec() if stream == "sip" else MsgpackCodec()
-    batches = [codec.decode(f) for f in raw]
+    batches = [codec.decode_raw(f) for f in raw]
     per_k = 1000.0 / n
     out: dict[str, float] = {}
     for deflate in (False, True):
         wire = ws_bytes(raw, deflate)
         key = "ws_deflate_ms" if deflate else "ws_ms"
         out[key] = _cpu(lambda w=wire, d=deflate: ws_parse(w, d), repeat) * 1000 * per_k  # type: ignore[misc]
-    out["decode_ms"] = _cpu(lambda: [codec.decode(f) for f in raw], repeat) * 1000 * per_k
+    out["decode_ms"] = _cpu(lambda: [codec.decode_raw(f) for f in raw], repeat) * 1000 * per_k
 
     def state() -> None:
         s = MarketState()
