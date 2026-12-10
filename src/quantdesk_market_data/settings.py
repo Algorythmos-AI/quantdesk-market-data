@@ -43,6 +43,9 @@ class Settings:
     p2_symbols: tuple[str, ...] = DEFAULT_P2_SYMBOLS
     p2_contracts_per_root: int = 40
     self_url: str = "http://market-data:8081"  # where the liveness job reaches the service (not 127.0.0.1)
+    # Tape encoder processes (`tape.TapeRecorder`): 2 assumes the container's 2.5 CPU cap; 1 suits a 1.5 cap. 1 to 4,
+    # anything else refused at start.
+    tape_encoders: int = 2
 
     @property
     def tape_root(self) -> Path:
@@ -79,6 +82,9 @@ class Settings:
         per_root = int(e.get("QD_MD_P2_CONTRACTS_PER_ROOT", "40"))
         if len(set(syms)) != len(syms) or not all(is_stock_symbol(x) for x in syms) or per_root < 1:
             raise ValueError("QD_MD_P2_SYMBOLS must be distinct stock symbols")
+        raw_enc = e.get("QD_MD_TAPE_ENCODERS", "2")
+        if not raw_enc.isdigit() or not 1 <= int(raw_enc) <= 4:
+            raise ValueError("QD_MD_TAPE_ENCODERS must be a whole number from 1 to 4")
         if len(syms) * per_root > MAX_P2_QUOTES:
             raise ValueError("QD_MD_P2_SYMBOLS times QD_MD_P2_CONTRACTS_PER_ROOT is over the OPRA quote cap")
         return cls(
@@ -103,4 +109,5 @@ class Settings:
             p2_symbols=syms,
             p2_contracts_per_root=per_root,
             self_url=e.get("QD_MD_SELF_URL", "http://market-data:8081").rstrip("/"),
+            tape_encoders=int(raw_enc),
         )

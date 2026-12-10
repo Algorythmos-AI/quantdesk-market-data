@@ -169,3 +169,12 @@ def test_the_archive_stops_starting_work_600_s_before_its_unit_kills_it_and_has_
     assert ARCHIVE_DEADLINE_S >= 2 * 17 * 60
     # and it has ended (17:00 New York plus the limit) well before the 19:30 host backup and the 20:00 close
     assert 17 * 3600 + archive["timeout_s"] + 60 <= 19 * 3600 + 30 * 60
+
+
+def test_the_tape_encoder_count_comes_from_the_environment_and_a_bad_one_is_refused_at_start() -> None:
+    assert Settings.from_env({}).tape_encoders == 2  # assumes the 2.5 CPU cap; 1 is a compose change, not a release
+    assert Settings.from_env({"QD_MD_TAPE_ENCODERS": "1"}).tape_encoders == 1
+    assert Settings.from_env({"QD_MD_TAPE_ENCODERS": "4"}).tape_encoders == 4
+    for bad in ("0", "5", "", "two", "-1", "1.5", " 2"):
+        with pytest.raises(ValueError, match="QD_MD_TAPE_ENCODERS"):
+            Settings.from_env({"QD_MD_TAPE_ENCODERS": bad})

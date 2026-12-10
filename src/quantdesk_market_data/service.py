@@ -781,8 +781,8 @@ class Service:
             if dropped
             else None,
         )
-        # an encoder process failed this session, or is dead or waiting out a failure: parts are encoded on the writer
-        # thread instead, at a fraction of the capacity (no row is lost to it, but the bound comes sooner)
+        # an encoder process failed this session, or is waiting out a failure: parts are encoded on a thread of this
+        # process instead, at a fraction of the capacity (no row is lost to it, but the bound comes sooner)
         enc_bad = session_key(now) in self.recorder.encoder_failed_sessions or self.recorder.encoders_down() > 0
         add("tape_encoders", "degraded" if enc_bad else "ok", "TAPE_ENCODER_FAILED" if enc_bad else None)
         # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
@@ -841,7 +841,12 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     calendar = CalendarStore(
         settings.calendar_cache, settings.calendar_url, internal_hosts=settings.calendar_internal_hosts
     )
-    recorder = TapeRecorder(settings.tape_root, pages=pages, calendar_degraded=lambda: calendar.calendar is None)
+    recorder = TapeRecorder(
+        settings.tape_root,
+        pages=pages,
+        calendar_degraded=lambda: calendar.calendar is None,
+        encoders=settings.tape_encoders,
+    )
     state = MarketState(sink=recorder, on_entitlement_lost=gate.lost)
     sip = sip_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)
     opra = opra_client(secrets.qd_data_key_id, secrets.qd_data_secret_key, state, pages)

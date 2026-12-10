@@ -190,8 +190,8 @@ async def run(
             sent += n
             i += 1
         if now >= next_sample:
-            enc = rec._encoder
-            child = _proc(enc.pid) if enc is not None and enc.pid else (0.0, 0)
+            kids = [_proc(e.pid) for e in getattr(rec, "_encoders", []) if e.pid]  # every encoder process, summed
+            child = (sum(k[0] for k in kids), sum(k[1] for k in kids))
             samples.append(
                 {
                     "t": round(now - start, 1),
@@ -220,8 +220,7 @@ async def run(
         await asyncio.sleep(0.05)
     catch_up_s = time.monotonic() - t0
     lag_task.cancel()
-    enc = rec._encoder
-    child_cpu = _proc(enc.pid)[0] if enc is not None and enc.pid else 0.0
+    child_cpu = sum(_proc(e.pid)[0] for e in getattr(rec, "_encoders", []) if e.pid)
     parent_cpu = _proc(os.getpid())[0] - cpu0
     await asyncio.to_thread(rec.close)
     bufs = [s["buffer_mib"] for s in samples]
