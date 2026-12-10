@@ -374,6 +374,35 @@ def test_p2_report_prints_the_loop_lag_and_the_tape_backpressure_from_the_heartb
     assert "heartbeat delivered=4 failed=0" in text
 
 
+def test_p2_report_loop_lag_counts_per_tick_and_starts_again_after_a_restart(tmp_path: Path) -> None:
+    """The monitor's max and over-count run from process start: the report must not carry an earlier process's totals
+    into the day (F13). max_ms is the worst tick_max_ms; over_500ms sums each tick's rise in the running count, and a
+    fall in the count or in the samples is a restart, whose first row counts whole. The first row is the baseline."""
+    day = dt.date(2026, 12, 9)
+    led = Ledger(tmp_path / "p2", now=lambda: dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.UTC))
+    rows = [  # (over, n, max_ms, tick_max_ms): an old process with large totals, then a restart
+        (5031, 1000, 8273, 10),
+        (5031, 1060, 8273, 20),
+        (2, 60, 700, 700),  # restarted: 2 stalls since its start count whole
+        (5, 120, 900, 900),
+        (6, 180, 900, 600),
+    ]
+    for over, n, mx, tick in rows:
+        led.add(
+            "hb",
+            ok=True,
+            code="http_200",
+            cal="ok",
+            iw=1,
+            wm=960,
+            st="ok",
+            c={},
+            lag={"max_ms": mx, "p99_ms": 400, "over": over, "n": n, "tick_max_ms": tick},
+        )
+    text = "\n".join(report(tmp_path, day))
+    assert "loop_lag ticks=5 max_ms=900 p99_ms=400 over_500ms=6 tick_max_ms_over_500=3" in text
+
+
 def test_p2_report_command_needs_a_day_and_prints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
