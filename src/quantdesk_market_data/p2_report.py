@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import gzip
+import itertools
 import json
 from pathlib import Path
 from typing import Any
@@ -132,8 +133,8 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
     lag = [r["lag"] for r in hb if isinstance(r.get("lag"), dict)]
     if lag:
         out.append(
-            f"loop_lag ticks={len(lag)} max_ms={max(_int(x.get('max_ms')) for x in lag)}"
-            f" p99_ms={_int(lag[-1].get('p99_ms'))} over_500ms={max(_int(x.get('over')) for x in lag)}"
+            f"loop_lag ticks={len(lag)} max_ms={max(_tick_max(x) for x in lag)}"
+            f" p99_ms={_int(lag[-1].get('p99_ms'))} over_500ms={_over_per_tick(lag)}"
             f" tick_max_ms_over_500={sum(1 for x in lag if _int(x.get('tick_max_ms')) > 500)}"
         )
     else:
@@ -152,6 +153,31 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             + f" flag={'DROPPED' if any(drops.values()) else 'none'}"
         )
     return out
+
+
+def _tick_max(x: dict[str, Any]) -> int:
+    """The worst wake of one tick. Rows from before `tick_max_ms` only have the running max since process start."""
+    return _int(x.get("tick_max_ms")) if "tick_max_ms" in x else _int(x.get("max_ms"))
+
+
+FRESH_SAMPLES = 90  # the monitor samples once a second and the heartbeat ticks once a minute: ~60 samples a tick
+
+
+def _over_per_tick(lag: list[dict[str, Any]]) -> int:
+    """Wakes over 500 ms inside the day. `over` runs from process start, so the day's figure is the sum of each tick's
+    rise; a fall in `over` or in the sample count `n` is a new process, whose first row counts whole. The day's first
+    row is the baseline (what the process counted before the day began is not the day's), unless its `n` shows the
+    process started within about a tick, when it counts whole. Rows without `n` (older ledgers) can show a restart
+    only by a fall in `over`. `p99_ms` stays the last row's: since the latest process start, not the day's."""
+    if not lag:
+        return 0
+    first = lag[0]
+    total = _int(first.get("over")) if "n" in first and _int(first.get("n")) <= FRESH_SAMPLES else 0
+    for prev, cur in itertools.pairwise(lag):
+        p_over, c_over = _int(prev.get("over")), _int(cur.get("over"))
+        restarted = c_over < p_over or ("n" in cur and "n" in prev and _int(cur.get("n")) < _int(prev.get("n")))
+        total += c_over if restarted else c_over - p_over
+    return total
 
 
 def _int(v: Any) -> int:
