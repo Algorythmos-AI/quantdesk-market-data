@@ -275,6 +275,7 @@ class TapeRecorder:
         self._retry_at = 0.0  # monotonic time before which no write is tried again
         self._writer: threading.Thread | None = None
         self._encoder: EncoderProcess | None = None  # the encoder process, once the writer runs (`tape_worker`)
+        self._close_by: float | None = None  # set by `close()`: no part is encoded after it (its rows count `stop`)
         self._writer_stop = threading.Event()
         self._wake = threading.Event()  # a full buffer is waiting for the writer
         self._idle = threading.Event()  # the writer has written everything it was woken for
@@ -572,11 +573,15 @@ class TapeRecorder:
     def close(self) -> int:
         """Stop the writer and write everything, held parts included, whatever the retry time. Rows that still cannot
         be written are logged and counted (`stop_dropped`, and in their session's dropped file if the disk allows)."""
+        # one deadline for every encoding from now on, the writer's flush in progress included (it checks it per part)
+        self._close_by = self._monotonic() + CLOSE_ENCODE_S
         self.stop_writer()
         with self._io_lock:
-            written = self._flush(force=True, encode_until=self._monotonic() + CLOSE_ENCODE_S)
+            written = self._flush(force=True)
             if self._encoder is not None:
                 self._encoder.stop()
+                self._encoder = None  # a flush after this one (a seal already under way) encodes on its own thread
+            self._close_by = None
             with self._lock:
                 left = [(k, sum(r for _, r in q)) for k, q in self._held.items() if q]
             for (session, _), rows in left:
@@ -590,7 +595,7 @@ class TapeRecorder:
                     self._unmark(k)
         return written
 
-    def _flush(self, force: bool = False, encode_until: float | None = None) -> int:
+    def _flush(self, force: bool = False) -> int:
         """Compress what is buffered (each row once, ever), then write every held part in order. After a write fails
         the held parts wait for the retry time (`write_backoff`; `force` ignores it) and are written then from the
         bytes already made: a failing disk never makes the recorder compress the same rows again."""
@@ -617,10 +622,11 @@ class TapeRecorder:
                         self._drop(session, "late", rows)
                     elif self._held_bytes >= self._max_held_bytes:  # the disk has failed for long: the memory bound
                         self._drop(session, "write", rows)
-                    elif encode_until is not None and self._monotonic() >= encode_until:  # `close()` is out of time
+                    elif self._close_by is not None and self._monotonic() >= self._close_by:  # `close()` is out of time
                         self._drop(session, "stop", rows)
+                    elif (body := self._encode(stream, part, rows)) is None:  # could not be encoded at all: counted
+                        self._drop(session, "write", rows)
                     else:
-                        body = self._encode(stream, part, rows)
                         with self._lock:
                             self._held.setdefault(key, collections.deque()).append((body, rows))
                             self._held_bytes += len(body)
@@ -641,19 +647,26 @@ class TapeRecorder:
         self._persist_dropped()
         return written
 
-    def _encode(self, stream: str, part: list[_Item], rows: int) -> bytes:
+    def _encode(self, stream: str, part: list[_Item], rows: int) -> bytes | None:
         """The part's gzip bytes: from the encoder process when the part holds a frame and the process is up (or may
         be started), else encoded here. A failure of the process is logged and counted, and the part is encoded here:
-        no row is lost to it."""
+        no row is lost to it. While `close()` runs, the process gets no longer than what is left of its deadline.
+        None when the part cannot be encoded at all (an event `json` refuses): the caller counts its rows, and the
+        rest of the batch goes on."""
         items = [(recv_ns, payload, n) for recv_ns, payload, _, n in part]
         enc = self._encoder
         if enc is not None and enc.available and any(isinstance(p, Frame) for _, p, _ in items):
+            left = None if self._close_by is None else self._close_by - self._monotonic()
             try:
-                return enc.encode(stream, items, rows)
+                return enc.encode(stream, items, rows, timeout_s=left)
             except WorkerError:
                 self.encoder_failures += 1
                 log.error("tape encoder process failed", extra={"error": enc.last_error, "rows": rows})
-        return encode_part(stream, items)
+        try:
+            return encode_part(stream, items)
+        except Exception as e:  # noqa: BLE001 — one part that cannot be encoded never costs the rest of the batch
+            log.error("tape part not encodable", extra={"exc": e.__class__.__name__, "rows": rows})
+            return None
 
     def _write_held(self) -> int:
         """Write every held part in order. The manifest is asked about before each part: a session sealed meanwhile

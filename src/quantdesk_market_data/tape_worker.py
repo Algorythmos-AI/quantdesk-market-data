@@ -147,10 +147,15 @@ class WorkerError(RuntimeError):
 
 
 def _spawn_args() -> list[str]:
-    """`python -I` with this package's folder first on the path: in the image it is site-packages (already on it); in
-    a checkout (tests) it is `src`, which `-I` would otherwise leave out."""
+    """`python -I` with this package's folder on the path: in the image it is site-packages (already on it, so nothing
+    is added and the standard library stays first); in a checkout (tests) it is `src`, which `-I` would leave out."""
     root = str(Path(__file__).resolve().parent.parent)
-    boot = "import sys; sys.path.insert(0, sys.argv[1]); from quantdesk_market_data.tape_worker import main; main()"
+    boot = (
+        "import sys\n"
+        "if sys.argv[1] not in sys.path: sys.path.append(sys.argv[1])\n"
+        "from quantdesk_market_data.tape_worker import main\n"
+        "main()"
+    )
     return [sys.executable, "-I", "-c", boot, root]
 
 
@@ -187,16 +192,26 @@ class EncoderProcess:
             self.starts += 1
         return self._proc
 
-    def encode(self, stream: str, items: Sequence[tuple[int, Frame | tuple[Any, ...], int]], rows: int) -> bytes:
-        """The part's gzip bytes from the process. Raises WorkerError (the process is then stopped)."""
+    def encode(
+        self,
+        stream: str,
+        items: Sequence[tuple[int, Frame | tuple[Any, ...], int]],
+        rows: int,
+        timeout_s: float | None = None,
+    ) -> bytes:
+        """The part's gzip bytes from the process, within `timeout_s` (at most its own reply timeout). Raises
+        WorkerError (the process is then stopped)."""
         try:
+            wait = self._timeout if timeout_s is None else min(self._timeout, timeout_s)
+            if wait <= 0:
+                raise WorkerError("no time left")
+            deadline = time.monotonic() + wait
             proc = self._start()
             assert proc.stdin is not None and proc.stdout is not None
-            deadline = time.monotonic() + self._timeout
             _write_all(proc.stdin, _request(stream, items), deadline)
             magic, status, got, n = _REPLY.unpack(_read_exact(proc.stdout, _REPLY.size, deadline))
             body = _read_exact(proc.stdout, n, deadline)
-        except (OSError, ValueError, struct.error, WorkerError) as e:
+        except Exception as e:  # whatever went wrong, the caller encodes the part itself
             self._fail(f"{e.__class__.__name__}")
             raise WorkerError(self.last_error) from e
         if magic != MAGIC or status != 0 or got != rows:
@@ -233,8 +248,9 @@ def _wait(fd: int, write: bool, deadline: float) -> None:
     left = deadline - time.monotonic()
     if left <= 0:
         raise WorkerError("timeout")
-    r, w, _ = select.select([] if write else [fd], [fd] if write else [], [], left)
-    if not (w if write else r):
+    p = select.poll()  # not select(): it refuses a descriptor of 1024 or more
+    p.register(fd, select.POLLOUT if write else select.POLLIN)
+    if not p.poll(left * 1000):
         raise WorkerError("timeout")
 
 
@@ -291,7 +307,10 @@ def serve(inp: IO[bytes], out: IO[bytes]) -> None:
         items: list[tuple[int, Frame | tuple[Any, ...], int]] = []
         lines_items: list[tuple[int, str, int]] = []  # (position, text, rows) of already-encoded lines
         for i in range(n_items):
-            kind, recv_ns, rows, length = _ITEM.unpack(_read(inp, _ITEM.size) or b"")
+            item = _read(inp, _ITEM.size)
+            if item is None:
+                raise EOFError
+            kind, recv_ns, rows, length = _ITEM.unpack(item)
             data = _read(inp, length) if length else b""
             raw = data or b""
             if kind == KIND_LINES:
@@ -328,5 +347,7 @@ def _text(
 def main() -> None:
     with contextlib.suppress(OSError):
         os.nice(WORKER_NICE)
-    with contextlib.suppress(EOFError, BrokenPipeError, KeyboardInterrupt):
+    try:
         serve(sys.stdin.buffer, sys.stdout.buffer)
+    except BaseException:  # noqa: BLE001 — the parent sees the closed pipe and encodes itself; nothing goes to stderr
+        os._exit(1)

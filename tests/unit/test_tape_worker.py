@@ -79,8 +79,9 @@ def test_with_the_writer_running_the_tape_keeps_the_frame_and_the_process_writes
     for f in frames:
         client._on_frame(f)
     assert rec.wait_idle(30.0)
+    enc = rec._encoder
     rec.close()
-    assert rec._encoder is not None and rec._encoder.starts == 1 and rec.encoder_failures == 0
+    assert enc is not None and enc.starts == 1 and rec.encoder_failures == 0 and rec._encoder is None
     assert lines(tmp_path) == {"opra": want_lines(frames)}
     assert rec.rows_recorded == 1000 and not (tmp_path / "dropped").exists()
 
@@ -94,13 +95,14 @@ def test_a_sip_text_frame_and_a_gap_row_keep_their_order_and_bytes(tmp_path: Pat
     sip._on_frame(sip_frame(1))
     state.on_down("sip", "STREAM_CLOSED")  # a gap row between two frames: encoded by the writer thread, sent as lines
     sip._on_frame(sip_frame(2))
+    enc = rec._encoder
     rec.close()
     got = lines(tmp_path)["sip"]
     assert [json.loads(x)["ev"]["T"] for x in got] == ["gap", "q", "gap", "q"]  # up, a frame, down, a frame
     ns = int(T.timestamp() * 1_000_000_000)
     assert got[1] == tape_worker.encode_lines("sip", ns, JsonCodec().decode_raw(sip_frame(1)))[0]
     assert got[3] == tape_worker.encode_lines("sip", ns, JsonCodec().decode_raw(sip_frame(2)))[0]
-    assert rec._encoder is not None and rec._encoder.starts == 1 and rec.encoder_failures == 0
+    assert enc is not None and enc.starts == 1 and rec.encoder_failures == 0
 
 
 def test_a_frame_is_charged_its_own_bytes_so_the_bound_holds_many_more_rows_before_dropping(tmp_path: Path) -> None:
@@ -219,5 +221,36 @@ def test_the_loop_thread_never_encodes_a_frame(tmp_path: Path, monkeypatch: pyte
     for i in range(4):
         client._on_frame(opra_frame(i))
     assert rec.wait_idle(30.0)
+    enc = rec._encoder
     rec.close()
-    assert seen == [] and rec.rows_recorded == 200 and rec._encoder is not None and rec._encoder.starts == 1
+    assert seen == [] and rec.rows_recorded == 200 and enc is not None and enc.starts == 1
+
+
+def test_no_time_left_means_no_process_is_started_or_waited_for() -> None:
+    enc = EncoderProcess()
+    frame = Frame(tape_worker.KIND_MSGPACK, opra_frame(0, n=2))
+    with pytest.raises(tape_worker.WorkerError):
+        enc.encode("opra", [(0, frame, 2)], 2, timeout_s=0.0)
+    assert enc.starts == 0 and enc.pid is None
+
+
+def test_the_writer_s_flush_already_under_way_at_close_stops_encoding_at_the_deadline(tmp_path: Path) -> None:
+    """`close()` sets its deadline before it waits for the writer, so the flush in progress keeps to it too."""
+    rec, client = recorder(tmp_path, flush_rows=10**6)
+    for i in range(4):
+        client._on_frame(opra_frame(i))
+    rec._close_by = rec._monotonic() - 1.0  # what close() sets, already passed: as if the writer were mid-flush
+    rec.flush()
+    assert rec.rows_recorded == 0 and rec.stop_dropped == 200
+    rec._close_by = None
+    rec.close()
+
+
+def test_a_part_that_cannot_be_encoded_is_counted_and_the_rest_of_the_batch_is_written(tmp_path: Path) -> None:
+    rec = TapeRecorder(tmp_path, flush_rows=1, free_bytes=lambda p: 10**12)  # no writer: the archive job's path
+    bad: dict[Any, Any] = {b"bytes key": 1}  # json refuses a bytes key
+    rec.record("sip", [bad], T)
+    rec.record("sip", [{"T": "q", "S": "SYMA"}], T)
+    rec.flush()
+    assert rec.write_dropped == 1 and rec.rows_recorded == 1
+    assert len(lines(tmp_path)["sip"]) == 1
