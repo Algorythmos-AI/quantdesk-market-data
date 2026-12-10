@@ -504,7 +504,8 @@ def test_wedged_encoder_processes_are_all_killed_before_any_is_waited_for_after_
     encs = [EncoderProcess(), EncoderProcess()]
     procs = [e._start() for e in encs]
     calls: list[str] = []
-    real_kill, real_wait = subprocess.Popen.kill, subprocess.Popen.wait
+    real_kill: Any = subprocess.Popen.kill  # unbound: the typeshed stub ties it to Popen[str]
+    real_wait: Any = subprocess.Popen.wait
 
     def kill(self: subprocess.Popen[bytes]) -> None:
         calls.append("kill")
@@ -512,7 +513,7 @@ def test_wedged_encoder_processes_are_all_killed_before_any_is_waited_for_after_
 
     def wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
         calls.append("wait")
-        return real_wait(self, timeout)
+        return int(real_wait(self, timeout))
 
     monkeypatch.setattr(subprocess.Popen, "kill", kill)
     monkeypatch.setattr(subprocess.Popen, "wait", wait)
