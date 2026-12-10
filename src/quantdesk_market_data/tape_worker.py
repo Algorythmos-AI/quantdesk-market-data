@@ -58,6 +58,7 @@ GZIP_LEVEL: Final = 6
 WORKER_NICE: Final = 5
 REPLY_TIMEOUT_S: Final = 30.0  # a part that takes longer: the process is killed and the writer thread encodes it
 RETRY_AFTER_S: Final = 60.0  # after a failure the process is started again no sooner than this
+KILL_WAIT_S: Final = 1.0  # after SIGKILL, all the killed processes together are waited for at most this long
 POLL_SLICE_S: Final = 0.25  # a wait on the pipe looks at a deadline moved by `close()` (`cap_at`) at least this often
 CHILD_ENV: Final = {"LANG": "C.UTF-8"}  # the process's whole environment, plus PATH: nothing of the service's
 _HEAD = struct.Struct("<4sIH")
@@ -171,8 +172,8 @@ def _spawn_args() -> list[str]:
 
 
 class EncoderProcess:
-    """The parent's handle on the encoder process: started on first use, one request at a time (the writer thread is
-    the only caller), stopped and dropped on any failure. A failure raises `WorkerError`; the caller encodes that part
+    """The parent's handle on the encoder process: started on first use, one request at a time (one caller at a time:
+    the writer thread, or the pool thread it hands this process's part to and waits for before its next window), stopped and dropped on any failure. A failure raises `WorkerError`; the caller encodes that part
     itself, and the process is started again on a later part, no sooner than `RETRY_AFTER_S`."""
 
     def __init__(self, *, timeout_s: float = REPLY_TIMEOUT_S, retry_after_s: float = RETRY_AFTER_S) -> None:
@@ -258,18 +259,37 @@ class EncoderProcess:
 
     def stop(self, wait_s: float = 2.0) -> None:
         """Close its stdin (it exits on EOF); kill it if it has not gone within `wait_s`."""
+        stop_all([self], wait_s)
+
+    def _release(self) -> subprocess.Popen[bytes] | None:
+        """Forget the process and close its stdin (it exits on EOF); the caller waits for it (`stop_all`)."""
         proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        with contextlib.suppress(OSError):
-            if proc.stdin is not None:
-                proc.stdin.close()
-        try:
-            proc.wait(timeout=wait_s) if wait_s > 0 else proc.kill()
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                if proc.stdin is not None:
+                    proc.stdin.close()
+        return proc
+
+
+def stop_all(encoders: Sequence[EncoderProcess], wait_s: float = 2.0) -> None:
+    """Stop several encoder processes under one deadline: every stdin is closed first, then they are waited for until
+    the shared deadline, then every one still there is killed, and only then are the killed ones waited for, together,
+    for at most `KILL_WAIT_S`. Two wedged processes cost `wait_s + KILL_WAIT_S` once, not once each. Every process is
+    reaped (no zombie) and its stdout closed, on every path."""
+    procs = [p for p in (e._release() for e in encoders) if p is not None]
+    deadline = time.monotonic() + wait_s
+    for proc in procs:  # a graceful exit on EOF, all under the one deadline
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    alive = [p for p in procs if p.poll() is None]
+    for proc in alive:  # every kill first, then the waits: never kill, wait, kill, wait
+        with contextlib.suppress(OSError):
+            proc.kill()
+    reaped_by = time.monotonic() + KILL_WAIT_S
+    for proc in alive:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, reaped_by - time.monotonic()))
+    for proc in procs:
         with contextlib.suppress(OSError):
             if proc.stdout is not None:
                 proc.stdout.close()

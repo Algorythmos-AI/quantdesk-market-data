@@ -24,12 +24,15 @@ part number is cached per session and stream after one directory listing, re-lis
 
 The caller's thread (the event loop, for the service) does no encoding. With the writer running, `record` keeps the
 frame as it came off the wire (`_on_frame` passes it when its events, without control messages, are exactly the ones
-recorded), and the writer thread sends each part's frames to the encoder process (`tape_worker`), which decodes them
+recorded), and the writer thread sends each part's frames to an encoder process (`tape_worker`), which decodes them
 again with the stream's own codec, encodes and compresses them on an interpreter lock of its own, and sends back the
-gzip part: the same bytes as before. The writer thread waits for it without the lock, and writes the part as before. A
-part the process cannot make (it died, hung past its time or failed) is encoded by the writer thread itself, so no row
-is lost to it; it is counted (`encoder_failures`) and logged, and the process is started again no sooner than a minute
-later. Without the writer (the archive job) or without a frame (a gap row), `record` keeps a reference to the decoded
+gzip part: the same bytes as before. There are `encoders` processes (`QD_MD_TAPE_ENCODERS`, default `ENCODERS`): a
+flush's parts go to them in windows of that many, encoded at once (the first on the writer thread, the others on a
+small pool whose threads wait without the lock), and are held in the window's order, so the parts of a session and
+stream are written in the order their rows came. Once every part of the flush is held, they are written as before. A
+part a process cannot make (it died, hung past its time or failed) is encoded on the thread that waited for it, so no
+row is lost to it; it is counted (`encoder_failures`, and the session in `encoder_failed_sessions`) and logged, and the
+process is started again no sooner than a minute later. `/health` shows the tape's encoders degraded meanwhile. Without the writer (the archive job) or without a frame (a gap row), `record` keeps a reference to the decoded
 events and the flush turns them into lines (`encode_lines`; an option event's msgpack timestamp or raw bytes, left raw
 by the loop's decode, become here the string the loop used to make). The
 session key is cached until the session's 17:00 boundary, and whether a session is sealed is asked of the disk at most
@@ -46,8 +49,8 @@ the caller still only wakes it, and `behind` counts it. Memory is bounded in byt
 is charged its own length plus `FRAME_OVERHEAD`; buffered decoded events are charged `WIRE_FACTOR` times their frame's
 length on the wire, at least `ROW_BYTES` a row (decoded memory measured about 7 times the wire size: about 990 B a SIP
 event, 460-600 B an OPRA one; a large event costs less per byte, so it is never under-counted); rows the writer is
-encoding at `INFLIGHT_FACTOR` times their charge; and the compressed parts held. The encoder process holds one part at a
-time, outside this total. Once the total reaches `MAX_BUFFER_BYTES` (checked before each frame, so at most one frame past it) and the
+encoding at `INFLIGHT_FACTOR` times their charge; and the compressed parts held. Each of the `ENCODERS` processes holds
+one part at a time, outside this total. Once the total reaches `MAX_BUFFER_BYTES` (checked before each frame, so at most one frame past it) and the
 writer has not caught up, the caller never flushes (no encoding, gzip, fsync or lock wait on the loop): it wakes the
 writer, and the frame's rows are dropped and counted (`backlog`). Only a recorder with no writer (the archive job)
 flushes on the caller.
@@ -83,6 +86,7 @@ buffered when the process is killed (at most one in-flight batch).
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import contextlib
 import datetime as dt
 import fcntl
@@ -101,7 +105,7 @@ from typing import Any, Final
 from quantdesk_core.clock import ET, et, require_aware
 
 from quantdesk_market_data.pages import Pages, page, recovered
-from quantdesk_market_data.tape_worker import FRAME_KINDS, EncoderProcess, Frame, WorkerError, encode_part
+from quantdesk_market_data.tape_worker import FRAME_KINDS, EncoderProcess, Frame, WorkerError, encode_part, stop_all
 from quantdesk_market_data.window import fixed_window
 
 log = logging.getLogger("qd")
@@ -120,6 +124,10 @@ WIRE_FACTOR: Final = 8  # decoded memory per byte of a frame on the wire (measur
 INFLIGHT_FACTOR: Final = 2  # a row being encoded costs its charge twice: its event, and its share of the part text
 MAX_BUFFER_BYTES: Final = 256 * 1024**2  # buffered + in flight + held: beyond it the caller flushes, as before
 FRAME_OVERHEAD: Final = 256  # what a buffered raw frame costs beyond its bytes (its tuple, object and list slot)
+ENCODERS: Final = (
+    2  # default encoder processes (`QD_MD_TAPE_ENCODERS`, 1-4): parts of a flush encoded this many at a time
+)
+MAX_ENCODERS: Final = 4
 CLOSE_ENCODE_S: Final = 20.0  # `close()` encodes for at most this long (the stop grace is 30 s); the rest is `stop`
 STOP_BUDGET_S: Final = 27.0  # from SIGTERM, `close()` is done by then: the container's stop grace is 30 s
 CLOSE_WRITE_S: Final = 5.0  # of that budget, the end is kept for writing the parts encoded (`_write_by`)
@@ -239,6 +247,7 @@ class TapeRecorder:
         max_buffer_bytes: int = MAX_BUFFER_BYTES,
         monotonic: Callable[[], float] = time.monotonic,
         max_held_bytes: int | None = None,
+        encoders: int = ENCODERS,
     ) -> None:
         self.root = root
         self._degraded = calendar_degraded
@@ -279,7 +288,11 @@ class TapeRecorder:
         self._write_failures = 0
         self._retry_at = 0.0  # monotonic time before which no write is tried again
         self._writer: threading.Thread | None = None
-        self._encoder: EncoderProcess | None = None  # the encoder process, once the writer runs (`tape_worker`)
+        if not 1 <= encoders <= MAX_ENCODERS:
+            raise ValueError(f"encoders must be 1 to {MAX_ENCODERS}")
+        self._n_encoders = encoders
+        self._encoders: list[EncoderProcess] = []  # the encoder processes, once the writer runs (`tape_worker`)
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None  # waits on encoders 2..n (the writer, on 1)
         self._close_by: float | None = None  # set by `close()`: no part is encoded after it (its rows count `stop`)
         self._write_by: float | None = None  # set by `close()`: no part is written after it (counted `stop`)
         self._writer_stop = threading.Event()
@@ -297,7 +310,7 @@ class TapeRecorder:
         self.behind = 0  # full buffers that found the writer past its high-water mark (the caller only woke it)
         self.writer_flushes = 0
         self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
-        self.encoder_failures = 0  # parts the encoder process failed (each then encoded on the writer thread)
+        self.encoder_failures = 0  # parts an encoder process failed (each then encoded on the thread that waited)
         self.encoder_failed_sessions: set[str] = set()  # sessions with such a part: `/health` degrades for them
         self.last_error: str | None = None
 
@@ -308,8 +321,10 @@ class TapeRecorder:
             return
         self._writer_stop.clear()
         self._idle.clear()
-        if self._encoder is None:
-            self._encoder = EncoderProcess()  # started by the writer thread, on the first part that holds a frame
+        if not self._encoders:  # each started on the first part it gets that holds a frame
+            self._encoders = [EncoderProcess() for _ in range(self._n_encoders)]
+        if self._pool is None and self._n_encoders > 1:
+            self._pool = concurrent.futures.ThreadPoolExecutor(self._n_encoders - 1, thread_name_prefix="tape-encode")
         self._writer = threading.Thread(target=self._writer_loop, name="tape-writer", daemon=True)
         self._writer.start()
 
@@ -357,9 +372,8 @@ class TapeRecorder:
 
     def encoders_down(self) -> int:
         """Encoder processes of a running writer that are dead or waiting out a failure (`RETRY_AFTER_S`): their parts
-        are encoded on the writer thread meanwhile, at a fraction of the capacity."""
-        enc = self._encoder
-        return int(enc is not None and enc.down)
+        are encoded on a thread of this process meanwhile, at a fraction of the capacity. Read-only (`down`)."""
+        return sum(1 for e in list(self._encoders) if e.down)
 
     def buffer_bytes(self) -> int:
         with self._lock:
@@ -597,14 +611,16 @@ class TapeRecorder:
         # and the encoder process gives up a part in flight at it)
         self._close_by = min(now + CLOSE_ENCODE_S, by - CLOSE_WRITE_S)
         self._write_by = by - CLOSE_REAP_S
-        if self._encoder is not None:
-            self._encoder.cap_at = self._close_by
+        for enc in self._encoders:
+            enc.cap_at = self._close_by
         self.stop_writer()
         with self._io_lock:
             written = self._flush(force=True)
-            if self._encoder is not None:
-                self._encoder.stop(wait_s=max(0.0, min(2.0, by - self._monotonic())))
-                self._encoder = None  # a flush after this one (a seal already under way) encodes on its own thread
+            stop_all(self._encoders, wait_s=max(0.0, min(2.0, by - self._monotonic())))  # one shared deadline
+            self._encoders = []  # a flush after this one (a seal already under way) encodes on its own thread
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
             self._close_by = self._write_by = None
             with self._lock:
                 left = [(k, sum(r for _, r in q)) for k, q in self._held.items() if q]
@@ -635,6 +651,7 @@ class TapeRecorder:
             self._inflight_bytes, self._pending_bytes = self._pending_bytes, 0
         held_more = False
         try:
+            window: list[tuple[tuple[str, str], list[_Item], int, int]] = []  # parts encoded together, kept in order
             for key in sorted(pending):
                 session = key[0]
                 frames = collections.deque(pending.pop(key))
@@ -653,21 +670,17 @@ class TapeRecorder:
                         self._drop(session, "write", rows)
                     elif self._close_by is not None and self._monotonic() >= self._close_by:  # `close()` is out of time
                         self._drop(session, "stop", rows)
-                    elif (made := self._encode(key, part, rows)) is None:  # could not be encoded at all: counted
-                        self._drop(session, "write", rows)
                     else:
-                        body, got = made
-                        if got < rows:  # the thread's own encoding left out what it could not decode: counted
-                            self._drop(session, "write", rows - got)
-                        with self._lock:
-                            self._held.setdefault(key, collections.deque()).append((body, got))
-                            self._held_bytes += len(body)
-                            self._held_rows += got
-                        held_more = True
+                        window.append((key, part, rows, charge))
+                        if len(window) < max(1, len(self._encoders)):
+                            continue
+                        held_more |= self._encode_window(window)
+                        window = []
+                        continue
                     del part
-                    with self._lock:
-                        self._inflight -= rows
-                        self._inflight_bytes -= charge
+                    self._let_go(rows, charge)
+            if window:
+                held_more |= self._encode_window(window)
         finally:
             with self._lock:
                 self._inflight = self._inflight_bytes = 0
@@ -682,22 +695,69 @@ class TapeRecorder:
         self._persist_dropped()
         return written
 
-    def _encode(self, key: tuple[str, str], part: list[_Item], rows: int) -> tuple[bytes, int] | None:
-        """The part's gzip bytes: from the encoder process when the part holds a frame and the process is up (or may
+    def _let_go(self, rows: int, charge: int) -> None:
+        with self._lock:
+            self._inflight -= rows
+            self._inflight_bytes -= charge
+
+    def _encode_window(self, window: list[tuple[tuple[str, str], list[_Item], int, int]]) -> bool:
+        """Encode the parts of `window` at once, one per encoder process (the first on this thread, the others on the
+        pool's), then hold them in the window's order: parts are written in the order their rows came, whichever
+        process finished first. A part that cannot be encoded is counted (`write`) and the others are held."""
+        encs: list[EncoderProcess | None] = list(self._encoders) or [None]
+        pool = self._pool
+        futures: dict[int, concurrent.futures.Future[tuple[bytes, int] | None]] = {}
+        if pool is not None:
+            for i, (key, part, rows, _) in enumerate(window[1 : len(encs)], start=1):
+                futures[i] = pool.submit(self._encode, key, part, rows, encs[i])
+        bodies: list[tuple[bytes, int] | None] = []
+        try:
+            for i, (key, part, rows, _) in enumerate(window):
+                if i in futures:
+                    try:
+                        bodies.append(futures[i].result())
+                    except Exception as e:  # noqa: BLE001 — `_encode` catches its own; this is the last guard, never a batch
+                        log.error("tape part not encodable", extra={"exc": e.__class__.__name__, "rows": window[i][2]})
+                        bodies.append(None)
+                else:
+                    bodies.append(self._encode(key, part, rows, encs[i] if i < len(encs) else None))
+        finally:  # never leave a pool thread on an encoder's pipe: the next flush would use it from two threads
+            concurrent.futures.wait(futures.values())
+        held_more = False
+        for ((session, stream), part, rows, charge), made in zip(window, bodies, strict=True):
+            if made is None:  # could not be encoded at all: counted
+                self._drop(session, "write", rows)
+            else:
+                body, got = made
+                if got < rows:  # the thread's own encoding left out what it could not decode: counted
+                    self._drop(session, "write", rows - got)
+                with self._lock:
+                    self._held.setdefault((session, stream), collections.deque()).append((body, got))
+                    self._held_bytes += len(body)
+                    self._held_rows += got
+                held_more = True
+            part.clear()
+            self._let_go(rows, charge)
+        return held_more
+
+    def _encode(
+        self, key: tuple[str, str], part: list[_Item], rows: int, enc: EncoderProcess | None
+    ) -> tuple[bytes, int] | None:
+        """The part's gzip bytes: from encoder process `enc` when the part holds a frame and the process is up (or may
         be started), else encoded here. A failure of the process is logged and counted, and the part is encoded here:
         no row is lost to it. While `close()` runs, the process gets no longer than what is left of its deadline.
         None when the part cannot be encoded at all (an event `json` refuses): the caller counts its rows, and the
         rest of the batch goes on."""
         session, stream = key
         items = [(recv_ns, payload, n) for recv_ns, payload, _, n in part]
-        enc = self._encoder
         if enc is not None and enc.available and any(isinstance(p, Frame) for _, p, _ in items):
             left = None if self._close_by is None else self._close_by - self._monotonic()
             try:
                 return enc.encode(stream, items, rows, timeout_s=left), rows  # the process checked the count
             except WorkerError:
-                self.encoder_failures += 1
-                self.encoder_failed_sessions.add(session)
+                with self._lock:
+                    self.encoder_failures += 1
+                    self.encoder_failed_sessions.add(session)
                 log.error("tape encoder process failed", extra={"error": enc.last_error, "rows": rows})
         try:
             return encode_part(stream, items)

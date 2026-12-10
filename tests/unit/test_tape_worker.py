@@ -13,6 +13,7 @@ import gzip
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -61,6 +62,7 @@ def want_lines(frames: list[bytes]) -> list[str]:
 
 
 def recorder(root: Path, **kw: Any) -> tuple[TapeRecorder, Any]:
+    kw.setdefault("encoders", 1)  # one process unless a test asks for more: its behaviour is what is pinned
     rec = TapeRecorder(root, free_bytes=lambda p: 10**12, **kw)
     rec.start_writer()
     client = opra_client(KEY, SECRET, MarketState(sink=rec, now=lambda: T), now=lambda: T)
@@ -80,15 +82,15 @@ def test_with_the_writer_running_the_tape_keeps_the_frame_and_the_process_writes
     for f in frames:
         client._on_frame(f)
     assert rec.wait_idle(30.0)
-    enc = rec._encoder
+    enc = rec._encoders[0]
     rec.close()
-    assert enc is not None and enc.starts == 1 and rec.encoder_failures == 0 and rec._encoder is None
+    assert enc is not None and enc.starts == 1 and rec.encoder_failures == 0 and not rec._encoders
     assert lines(tmp_path) == {"opra": want_lines(frames)}
     assert rec.rows_recorded == 1000 and not (tmp_path / "dropped").exists()
 
 
 def test_a_sip_text_frame_and_a_gap_row_keep_their_order_and_bytes(tmp_path: Path) -> None:
-    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, encoders=1)
     rec.start_writer()
     state = MarketState(sink=rec, now=lambda: T)
     sip = sip_client(KEY, SECRET, state, now=lambda: T)
@@ -96,7 +98,7 @@ def test_a_sip_text_frame_and_a_gap_row_keep_their_order_and_bytes(tmp_path: Pat
     sip._on_frame(sip_frame(1))
     state.on_down("sip", "STREAM_CLOSED")  # a gap row between two frames: encoded by the writer thread, sent as lines
     sip._on_frame(sip_frame(2))
-    enc = rec._encoder
+    enc = rec._encoders[0]
     rec.close()
     got = lines(tmp_path)["sip"]
     assert [json.loads(x)["ev"]["T"] for x in got] == ["gap", "q", "gap", "q"]  # up, a frame, down, a frame
@@ -125,9 +127,11 @@ def test_a_frame_is_charged_its_own_bytes_so_the_bound_holds_many_more_rows_befo
     assert lines(tmp_path) == {"opra": want_lines(frames)}
 
 
-def test_the_bound_still_drops_and_counts_when_the_frames_bytes_pass_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoders", [1, 2])
+def test_the_bound_still_drops_and_counts_when_the_frames_bytes_pass_it(tmp_path: Path, encoders: int) -> None:
     frames = [opra_frame(i) for i in range(40)]
-    rec, client = recorder(tmp_path, flush_rows=10**6, max_buffer_bytes=10 * (len(frames[0]) + tape.FRAME_OVERHEAD))
+    bound = 10 * (len(frames[0]) + tape.FRAME_OVERHEAD)
+    rec, client = recorder(tmp_path, flush_rows=10**6, max_buffer_bytes=bound, encoders=encoders)
     with rec._io_lock:
         for f in frames:
             client._on_frame(f)
@@ -143,7 +147,7 @@ def test_a_killed_encoder_process_costs_no_row_and_is_started_again(tmp_path: Pa
     for f in frames[:4]:
         client._on_frame(f)
     assert rec.wait_idle(30.0)
-    enc = rec._encoder
+    enc = rec._encoders[0]
     assert enc is not None and enc.pid is not None
     assert enc._proc is not None
     os.kill(enc.pid, signal.SIGKILL)
@@ -163,13 +167,15 @@ def test_a_hung_encoder_process_is_killed_after_its_time_and_the_part_written_by
 ) -> None:
     monkeypatch.setattr(tape_worker, "_spawn_args", lambda: [sys.executable, "-I", "-c", "import time; time.sleep(60)"])
     rec, client = recorder(tmp_path, flush_rows=100)
-    assert rec._encoder is not None
-    rec._encoder._timeout = 0.5
+    assert rec._encoders
+    rec._encoders[0]._timeout = 0.5
     frames = [opra_frame(i) for i in range(4)]
     for f in frames:
         client._on_frame(f)
     assert rec.wait_idle(30.0)
-    assert rec.encoder_failures == 1 and rec._encoder.pid is None and not rec._encoder.available  # then it waits
+    assert (
+        rec.encoder_failures == 1 and rec._encoders[0].pid is None and not rec._encoders[0].available
+    )  # then it waits
     rec.close()
     assert lines(tmp_path) == {"opra": want_lines(frames)}
 
@@ -203,7 +209,7 @@ def test_the_encoder_process_exits_when_the_service_closes(tmp_path: Path) -> No
     rec, client = recorder(tmp_path, flush_rows=10)
     client._on_frame(opra_frame(0))
     assert rec.wait_idle(30.0)
-    enc = rec._encoder
+    enc = rec._encoders[0]
     assert enc is not None and enc._proc is not None
     proc = enc._proc
     rec.close()
@@ -224,7 +230,7 @@ def test_the_loop_thread_never_encodes_a_frame(tmp_path: Path, monkeypatch: pyte
     for i in range(4):
         client._on_frame(opra_frame(i))
     assert rec.wait_idle(30.0)
-    enc = rec._encoder
+    enc = rec._encoders[0]
     rec.close()
     assert seen == [] and rec.rows_recorded == 200 and enc is not None and enc.starts == 1
 
@@ -259,8 +265,9 @@ def test_a_part_that_cannot_be_encoded_is_counted_and_the_rest_of_the_batch_is_w
     assert len(lines(tmp_path)["sip"]) == 1
 
 
+@pytest.mark.parametrize("encoders", [1, 2])
 def test_close_is_done_by_its_deadline_with_a_full_buffer_and_a_slow_encoder_and_counts_every_row(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoders: int
 ) -> None:
     """The stop grace runs from SIGTERM: `close(stop_by)` encodes until `CLOSE_WRITE_S` before it, writes until
     `CLOSE_REAP_S` before it, and every row is either written or counted (`stop`), on disk, by then."""
@@ -273,8 +280,8 @@ def test_close_is_done_by_its_deadline_with_a_full_buffer_and_a_slow_encoder_and
         return real(self, *a, **kw)
 
     monkeypatch.setattr(EncoderProcess, "encode", slow)
-    rec, client = recorder(tmp_path, flush_rows=100)
-    frames = [opra_frame(i) for i in range(40)]  # twenty parts: four seconds of encoding, more than the time left
+    rec, client = recorder(tmp_path, flush_rows=100, encoders=encoders)
+    frames = [opra_frame(i) for i in range(80)]  # forty parts: eight (or four) seconds of encoding, more than the time
     with rec._io_lock:  # the writer is behind: everything is still buffered when the stop comes
         for f in frames:
             client._on_frame(f)
@@ -282,7 +289,7 @@ def test_close_is_done_by_its_deadline_with_a_full_buffer_and_a_slow_encoder_and
     rec.close(stop_by=t0 + 2.0)
     assert time.monotonic() - t0 < 2.0 + 0.3
     assert rec.stop_dropped > 0 and rec.rows_recorded > 0
-    assert rec.rows_recorded + rec.stop_dropped == 40 * 50  # nothing lost uncounted
+    assert rec.rows_recorded + rec.stop_dropped == 80 * 50  # nothing lost uncounted
     assert tape.read_dropped(tmp_path, SESSION)["stop"] == rec.stop_dropped
     assert len(lines(tmp_path)["opra"]) == rec.rows_recorded
 
@@ -351,8 +358,8 @@ def test_rows_the_writer_thread_cannot_decode_are_counted_not_lost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rec, client = recorder(tmp_path, flush_rows=100)
-    assert rec._encoder is not None
-    rec._encoder._failed_at = time.monotonic()  # the process waits out a failure: the thread encodes
+    assert rec._encoders
+    rec._encoders[0]._failed_at = time.monotonic()  # the process waits out a failure: the thread encodes
     bad = opra_frame(1)
     real = tape_worker.frame_events
     monkeypatch.setattr(
@@ -386,3 +393,146 @@ def test_a_dead_encoder_process_shows_down_at_once_but_only_its_next_part_touche
         enc.encode("opra", [(0, frame, 3)], 3)  # the writer side: the pipe fails, counted, stopped
     after: tuple[int, int | None, bool, bool] = (enc.failures, enc.pid, proc.stdin.closed, down())
     assert after == (1, None, True, True)
+
+
+def test_two_encoder_processes_share_a_flush_and_its_parts_are_written_in_the_order_their_rows_came(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N=2: each flush encodes two parts at once. The first process waits for the second, so in every window the second finishes first; the
+    parts are still written in order (part numbers follow the rows), and every row is there once."""
+    rec, client = recorder(tmp_path, flush_rows=100, encoders=2)
+    slow, fast = rec._encoders
+    real = EncoderProcess.encode
+
+    done: list[EncoderProcess] = []
+    fast_done = threading.Event()
+
+    def late(self: EncoderProcess, *a: Any, **kw: Any) -> bytes:
+        if self is slow:  # the first part of each window waits until its partner's part is back: always finishes last
+            assert fast_done.wait(10.0)
+            fast_done.clear()
+        body = real(self, *a, **kw)
+        done.append(self)
+        if self is fast:
+            fast_done.set()
+        return body
+
+    monkeypatch.setattr(EncoderProcess, "encode", late)
+    frames = [opra_frame(i) for i in range(20)]
+    with rec._io_lock:  # one flush gets all ten parts: five windows of two
+        for f in frames:
+            client._on_frame(f)
+    assert rec.wait_idle(30.0)
+    rec.close()
+    assert slow.starts == 1 and fast.starts == 1 and rec.encoder_failures == 0
+    assert done == [fast, slow] * 5  # in every window the second part was done first
+    assert lines(tmp_path) == {"opra": want_lines(frames)}
+    names = sorted(p.name for p in (tmp_path / SESSION).glob("opra-*.jsonl.gz"))
+    assert names == [f"opra-{n:04d}.jsonl.gz" for n in range(1, len(names) + 1)] and len(names) == 10
+    assert rec.rows_recorded == 1000 and not (tmp_path / "dropped").exists()
+
+
+def test_a_crash_of_the_second_encoder_with_a_part_in_flight_costs_no_row_and_keeps_the_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec, client = recorder(tmp_path, flush_rows=100, encoders=2)
+    second = rec._encoders[1]
+    real = EncoderProcess.encode
+    killed: list[int] = []
+
+    def crash(self: EncoderProcess, *a: Any, **kw: Any) -> bytes:
+        if self is second and not killed:  # the part is handed over, then its process dies under it
+            self._start()
+            assert self.pid is not None
+            killed.append(self.pid)
+            os.kill(self.pid, signal.SIGKILL)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(EncoderProcess, "encode", crash)
+    frames = [opra_frame(i) for i in range(12)]
+    with rec._io_lock:
+        for f in frames:
+            client._on_frame(f)
+    assert rec.wait_idle(30.0)
+    rec.close()
+    assert killed and rec.encoder_failures == 1  # that part was encoded by the thread instead
+    assert lines(tmp_path) == {"opra": want_lines(frames)}  # every row, in order
+    assert rec.rows_recorded == 600 and not (tmp_path / "dropped").exists()
+
+
+def test_a_part_that_cannot_be_encoded_in_a_window_of_two_is_counted_and_its_neighbour_written(
+    tmp_path: Path,
+) -> None:
+    rec = TapeRecorder(tmp_path, flush_rows=1, free_bytes=lambda p: 10**12, encoders=2)
+    rec.start_writer()
+    bad: dict[Any, Any] = {"T": "q", b"bad": 1}  # json refuses a bytes key: this part only is lost
+    with rec._io_lock:
+        rec.record("opra", [{"T": "q", "S": "A"}], T)
+        rec.record("opra", [bad], T)
+        rec.record("opra", [{"T": "q", "S": "C"}], T)
+    assert rec.wait_idle(30.0)
+    rec.close()
+    got = [json.loads(x)["ev"]["S"] for x in lines(tmp_path)["opra"]]
+    assert got == ["A", "C"] and rec.rows_recorded == 2
+    assert rec.write_dropped == 1 and tape.read_dropped(tmp_path, SESSION)["write"] == 1
+
+
+def test_the_encoder_count_is_checked() -> None:
+    for bad in (0, tape.MAX_ENCODERS + 1):
+        with pytest.raises(ValueError):
+            TapeRecorder(Path("/nonexistent"), encoders=bad)
+
+
+def test_two_wedged_encoder_processes_stop_under_one_shared_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`close()` must fit the 30 s stop grace: processes that ignore EOF are waited for once, not once each."""
+    hang = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    monkeypatch.setattr(tape_worker, "_spawn_args", lambda: [sys.executable, "-I", "-c", hang])
+    encs = [EncoderProcess(), EncoderProcess()]
+    procs = [e._start() for e in encs]
+    t0 = time.monotonic()
+    tape_worker.stop_all(encs, wait_s=1.0)
+    assert time.monotonic() - t0 < 1.9  # one second, shared; 2 s would be one each
+    assert all(p.poll() is not None for p in procs) and all(e.pid is None for e in encs)
+
+
+def test_wedged_encoder_processes_are_all_killed_before_any_is_waited_for_after_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kill, wait, kill, wait would cost the post-kill wait once per process: past the 30 s grace with two."""
+    hang = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    monkeypatch.setattr(tape_worker, "_spawn_args", lambda: [sys.executable, "-I", "-c", hang])
+    encs = [EncoderProcess(), EncoderProcess()]
+    procs = [e._start() for e in encs]
+    calls: list[str] = []
+    real_kill: Any = subprocess.Popen.kill  # unbound: the typeshed stub ties it to Popen[str]
+    real_wait: Any = subprocess.Popen.wait
+
+    def kill(self: subprocess.Popen[bytes]) -> None:
+        calls.append("kill")
+        real_kill(self)
+
+    def wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        calls.append("wait")
+        return int(real_wait(self, timeout))
+
+    monkeypatch.setattr(subprocess.Popen, "kill", kill)
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    t0 = time.monotonic()
+    tape_worker.stop_all(encs, wait_s=0.5)
+    assert time.monotonic() - t0 < 0.5 + tape_worker.KILL_WAIT_S + 0.4
+    first_kill = calls.index("kill")
+    assert calls[first_kill : first_kill + 2] == ["kill", "kill"]  # both killed before either is waited for
+    assert all(p.returncode is not None for p in procs)
+
+
+@pytest.mark.parametrize("how", ["fail", "stop"])
+def test_an_encoder_process_is_reaped_and_its_stdout_closed_on_every_stop_path(how: str) -> None:
+    enc = EncoderProcess()
+    proc = enc._start()
+    if how == "fail":
+        enc._fail("test")  # the kill path: no wait for EOF
+    else:
+        enc.stop()  # the normal path: it exits on EOF
+    assert proc.returncode is not None  # waited for: no zombie
+    assert proc.stdout is not None and proc.stdout.closed
+    assert proc.stdin is not None and proc.stdin.closed
