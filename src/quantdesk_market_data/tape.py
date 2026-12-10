@@ -269,6 +269,8 @@ class TapeRecorder:
         self._held_rows = 0
         self._max_held_bytes = max_buffer_bytes // 2 if max_held_bytes is None else max_held_bytes
         self._marked: set[tuple[str, str]] = set()  # (session, stream) with a `.held` file written by this recorder
+        # (session, stream) -> (rows, mtime) of a `.held` file an earlier process left: its rows are added, never lost
+        self._inherited: dict[tuple[str, str], tuple[int, float]] = {}
         self._dropped: dict[str, dict[str, int]] = {}  # session -> {"late", "write", "stop"} rows not yet on disk
         self._dropped_dirty: set[str] = set()  # sessions whose dropped file is behind
         self._dropped_seen: dict[str, int] = {}  # session -> rows in its dropped file, as read or written (never lower)
@@ -357,7 +359,7 @@ class TapeRecorder:
         """Encoder processes of a running writer that are dead or waiting out a failure (`RETRY_AFTER_S`): their parts
         are encoded on the writer thread meanwhile, at a fraction of the capacity."""
         enc = self._encoder
-        return int(enc is not None and not enc.available)
+        return int(enc is not None and enc.down)
 
     def buffer_bytes(self) -> int:
         with self._lock:
@@ -770,17 +772,30 @@ class TapeRecorder:
         for (session, stream), rows in held:
             if prune_record_path(self.root, session).exists():
                 continue  # pruned since its rows were held: no folder is made for it (the write counts them late)
+            key = (session, stream)
+            mark = self.root / session / f"{stream}{HELD_MARK_SUFFIX}"
             try:
+                if key not in self._marked and key not in self._inherited and mark.exists():
+                    self._inherited[key] = (_mark_rows(mark), mark.stat().st_mtime)  # an earlier process's: kept
                 (self.root / session).mkdir(parents=True, exist_ok=True)
-                atomic_write(self.root / session / f"{stream}{HELD_MARK_SUFFIX}", f'{{"rows":{rows}}}\n'.encode())
-                self._marked.add((session, stream))
+                total = rows + self._inherited.get(key, (0, 0.0))[0]
+                atomic_write(mark, f'{{"rows":{total}}}\n'.encode())
+                self._marked.add(key)
             except OSError:
                 pass  # the disk is failing: the archive job may seal over these rows, which are then counted late
 
     def _unmark(self, key: tuple[str, str]) -> None:
+        """This recorder holds nothing more for `key`. A count inherited from an earlier process stays in the mark, with
+        that mark's old time, so the seal counts it (`stop`) as it would have."""
         if key in self._marked:
+            mark = self.root / key[0] / f"{key[1]}{HELD_MARK_SUFFIX}"
             try:
-                (self.root / key[0] / f"{key[1]}{HELD_MARK_SUFFIX}").unlink(missing_ok=True)
+                if key in self._inherited:
+                    rows, mtime = self._inherited[key]
+                    atomic_write(mark, f'{{"rows":{rows}}}\n'.encode())
+                    os.utime(mark, (mtime, mtime))
+                else:
+                    mark.unlink(missing_ok=True)
                 self._marked.discard(key)
             except OSError:
                 pass
@@ -937,14 +952,7 @@ class TapeRecorder:
         marks = sorted(folder.glob(f"*{HELD_MARK_SUFFIX}"))
         if not marks:
             return
-        lost = 0
-        for m in marks:
-            try:
-                doc = json.loads(m.read_text(encoding="utf-8"))
-                rows = doc.get("rows") if isinstance(doc, dict) else None
-                lost += rows if isinstance(rows, int) and rows > 0 else 1  # an unreadable mark still means a loss
-            except (OSError, ValueError):
-                lost += 1
+        lost = sum(_mark_rows(m) for m in marks)
         add_dropped(self.root, folder.name, {"stop": lost})
         log.error("tape rows lost by an earlier process", extra={"rows": lost})
         for m in marks:
@@ -961,6 +969,16 @@ class TapeRecorder:
             except OSError:
                 continue
         return False
+
+
+def _mark_rows(mark: Path) -> int:
+    """The rows a `.held` file counts; an unreadable one still means a loss (1), as at seal."""
+    try:
+        doc = json.loads(mark.read_text(encoding="utf-8"))
+        rows = doc.get("rows") if isinstance(doc, dict) else None
+        return rows if isinstance(rows, int) and rows > 0 else 1
+    except (OSError, ValueError):
+        return 1
 
 
 def verify(folder: Path) -> list[str]:

@@ -145,13 +145,15 @@ def test_a_killed_encoder_process_costs_no_row_and_is_started_again(tmp_path: Pa
     assert rec.wait_idle(30.0)
     enc = rec._encoder
     assert enc is not None and enc.pid is not None
+    assert enc._proc is not None
     os.kill(enc.pid, signal.SIGKILL)
-    enc._retry_after = 0.0  # start it again on the next part
+    enc._proc.wait(timeout=5.0)  # dead before the next part: that part, deterministically, finds it so
+    enc._retry_after = 0.0  # start it again on the part after
     for f in frames[4:]:
         client._on_frame(f)
     assert rec.wait_idle(30.0)
     rec.close()
-    assert rec.encoder_failures >= 1 and enc.starts == 2
+    assert rec.encoder_failures == 1 and enc.failures == 1 and enc.starts == 2
     assert lines(tmp_path) == {"opra": want_lines(frames)}  # every row, in order
     assert rec.rows_recorded == 600 and not (tmp_path / "dropped").exists()
 
@@ -363,9 +365,24 @@ def test_rows_the_writer_thread_cannot_decode_are_counted_not_lost(
     assert tape.read_dropped(tmp_path, SESSION)["write"] == 50
 
 
-def test_a_dead_encoder_process_is_reaped_and_counted_at_once(tmp_path: Path) -> None:
+def test_a_dead_encoder_process_shows_down_at_once_but_only_its_next_part_touches_the_pipes() -> None:
+    """`/health` reads `down` from the event loop while the writer thread may have a part in the pipes: it must not
+    close them (a reused descriptor could get the request's bytes). The writer finds the death with its next part."""
     enc = EncoderProcess()
     proc = enc._start()
+
+    def down() -> bool:  # read afresh each time (a property mypy would otherwise narrow)
+        return enc.down
+
+    assert not down()
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait(timeout=5.0)
-    assert not enc.available and enc.pid is None and enc.failures == 1 and enc.last_error == "exited"
+    assert down()  # seen from any thread ...
+    assert (
+        enc.pid == proc.pid and enc.failures == 0 and proc.stdin is not None and not proc.stdin.closed
+    )  # ... untouched
+    frame = Frame(tape_worker.KIND_MSGPACK, opra_frame(0, n=3))
+    with pytest.raises(tape_worker.WorkerError):
+        enc.encode("opra", [(0, frame, 3)], 3)  # the writer side: the pipe fails, counted, stopped
+    after: tuple[int, int | None, bool, bool] = (enc.failures, enc.pid, proc.stdin.closed, down())
+    assert after == (1, None, True, True)

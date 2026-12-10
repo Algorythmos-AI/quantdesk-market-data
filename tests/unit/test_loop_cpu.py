@@ -1155,3 +1155,28 @@ async def test_health_degrades_while_the_encoder_process_waits_out_a_failure(tmp
         assert await _check(svc, "tape_encoders") == ("degraded", "TAPE_ENCODER_FAILED")
     finally:
         rec.close()
+
+
+def test_a_restarted_process_adds_to_the_mark_a_dead_one_left_and_never_overwrites_it(
+    tmp_path: Path, disk: Disk
+) -> None:
+    """The process that died held 70 rows (its mark says so). The next one holds 10 of its own in the same session:
+    the mark must say 80, and once the 10 are written, 70 again with the dead mark's old time, so the seal counts
+    the 70 (`stop`) as it would have."""
+    folder = tmp_path / "2026-11-30"
+    folder.mkdir()
+    mark = folder / "opra.held"
+    mark.write_text('{"rows":70}\n')
+    old = mark.stat().st_mtime - tape.HELD_MARK_TTL_S - 1
+    os.utime(mark, (old, old))
+    clock = {"t": 0.0}
+    rec = failing_recorder(tmp_path, clock)
+    opra_rows(rec, 0, 10)  # held: the disk refuses
+    assert json.loads(mark.read_text()) == {"rows": 80}
+    disk.broken = False
+    clock["t"] += tape.WRITE_RETRY_MAX_S
+    rec.flush()  # its own 10 are written
+    assert json.loads(mark.read_text()) == {"rows": 70} and mark.stat().st_mtime == pytest.approx(old)
+    (folder / "sip-0001.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE, grace_s=120.0)
+    assert tape.read_dropped(tmp_path, "2026-11-30")["stop"] == 70

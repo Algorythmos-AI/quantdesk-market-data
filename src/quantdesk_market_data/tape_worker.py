@@ -187,12 +187,20 @@ class EncoderProcess:
 
     @property
     def available(self) -> bool:
-        """Running, or allowed to be started now. A process found dead is reaped at once and counts as a failure."""
+        """Running, or allowed to be started now. For the writer side only, which owns the pipes: a process that died
+        is found by its next part (the pipe fails), counted, and stopped there."""
         if self._proc is not None:
-            if self._proc.poll() is None:
-                return True
-            self._fail("exited")
+            return True
         return self._failed_at is None or time.monotonic() - self._failed_at >= self._retry_after
+
+    @property
+    def down(self) -> bool:
+        """Dead, or waiting out a failure: for `/health`, from any thread. Read-only: it never touches the pipes
+        (`poll()` only reaps the exit status), so it cannot race a part the writer has in flight."""
+        proc = self._proc
+        if proc is not None:
+            return proc.poll() is not None
+        return not self.available
 
     @property
     def pid(self) -> int | None:
