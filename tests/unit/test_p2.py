@@ -403,6 +403,36 @@ def test_p2_report_loop_lag_counts_per_tick_and_starts_again_after_a_restart(tmp
     assert "loop_lag ticks=5 max_ms=900 p99_ms=400 over_500ms=6 tick_max_ms_over_500=3" in text
 
 
+@pytest.mark.parametrize(
+    ("rows", "over"),
+    [
+        ([(3, 1000), (3, 60), (4, 120)], 4),  # restart seen only by n falling: the new row's 3 count whole, then +1
+        ([(2, 60), (3, 120)], 3),  # the day's first row is a process a tick old: its 2 count
+        ([(2, 5000), (3, 5060)], 1),  # the day's first row is an old process: baseline
+        ([(7, 5000)], 0),
+    ],
+)
+def test_p2_report_over_500ms_restart_by_samples_and_a_fresh_first_row(
+    tmp_path: Path, rows: list[tuple[int, int]], over: int
+) -> None:
+    day = dt.date(2026, 12, 9)
+    led = Ledger(tmp_path / "p2", now=lambda: dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.UTC))
+    for o, n in rows:
+        led.add(
+            "hb",
+            ok=True,
+            code="http_200",
+            cal="ok",
+            iw=1,
+            wm=960,
+            st="ok",
+            c={},
+            lag={"max_ms": 0, "p99_ms": 0, "over": o, "n": n, "tick_max_ms": 0},
+        )
+    text = "\n".join(report(tmp_path, day))
+    assert f" over_500ms={over} " in text
+
+
 def test_p2_report_command_needs_a_day_and_prints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
