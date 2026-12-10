@@ -22,7 +22,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import quantdesk_market_data
-from quantdesk_market_data import streams, tape
+from quantdesk_market_data import streams, tape, tape_worker
 from quantdesk_market_data.state import MarketState
 from quantdesk_market_data.streams import MsgpackCodec, _plain, opra_client, sip_client
 from quantdesk_market_data.tape import TapeRecorder
@@ -233,7 +233,7 @@ def same_as_the_converting_decode(frame: bytes) -> None:
     raw = codec.decode_raw(frame)
     ns = 1_796_050_800_000_000_000
     old = [json.dumps({"recv_ns": ns, "stream": "opra", "ev": e}, separators=(",", ":"), default=str) for e in want]
-    assert tape.encode_lines("opra", ns, raw) == old
+    assert tape_worker.encode_lines("opra", ns, raw) == old
     assert [streams.plain_doc(d) for d in raw] == want
 
 

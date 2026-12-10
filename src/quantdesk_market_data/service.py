@@ -312,6 +312,7 @@ class Service:
                 "inline": self.recorder.inline_flushes,
                 "behind": self.recorder.behind,
                 "errors": self.recorder.writer_errors,
+                "enc_failures": self.recorder.encoder_failures,
                 "held": self.recorder.held_rows(),
                 "write_dropped": self.recorder.write_dropped,
                 "late_dropped": self.recorder.late_dropped,

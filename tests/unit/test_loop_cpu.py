@@ -23,7 +23,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from quantdesk_market_data import state as state_mod
-from quantdesk_market_data import streams, tape
+from quantdesk_market_data import streams, tape, tape_worker
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.looplag import LoopLag
 from quantdesk_market_data.models import quote_from, trade_from
@@ -102,7 +102,7 @@ _json = st.recursive(
 def test_tape_lines_are_byte_identical_to_the_old_encoding(events: list[dict[str, Any]]) -> None:
     for stream in ("sip", "opra"):
         recv_ns = int(T.timestamp() * 1_000_000_000)
-        assert tape.encode_lines(stream, recv_ns, events) == [old_line(stream, T, e) for e in events]
+        assert tape_worker.encode_lines(stream, recv_ns, events) == [old_line(stream, T, e) for e in events]
 
 
 def test_a_written_part_is_byte_identical_to_the_old_one(tmp_path: Path) -> None:
@@ -867,7 +867,9 @@ async def test_the_stream_passes_each_frames_size_to_the_tape(tmp_path: Path) ->
     seen: list[int] = []
 
     class Sink:
-        def record(self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0) -> None:
+        def record(
+            self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0, frame: Any = None
+        ) -> None:
             seen.append(size)
 
         def gap(self, stream: str, event: str, at: Any) -> None:

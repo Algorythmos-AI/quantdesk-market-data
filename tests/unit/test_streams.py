@@ -266,7 +266,9 @@ async def test_recorded_opra_session_in_msgpack_drives_option_quote_state() -> N
 
 async def test_an_unexpected_handler_failure_is_a_reconnect_not_a_dead_stream() -> None:
     class Boom(Events):
-        def on_events(self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0) -> None:
+        def on_events(
+            self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0, frame: Any = None
+        ) -> None:
             raise RuntimeError("bug")
 
     pages = RecordingPages()
@@ -280,7 +282,9 @@ async def test_a_tape_that_cannot_take_an_event_never_stops_the_state() -> None:
     from tests.helpers import T0
 
     class BadSink:
-        def record(self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0) -> None:
+        def record(
+            self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0, frame: Any = None
+        ) -> None:
             raise TypeError("bytes in an event")
 
         def gap(self, stream: str, event: str, at: Any) -> None:
