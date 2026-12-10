@@ -68,7 +68,14 @@ async def connect_websocket(url: str, headers: dict[str, str]) -> Socket:
 
 
 class Handler(Protocol):
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
+    def on_events(
+        self,
+        stream: str,
+        events: list[dict[str, Any]],
+        recv: dt.datetime,
+        size: int = 0,
+        frame: str | bytes | None = None,
+    ) -> None: ...
     def on_up(self, stream: str) -> None: ...
     def on_down(self, stream: str, reason: str) -> None: ...
     def on_subscription(self, stream: str, doc: dict[str, Any]) -> None: ...
@@ -463,7 +470,10 @@ class StreamClient:
                     self._handler.on_subscription(self.name, sub)
         if data:
             self.last_message_at = recv
-            self._handler.on_events(self.name, data, recv, size=len(frame))
+            # the frame itself goes on only when its events are exactly `data` (no control message in it): the tape
+            # keeps it as received and its encoder process decodes it again, off the loop's interpreter lock
+            whole = frame if len(data) == len(docs) else None
+            self._handler.on_events(self.name, data, recv, size=len(frame), frame=whole)
 
     def status(self) -> dict[str, Any]:
         return {
