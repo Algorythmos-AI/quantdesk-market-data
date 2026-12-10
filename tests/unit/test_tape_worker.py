@@ -15,6 +15,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -254,3 +255,117 @@ def test_a_part_that_cannot_be_encoded_is_counted_and_the_rest_of_the_batch_is_w
     rec.flush()
     assert rec.write_dropped == 1 and rec.rows_recorded == 1
     assert len(lines(tmp_path)["sip"]) == 1
+
+
+def test_close_is_done_by_its_deadline_with_a_full_buffer_and_a_slow_encoder_and_counts_every_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop grace runs from SIGTERM: `close(stop_by)` encodes until `CLOSE_WRITE_S` before it, writes until
+    `CLOSE_REAP_S` before it, and every row is either written or counted (`stop`), on disk, by then."""
+    monkeypatch.setattr(tape, "CLOSE_WRITE_S", 0.6)
+    monkeypatch.setattr(tape, "CLOSE_REAP_S", 0.2)
+    real = EncoderProcess.encode
+
+    def slow(self: EncoderProcess, *a: Any, **kw: Any) -> bytes:
+        time.sleep(0.2)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(EncoderProcess, "encode", slow)
+    rec, client = recorder(tmp_path, flush_rows=100)
+    frames = [opra_frame(i) for i in range(40)]  # twenty parts: four seconds of encoding, more than the time left
+    with rec._io_lock:  # the writer is behind: everything is still buffered when the stop comes
+        for f in frames:
+            client._on_frame(f)
+    t0 = time.monotonic()
+    rec.close(stop_by=t0 + 2.0)
+    assert time.monotonic() - t0 < 2.0 + 0.3
+    assert rec.stop_dropped > 0 and rec.rows_recorded > 0
+    assert rec.rows_recorded + rec.stop_dropped == 40 * 50  # nothing lost uncounted
+    assert tape.read_dropped(tmp_path, SESSION)["stop"] == rec.stop_dropped
+    assert len(lines(tmp_path)["opra"]) == rec.rows_recorded
+
+
+def test_at_close_the_drops_and_the_held_marks_are_on_disk_before_any_part_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGKILL while `close()` writes loses no row uncounted: the dropped file and the `.held` marks come first."""
+    seen: list[tuple[bool, bool]] = []
+    real = TapeRecorder._write_held
+
+    def look(self: TapeRecorder) -> int:
+        if self._write_by is not None:
+            mark = (tmp_path / SESSION / f"opra{tape.HELD_MARK_SUFFIX}").exists()
+            seen.append((mark, tape.dropped_path(tmp_path, SESSION).exists()))
+        return real(self)
+
+    monkeypatch.setattr(TapeRecorder, "_write_held", look)
+    monkeypatch.setattr(tape, "CLOSE_WRITE_S", 0.6)
+    monkeypatch.setattr(tape, "CLOSE_REAP_S", 0.2)
+    real_encode = EncoderProcess.encode
+
+    def slow(self: EncoderProcess, *a: Any, **kw: Any) -> bytes:
+        time.sleep(0.2)
+        return real_encode(self, *a, **kw)
+
+    monkeypatch.setattr(EncoderProcess, "encode", slow)
+    rec, client = recorder(tmp_path, flush_rows=100)
+    with rec._io_lock:
+        for i in range(20):  # ten parts, two seconds of encoding: some are held, the rest counted `stop`
+            client._on_frame(opra_frame(i))
+    rec.close(stop_by=time.monotonic() + 2.0)
+    assert rec.rows_recorded > 0 and rec.stop_dropped > 0
+    assert seen and seen[0] == (True, True)  # the mark and the dropped file, before the first part was written
+
+
+def test_the_encoder_process_gets_no_environment_of_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("QD_DATA_SECRET_KEY", "must-not-leak")
+    show = "import os, sys; sys.stdout.write(','.join(sorted(os.environ)))"
+    monkeypatch.setattr(tape_worker, "_spawn_args", lambda: [sys.executable, "-I", "-c", show])
+    enc = EncoderProcess()
+    proc = enc._start()
+    assert proc.stdout is not None
+    names = proc.stdout.read().decode().split(",")
+    enc.stop()
+    assert not any(n.startswith("QD_") for n in names) and set(names) <= {
+        "PATH",
+        "LANG",
+        "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
+    }
+
+
+def test_close_moves_the_deadline_of_a_part_already_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tape_worker, "_spawn_args", lambda: [sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    enc = EncoderProcess()  # its own reply timeout is 30 s
+    frame = Frame(tape_worker.KIND_MSGPACK, opra_frame(0, n=3))
+    threading.Timer(0.3, lambda: setattr(enc, "cap_at", time.monotonic())).start()  # `close()` comes meanwhile
+    t0 = time.monotonic()
+    with pytest.raises(tape_worker.WorkerError):
+        enc.encode("opra", [(0, frame, 3)], 3)
+    assert time.monotonic() - t0 < 2.0 and enc.pid is None
+
+
+def test_rows_the_writer_thread_cannot_decode_are_counted_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec, client = recorder(tmp_path, flush_rows=100)
+    assert rec._encoder is not None
+    rec._encoder._failed_at = time.monotonic()  # the process waits out a failure: the thread encodes
+    bad = opra_frame(1)
+    real = tape_worker.frame_events
+    monkeypatch.setattr(
+        tape_worker, "frame_events", lambda f: (_ for _ in ()).throw(ValueError()) if f.data == bad else real(f)
+    )
+    for f in (opra_frame(0), bad, opra_frame(2)):
+        client._on_frame(f)
+    rec.close()
+    assert rec.rows_recorded == 100 and rec.write_dropped == 50
+    assert tape.read_dropped(tmp_path, SESSION)["write"] == 50
+
+
+def test_a_dead_encoder_process_is_reaped_and_counted_at_once(tmp_path: Path) -> None:
+    enc = EncoderProcess()
+    proc = enc._start()
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=5.0)
+    assert not enc.available and enc.pid is None and enc.failures == 1 and enc.last_error == "exited"

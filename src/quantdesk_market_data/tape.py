@@ -121,6 +121,9 @@ INFLIGHT_FACTOR: Final = 2  # a row being encoded costs its charge twice: its ev
 MAX_BUFFER_BYTES: Final = 256 * 1024**2  # buffered + in flight + held: beyond it the caller flushes, as before
 FRAME_OVERHEAD: Final = 256  # what a buffered raw frame costs beyond its bytes (its tuple, object and list slot)
 CLOSE_ENCODE_S: Final = 20.0  # `close()` encodes for at most this long (the stop grace is 30 s); the rest is `stop`
+STOP_BUDGET_S: Final = 27.0  # from SIGTERM, `close()` is done by then: the container's stop grace is 30 s
+CLOSE_WRITE_S: Final = 5.0  # of that budget, the end is kept for writing the parts encoded (`_write_by`)
+CLOSE_REAP_S: Final = 1.0  # and the very end for stopping the encoder process
 WRITE_RETRY_S: Final = 5.0  # after a failed part write, the next try; doubling per failure in a row
 WRITE_RETRY_MAX_S: Final = 300.0
 MAX_HELD_BYTES: Final = MAX_BUFFER_BYTES // 2  # compressed parts held while writes fail; beyond, new rows are dropped
@@ -276,6 +279,7 @@ class TapeRecorder:
         self._writer: threading.Thread | None = None
         self._encoder: EncoderProcess | None = None  # the encoder process, once the writer runs (`tape_worker`)
         self._close_by: float | None = None  # set by `close()`: no part is encoded after it (its rows count `stop`)
+        self._write_by: float | None = None  # set by `close()`: no part is written after it (counted `stop`)
         self._writer_stop = threading.Event()
         self._wake = threading.Event()  # a full buffer is waiting for the writer
         self._idle = threading.Event()  # the writer has written everything it was woken for
@@ -292,6 +296,7 @@ class TapeRecorder:
         self.writer_flushes = 0
         self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
         self.encoder_failures = 0  # parts the encoder process failed (each then encoded on the writer thread)
+        self.encoder_failed_sessions: set[str] = set()  # sessions with such a part: `/health` degrades for them
         self.last_error: str | None = None
 
     # ---- the writer thread ----
@@ -347,6 +352,12 @@ class TapeRecorder:
     def _accounted(self) -> int:
         """The memory the tape holds, in bytes, as counted against MAX_BUFFER_BYTES. Call with `_lock` held."""
         return self._pending_bytes + self._inflight_bytes * INFLIGHT_FACTOR + self._held_bytes
+
+    def encoders_down(self) -> int:
+        """Encoder processes of a running writer that are dead or waiting out a failure (`RETRY_AFTER_S`): their parts
+        are encoded on the writer thread meanwhile, at a fraction of the capacity."""
+        enc = self._encoder
+        return int(enc is not None and not enc.available)
 
     def buffer_bytes(self) -> int:
         with self._lock:
@@ -570,18 +581,29 @@ class TapeRecorder:
             log.info("tape disk latch cleared", extra={"free_bytes": free})
             recovered(self._pages, "md-tape-disk", "TAPE_DISK_LOW")
 
-    def close(self) -> int:
-        """Stop the writer and write everything, held parts included, whatever the retry time. Rows that still cannot
-        be written are logged and counted (`stop_dropped`, and in their session's dropped file if the disk allows)."""
-        # one deadline for every encoding from now on, the writer's flush in progress included (it checks it per part)
-        self._close_by = self._monotonic() + CLOSE_ENCODE_S
+    def close(self, stop_by: float | None = None) -> int:
+        """Stop the writer and write everything, held parts included, whatever the retry time, by `stop_by` (monotonic;
+        the service passes its SIGTERM time plus `STOP_BUDGET_S`, so the shutdown before this call is paid for;
+        default `STOP_BUDGET_S` from now). Encoding stops `CLOSE_WRITE_S` before it (and at most `CLOSE_ENCODE_S`
+        from now), writing at `CLOSE_REAP_S` before it. Before any part is written the drop counts are persisted
+        and the held parts marked, so a SIGKILL in the middle loses no row uncounted (the mark is counted `stop` by
+        the seal). Rows that cannot be written in time are logged and counted (`stop_dropped`, and in their
+        session's dropped file if the disk allows)."""
+        now = self._monotonic()
+        by = now + STOP_BUDGET_S if stop_by is None else stop_by
+        # one deadline for every encoding from now on, the writer's flush in progress included (it checks it per part,
+        # and the encoder process gives up a part in flight at it)
+        self._close_by = min(now + CLOSE_ENCODE_S, by - CLOSE_WRITE_S)
+        self._write_by = by - CLOSE_REAP_S
+        if self._encoder is not None:
+            self._encoder.cap_at = self._close_by
         self.stop_writer()
         with self._io_lock:
             written = self._flush(force=True)
             if self._encoder is not None:
-                self._encoder.stop()
+                self._encoder.stop(wait_s=max(0.0, min(2.0, by - self._monotonic())))
                 self._encoder = None  # a flush after this one (a seal already under way) encodes on its own thread
-            self._close_by = None
+            self._close_by = self._write_by = None
             with self._lock:
                 left = [(k, sum(r for _, r in q)) for k, q in self._held.items() if q]
             for (session, _), rows in left:
@@ -593,6 +615,11 @@ class TapeRecorder:
                     recorded = [k for k, _ in left if k[0] not in self._dropped_dirty]
                 for k in recorded:  # counted in the dropped file: the mark would count them again at seal
                     self._unmark(k)
+                with self._lock:  # counted: they are not held any more
+                    for k, _ in left:
+                        q = self._held.pop(k)
+                        self._held_bytes -= sum(len(b) for b, _ in q)
+                        self._held_rows -= sum(r for _, r in q)
         return written
 
     def _flush(self, force: bool = False) -> int:
@@ -607,7 +634,7 @@ class TapeRecorder:
         held_more = False
         try:
             for key in sorted(pending):
-                session, stream = key
+                session = key[0]
                 frames = collections.deque(pending.pop(key))
                 while frames:
                     # one part of about `flush_rows` rows (a frame is never split); its events are let go once encoded
@@ -624,13 +651,16 @@ class TapeRecorder:
                         self._drop(session, "write", rows)
                     elif self._close_by is not None and self._monotonic() >= self._close_by:  # `close()` is out of time
                         self._drop(session, "stop", rows)
-                    elif (body := self._encode(stream, part, rows)) is None:  # could not be encoded at all: counted
+                    elif (made := self._encode(key, part, rows)) is None:  # could not be encoded at all: counted
                         self._drop(session, "write", rows)
                     else:
+                        body, got = made
+                        if got < rows:  # the thread's own encoding left out what it could not decode: counted
+                            self._drop(session, "write", rows - got)
                         with self._lock:
-                            self._held.setdefault(key, collections.deque()).append((body, rows))
+                            self._held.setdefault(key, collections.deque()).append((body, got))
                             self._held_bytes += len(body)
-                            self._held_rows += rows
+                            self._held_rows += got
                         held_more = True
                     del part
                     with self._lock:
@@ -640,6 +670,9 @@ class TapeRecorder:
             with self._lock:
                 self._inflight = self._inflight_bytes = 0
         written = 0
+        if self._write_by is not None:  # closing: what may be lost to a SIGKILL is counted (or marked) first
+            self._persist_dropped()
+            self._mark_held()
         if force or self._monotonic() >= self._retry_at:
             written = self._write_held()
         elif held_more:
@@ -647,20 +680,22 @@ class TapeRecorder:
         self._persist_dropped()
         return written
 
-    def _encode(self, stream: str, part: list[_Item], rows: int) -> bytes | None:
+    def _encode(self, key: tuple[str, str], part: list[_Item], rows: int) -> tuple[bytes, int] | None:
         """The part's gzip bytes: from the encoder process when the part holds a frame and the process is up (or may
         be started), else encoded here. A failure of the process is logged and counted, and the part is encoded here:
         no row is lost to it. While `close()` runs, the process gets no longer than what is left of its deadline.
         None when the part cannot be encoded at all (an event `json` refuses): the caller counts its rows, and the
         rest of the batch goes on."""
+        session, stream = key
         items = [(recv_ns, payload, n) for recv_ns, payload, _, n in part]
         enc = self._encoder
         if enc is not None and enc.available and any(isinstance(p, Frame) for _, p, _ in items):
             left = None if self._close_by is None else self._close_by - self._monotonic()
             try:
-                return enc.encode(stream, items, rows, timeout_s=left)
+                return enc.encode(stream, items, rows, timeout_s=left), rows  # the process checked the count
             except WorkerError:
                 self.encoder_failures += 1
+                self.encoder_failed_sessions.add(session)
                 log.error("tape encoder process failed", extra={"error": enc.last_error, "rows": rows})
         try:
             return encode_part(stream, items)
@@ -680,6 +715,8 @@ class TapeRecorder:
             try:
                 folder = self.root / session
                 while queue:
+                    if self._write_by is not None and self._monotonic() >= self._write_by:
+                        return written  # out of time at close: the rest stays held, marked, and is counted `stop`
                     body, rows = queue[0]
                     self.root.mkdir(parents=True, exist_ok=True)  # the root; the session folder waits for the check
                     if self._free(self.root) < self._min_free:

@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
@@ -24,7 +25,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_core.ids import parse_intent_id
 from quantdesk_core.publish import PublishSecrets
 
-from quantdesk_market_data import SERVICE_NAME, __version__
+from quantdesk_market_data import SERVICE_NAME, __version__, tape
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.calendar_source import CalendarStore
 from quantdesk_market_data.corpactions import SplitFactors, factor_series, suspect_split
@@ -48,6 +49,8 @@ from quantdesk_market_data.state import MarketState
 from quantdesk_market_data.streams import StreamClient, opra_client, sip_client
 from quantdesk_market_data.tape import TapeRecorder, session_key
 from quantdesk_market_data.window import Window, recording_window
+
+STREAM_CLOSE_S: Final = 2.0  # a socket close at stop gets this long, not the websocket client's 10 s
 
 log = logging.getLogger("qd")
 
@@ -186,16 +189,23 @@ class Service:
             if c is not None:
                 self._tasks.append(asyncio.create_task(c.run(), name=f"stream-{c.name}"))
 
-    async def stop(self) -> None:
+    async def stop(self, stop_by: float | None = None) -> None:
+        """Stop everything by `stop_by` (monotonic; `__main__` passes its SIGTERM time plus the tape's budget, so the
+        socket closes and the tape's last parts share the container's 30 s stop grace). A socket close is given at
+        most `STREAM_CLOSE_S`, never the client's own 10 s."""
+        by = time.monotonic() + tape.STOP_BUDGET_S if stop_by is None else stop_by
         for c in (self.sip, self.opra):
             if c is not None:
-                await c.stop()
+                left = max(0.0, min(STREAM_CLOSE_S, by - tape.CLOSE_WRITE_S - time.monotonic()))
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(c.stop(), timeout=left)
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
-        self.recorder.close()  # held parts are written whatever the retry time; what cannot be is counted
+        # held parts are written whatever the retry time, by the deadline; what cannot be is counted
+        self.recorder.close(stop_by=by)
         await self.rest.aclose()
         await self.calendar.aclose()
         if self.relay is not None:
@@ -771,6 +781,10 @@ class Service:
             if dropped
             else None,
         )
+        # an encoder process failed this session, or is dead or waiting out a failure: parts are encoded on the writer
+        # thread instead, at a fraction of the capacity (no row is lost to it, but the bound comes sooner)
+        enc_bad = session_key(now) in self.recorder.encoder_failed_sessions or self.recorder.encoders_down() > 0
+        add("tape_encoders", "degraded" if enc_bad else "ok", "TAPE_ENCODER_FAILED" if enc_bad else None)
         # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
         # the desk can do without is degraded, never down, from its 403 until its next 200.
         for cls in sorted(self.rest.routes_forbidden):

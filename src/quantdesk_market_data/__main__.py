@@ -46,7 +46,7 @@ from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
-from quantdesk_market_data.tape import TapeRecorder, atomic_write
+from quantdesk_market_data.tape import STOP_BUDGET_S, TapeRecorder, atomic_write
 from quantdesk_market_data.tapelock import tape_lock
 
 
@@ -55,6 +55,9 @@ def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
         return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
     except FailClosedError:
         return None  # no Telegram bot token or chat id: the service still runs, and says so in its health and logs
+
+
+SHUTDOWN_HTTP_S: Final = 3  # open HTTP requests get this long after SIGTERM: the tape needs the rest of the grace
 
 
 async def _serve(settings: Settings, secrets_dir: Path) -> int:
@@ -69,11 +72,27 @@ async def _serve(settings: Settings, secrets_dir: Path) -> int:
         log.warning("no pager: pages cannot be sent")
     svc = build(settings, secrets_dir, pages)
     await svc.start()
-    server = uvicorn.Server(uvicorn.Config(make_app(svc), host=settings.host, port=settings.port, log_config=None))
+    signalled: list[float] = []
+
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:  # the stop grace runs from the first SIGTERM
+            if not signalled:
+                signalled.append(time.monotonic())
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        make_app(svc),
+        host=settings.host,
+        port=settings.port,
+        log_config=None,
+        timeout_graceful_shutdown=SHUTDOWN_HTTP_S,
+    )
+    server = _Server(config)
     try:
         await server.serve()
     finally:
-        await svc.stop()
+        # everything, the tape's last parts included, is done STOP_BUDGET_S after the signal (the grace is 30 s)
+        await svc.stop(stop_by=(signalled[0] if signalled else time.monotonic()) + STOP_BUDGET_S)
     return 0
 
 

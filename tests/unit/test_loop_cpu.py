@@ -12,6 +12,7 @@ import gzip
 import json
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1120,3 +1121,37 @@ def test_the_write_retry_doubles_to_its_cap_and_resets_after_a_good_write(tmp_pa
     disk.broken = True
     opra_rows(r, 10, 10)
     assert r._retry_at - clock["t"] == 5.0  # the count of failures in a row started again
+
+
+async def _check(svc: Any, name: str) -> tuple[str, str | None]:
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
+    doc = (await c.get("/health")).json()
+    check = next(x for x in doc["checks"] if x["name"] == name)
+    return check["status"], check.get("code")
+
+
+async def test_health_degrades_once_the_encoder_process_fails_in_the_session(tmp_path: Path) -> None:
+    """A failing encoder costs no row, but its parts are encoded on the writer thread at a fraction of the capacity:
+    /health says so (qd-md-live pages on degraded), for the session it failed in."""
+    svc, _, _ = make_service(tmp_path)
+    assert await svc.gate.probe()
+    assert await _check(svc, "tape_encoders") == ("ok", None)
+    svc.recorder.encoder_failed_sessions.add("2026-11-27")  # an earlier session: not this one
+    assert await _check(svc, "tape_encoders") == ("ok", None)
+    svc.recorder.encoder_failed_sessions.add("2026-11-30")  # T0 is in 2026-11-30
+    assert await _check(svc, "tape_encoders") == ("degraded", "TAPE_ENCODER_FAILED")
+
+
+async def test_health_degrades_while_the_encoder_process_waits_out_a_failure(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path)
+    assert await svc.gate.probe()
+    rec = svc.recorder
+    rec.start_writer()
+    try:
+        assert await _check(svc, "tape_encoders") == ("ok", None)
+        assert rec._encoder is not None
+        rec._encoder._failed_at = time.monotonic()  # failed just now: not to be started for a minute
+        assert rec.encoders_down() == 1
+        assert await _check(svc, "tape_encoders") == ("degraded", "TAPE_ENCODER_FAILED")
+    finally:
+        rec.close()

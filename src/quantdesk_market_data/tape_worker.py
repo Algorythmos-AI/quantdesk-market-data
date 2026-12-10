@@ -22,8 +22,9 @@ part never holds a different number of rows than the parent charged and counts.
 
 The process holds one request at a time (one part of about `FLUSH_ROWS` rows), takes no lock and opens no file. It
 lowers its own priority (`nice`), so in the container's CPU share the event loop's thread runs first, and it exits when
-its stdin closes (the service stopped or died). It reads no secret and is given no environment beyond what the service
-had: `-I` (isolated) Python, and the package's own folder first on its path.
+its stdin closes (the service stopped or died). It reads no secret and gets none: its environment is fixed
+(`child_env`), nothing of the service's (never a `QD_*` variable), it runs `-I` (isolated) Python, and the package's
+own folder is on its path.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Final
@@ -57,6 +58,8 @@ GZIP_LEVEL: Final = 6
 WORKER_NICE: Final = 5
 REPLY_TIMEOUT_S: Final = 30.0  # a part that takes longer: the process is killed and the writer thread encodes it
 RETRY_AFTER_S: Final = 60.0  # after a failure the process is started again no sooner than this
+POLL_SLICE_S: Final = 0.25  # a wait on the pipe looks at a deadline moved by `close()` (`cap_at`) at least this often
+CHILD_ENV: Final = {"LANG": "C.UTF-8"}  # the process's whole environment, plus PATH: nothing of the service's
 _HEAD = struct.Struct("<4sIH")
 _ITEM = struct.Struct("<BQII")
 _REPLY = struct.Struct("<4sBII")
@@ -96,6 +99,12 @@ def frame_events(frame: Frame) -> list[dict[str, Any]]:
 
 
 def part_text(stream: str, items: Iterable[tuple[int, Frame | tuple[Any, ...], int]], strict: bool = True) -> str:
+    return "\n".join(part_lines(stream, items, strict)) + "\n"
+
+
+def part_lines(
+    stream: str, items: Iterable[tuple[int, Frame | tuple[Any, ...], int]], strict: bool = True
+) -> list[str]:
     """The text of one part: every item's lines, in order, each ending in a newline. An item is (recv ns, a frame or
     the events, rows the caller counted). `strict` (the process): a frame that decodes to another count than the
     caller's raises. Not strict (the writer thread's own encoding, the last resort): the frame's own events are
@@ -114,17 +123,19 @@ def part_text(stream: str, items: Iterable[tuple[int, Frame | tuple[Any, ...], i
                 raise PartMismatchError(f"{len(events)} events, {rows} counted")
             log.error("tape frame rows differ", extra={"rows": rows, "events": len(events)})
         lines += encode_lines(stream, recv_ns, events)
-    return "\n".join(lines) + "\n"
+    return lines
 
 
 def compress(text: str) -> bytes:
     return gzip.compress(text.encode("utf-8"), compresslevel=GZIP_LEVEL, mtime=0)
 
 
-def encode_part(stream: str, items: Iterable[tuple[int, Frame | tuple[Any, ...], int]]) -> bytes:
-    """One part's gzip bytes, on the calling thread (the writer thread when the process is not there). Never raises
-    for a frame (`part_text`, not strict)."""
-    return compress(part_text(stream, items, strict=False))
+def encode_part(stream: str, items: Iterable[tuple[int, Frame | tuple[Any, ...], int]]) -> tuple[bytes, int]:
+    """One part's gzip bytes and the rows they hold, on the calling thread (the writer thread when the process is not
+    there). Never raises for a frame (`part_lines`, not strict): the caller counts rows it charged but that are not
+    there as dropped."""
+    lines = part_lines(stream, items, strict=False)
+    return compress("\n".join(lines) + "\n"), len(lines)
 
 
 # ---- the parent's side ----
@@ -172,12 +183,15 @@ class EncoderProcess:
         self.starts = 0
         self.failures = 0
         self.last_error: str | None = None
+        self.cap_at: float | None = None  # set by `close()`: a part in flight gives up at this monotonic time
 
     @property
     def available(self) -> bool:
-        """Running, or allowed to be started now."""
+        """Running, or allowed to be started now. A process found dead is reaped at once and counts as a failure."""
         if self._proc is not None:
-            return True
+            if self._proc.poll() is None:
+                return True
+            self._fail("exited")
         return self._failed_at is None or time.monotonic() - self._failed_at >= self._retry_after
 
     @property
@@ -187,7 +201,12 @@ class EncoderProcess:
     def _start(self) -> subprocess.Popen[bytes]:
         if self._proc is None:
             self._proc = subprocess.Popen(  # noqa: S603 — our own interpreter and module, no shell, no input
-                _spawn_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, close_fds=True
+                _spawn_args(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                close_fds=True,
+                env=child_env(),  # never the service's own environment: no `QD_*` name reaches it
             )
             self.starts += 1
         return self._proc
@@ -206,11 +225,15 @@ class EncoderProcess:
             if wait <= 0:
                 raise WorkerError("no time left")
             deadline = time.monotonic() + wait
+
+            def due() -> float:  # `close()` may move it closer while this part is in flight (`cap_at`)
+                return deadline if self.cap_at is None else min(deadline, self.cap_at)
+
             proc = self._start()
             assert proc.stdin is not None and proc.stdout is not None
-            _write_all(proc.stdin, _request(stream, items), deadline)
-            magic, status, got, n = _REPLY.unpack(_read_exact(proc.stdout, _REPLY.size, deadline))
-            body = _read_exact(proc.stdout, n, deadline)
+            _write_all(proc.stdin, _request(stream, items), due)
+            magic, status, got, n = _REPLY.unpack(_read_exact(proc.stdout, _REPLY.size, due))
+            body = _read_exact(proc.stdout, n, due)
         except Exception as e:  # whatever went wrong, the caller encodes the part itself
             self._fail(f"{e.__class__.__name__}")
             raise WorkerError(self.last_error) from e
@@ -244,23 +267,30 @@ class EncoderProcess:
                 proc.stdout.close()
 
 
-def _wait(fd: int, write: bool, deadline: float) -> None:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WorkerError("timeout")
+def child_env() -> dict[str, str]:
+    """The process's whole environment, fixed: nothing is copied from the service's (no secret, no `QD_*`). It runs our
+    own interpreter by its absolute path, so it needs no more."""
+    return {"PATH": os.defpath, **CHILD_ENV}
+
+
+def _wait(fd: int, write: bool, due: Callable[[], float]) -> None:
     p = select.poll()  # not select(): it refuses a descriptor of 1024 or more
     p.register(fd, select.POLLOUT if write else select.POLLIN)
-    if not p.poll(left * 1000):
-        raise WorkerError("timeout")
+    while True:
+        left = due() - time.monotonic()
+        if left <= 0:
+            raise WorkerError("timeout")
+        if p.poll(min(left, POLL_SLICE_S) * 1000):
+            return
 
 
-def _write_all(f: IO[bytes], pieces: list[bytes], deadline: float) -> None:
+def _write_all(f: IO[bytes], pieces: list[bytes], due: Callable[[], float]) -> None:
     fd = f.fileno()
     os.set_blocking(fd, False)
     for piece in pieces:
         view = memoryview(piece)
         while view:
-            _wait(fd, True, deadline)
+            _wait(fd, True, due)
             try:
                 n = os.write(fd, view)
             except BlockingIOError:
@@ -268,12 +298,12 @@ def _write_all(f: IO[bytes], pieces: list[bytes], deadline: float) -> None:
             view = view[n:]
 
 
-def _read_exact(f: IO[bytes], n: int, deadline: float) -> bytes:
+def _read_exact(f: IO[bytes], n: int, due: Callable[[], float]) -> bytes:
     fd = f.fileno()
     os.set_blocking(fd, False)
     out = bytearray()
     while len(out) < n:
-        _wait(fd, False, deadline)
+        _wait(fd, False, due)
         try:
             chunk = os.read(fd, min(n - len(out), 1 << 20))
         except BlockingIOError:

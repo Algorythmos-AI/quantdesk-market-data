@@ -489,4 +489,4 @@ async def test_the_route_entries_come_after_every_other_health_check(tmp_path: P
         await svc.rest.corporate_actions({"symbols": "AAPL"})
     # a reader that shows the first check that is not ok never finds a route entry ahead of the tape's
     assert [k["name"] for k in svc.health()["checks"]] == [*plain, "route_corporate_actions", "route_news"]
-    assert plain[-1] == "tape"
+    assert plain[-2:] == ["tape", "tape_encoders"]  # the tape first: rows lost outrank capacity lost
