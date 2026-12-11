@@ -309,6 +309,36 @@ def test_a_429_storm_that_ends_lets_every_part_through(tmp_path: Path) -> None:
     assert sleeps.seen and all(s > 0 for s in sleeps.seen)  # the hold was waited out before the tries again
 
 
+def test_a_probe_that_raises_anything_frees_its_slot_and_the_waiting_call_goes_on() -> None:
+    """A probe whose call raises an error that is not a transport error (a ValueError here) must still let the next
+    call try; otherwise every waiting call would hang until the deadline, or for good without one."""
+    from quantdesk_market_data.archive import _Retry
+
+    retry = _Retry(sleep=lambda s: None, clock=time.monotonic, rand=lambda: 0.5, deadline=None)
+    retry.storm = 1  # a 429 storm is on: one call at a time
+    probing = threading.Event()
+    got: list[Any] = []
+
+    def boom() -> Reply:
+        probing.set()
+        time.sleep(0.1)  # the other call is waiting for the probe slot meanwhile
+        raise ValueError("not a transport error")
+
+    def first() -> None:
+        with contextlib.suppress(ValueError):
+            retry.call(boom, "k1")
+
+    a = threading.Thread(target=first, daemon=True)  # daemon: a hang fails the test, not the whole run
+    a.start()
+    assert probing.wait(5)
+    b = threading.Thread(target=lambda: got.append(retry.call(lambda: Reply(200), "k2")), daemon=True)
+    b.start()
+    a.join(5)
+    b.join(5)
+    assert not b.is_alive() and got and got[0].status == 200
+    assert retry.storm == 0 and not retry.probing  # the ValueError was not counted as a 429; the 200 ended the storm
+
+
 # ---- the job ----
 def test_the_job_runs_the_pool_and_the_worker_count_is_bounded() -> None:
     from quantdesk_market_data.__main__ import archive_workers

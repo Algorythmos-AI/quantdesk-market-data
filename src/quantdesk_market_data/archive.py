@@ -177,6 +177,9 @@ class _Retry:
                 self._settle(probe, "other")
                 last = Failed("transport", f"{e.__class__.__name__} on {what}", exc=e.__class__.__name__)
                 continue
+            except BaseException:  # any other error (or a kill): free the probe slot, then raise it as before
+                self._settle(probe, "other")
+                raise
             if r.status == 429:
                 after = getattr(r, "retry_after", None)
                 last = Failed(
