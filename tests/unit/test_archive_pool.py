@@ -1,10 +1,10 @@
 """The tape archive's bounded upload pool: parts go up `workers` at a time, and every guarantee of the one-at-a-time
 upload still holds.
 
-The failure this file names: one session day is about 48k parts of about 270 KB, and each part was one PUT, sent only
+The failure this file names: one session day is tens of thousands of parts, and each part was one PUT, sent only
 after the last one answered. The client's own work is under a millisecond a part (signing and hashing); the rest is
-the round trip through the egress proxy to the bucket, about a second. So the job moved about one part a second and
-never caught up with the backlog. The pool keeps `workers` PUTs in flight on the client's kept-alive connections,
+the round trip through the egress proxy to the bucket, a few hundred milliseconds. So the job moved a few parts a
+second, a session took longer than a run, and the backlog only grew. The pool keeps `workers` PUTs in flight on the client's kept-alive connections,
 bounded by a count and by the bytes held, and keeps everything else: write-once creates proved on a 412, resume, the
 manifest only after every part is confirmed, the receipt last, the deadline, and the failure that pages.
 """
@@ -48,7 +48,7 @@ class Pool(Flaky):
     """Flaky, made safe for threads, that records how many calls and bytes are in flight at once. `gate`, when set,
     holds every part PUT until that many are waiting together (a Barrier: it proves concurrency without timing)."""
 
-    def __init__(self, gate: int = 0) -> None:
+    def __init__(self, gate: int = 0, linger: float = 0.0) -> None:
         super().__init__()
         self.lock = threading.Lock()
         self.now = 0
@@ -57,6 +57,7 @@ class Pool(Flaky):
         self.high_bytes = 0
         self.manifest_saw: tuple[int, int] | None = None  # (part PUTs in flight, parts present) when the manifest went
         self.gate = threading.Barrier(gate, timeout=10) if gate else None
+        self.linger = linger  # seconds a part PUT stays in flight once through the gate, so others can pile up
 
     def put(self, bucket: str, key: str, body: bytes, *a: Any, **k: Any) -> Reply:
         with self.lock:
@@ -71,6 +72,8 @@ class Pool(Flaky):
             if self.gate is not None and not key.endswith(MANIFEST):
                 with contextlib.suppress(threading.BrokenBarrierError):  # a tail shorter than `gate`
                     self.gate.wait()
+            if self.linger and not key.endswith(MANIFEST):
+                time.sleep(self.linger)
             with self.lock:
                 return super().put(bucket, key, body, *a, **k)
         finally:
@@ -96,11 +99,13 @@ def test_parts_go_up_several_at_once_and_never_more_than_the_workers(tmp_path: P
 
 
 def test_the_bytes_in_flight_are_bounded_and_a_part_larger_than_the_bound_still_goes_alone(tmp_path: Path) -> None:
-    folder, store = session(tmp_path, parts=10), Pool()
-    sizes = [(folder / n).stat().st_size for n in files_of(folder)[:-1]]
-    bound = max(sizes) * 2
+    folder, store = session(tmp_path, parts=10), Pool(gate=2, linger=0.05)
+    sizes = sorted((folder / n).stat().st_size for n in files_of(folder)[:-1])
+    bound = sizes[-1] + sizes[-2]  # any two parts fit, no three do
+    assert sum(sizes[:3]) > bound
     out = go(folder, store, workers=8, inflight_bytes=bound)
-    assert out["verified"] and store.high_bytes <= bound
+    # eight workers, two parts' worth: the gate proves two at once, and while they linger no third starts
+    assert out["verified"] and store.high == 2 and store.high_bytes <= bound
     folder2, store2 = session(tmp_path / "b", parts=4), Pool()
     out2 = go(folder2, store2, workers=8, inflight_bytes=1)  # every part is over the bound: one at a time, all sent
     assert out2["verified"] and store2.high == 1
@@ -175,19 +180,65 @@ def test_a_failed_part_stops_new_parts_and_reports_the_lowest_unconfirmed_one(tm
     folder, store = session(tmp_path, parts=12), Pool()
     ks = keys(folder)
     store.script[("PUT", ks[2])] = [500] * TRIES
+    real_put = store.put
+
+    def put(bucket: str, key: str, *a: Any, **k: Any) -> Reply:
+        if key in ks[3:-1]:  # parts after the failing one answer only once its tries are spent
+            for _ in range(1000):
+                if store.calls.count(("PUT", ks[2])) >= TRIES:
+                    break
+                time.sleep(0.01)
+        return real_put(bucket, key, *a, **k)
+
+    store.put = put  # type: ignore[method-assign]
     out = go(folder, store, workers=3)
     assert not out["verified"] and out["code"] == "status_5xx" and out["index"] == 3
     sent = {k for m, k in store.calls if m == "PUT"}
-    assert ks[-1] not in sent and len(sent) < len(ks) - 1  # no manifest, and the parts after the window not started
+    # at most the two that took the free slots before part 3 failed; none after them, and no manifest
+    assert set(ks[:3]) <= sent <= set(ks[:5])
     assert not receipt_path(tmp_path, folder.name).exists()
 
 
-def test_a_real_failure_outranks_the_deadline_so_it_still_pages(tmp_path: Path) -> None:
+def test_a_real_failure_outranks_a_deadline_on_a_lower_part(tmp_path: Path) -> None:
+    folder, store = session(tmp_path, parts=6), Pool()
+    ks = keys(folder)
+    store.script[("PUT", ks[1])] = [503] * TRIES  # part 2's backoff would end past the deadline
+    store.script[("PUT", ks[3])] = [403]  # part 4, in flight with it, is refused
+    out = go(folder, store, workers=4, deadline=10.0, clock=lambda: 9.5)
+    assert not out["verified"] and out["code"] == "status_4xx" and out["index"] == 4
+    assert out["problems"][0].startswith("status 403") and "deadline" in out["problems"]
+
+
+def test_no_new_part_starts_while_one_waits_out_a_429(tmp_path: Path) -> None:
     folder, store = session(tmp_path, parts=8), Pool()
     ks = keys(folder)
-    store.script[("PUT", ks[3])] = [403]
-    out = go(folder, store, workers=4, deadline=10.0, clock=lambda: 100.0 if store.puts >= 3 else 0.0)
-    assert not out["verified"] and out["code"] == "status_4xx" and out["index"] == 4
+    r = Reply(429)
+    r.retry_after = 0.3  # type: ignore[attr-defined]
+    store.script[("PUT", ks[0])] = [r]
+    waits: list[tuple[float, float]] = []
+    waiting = threading.Event()  # part 1 is in its wait: the 429 has been seen
+
+    def sleep(s: float) -> None:
+        t0 = time.monotonic()
+        waiting.set()
+        time.sleep(s)
+        waits.append((t0, time.monotonic()))
+
+    starts: dict[str, float] = {}
+    real_put = store.put
+
+    def put(bucket: str, key: str, *a: Any, **k: Any) -> Reply:
+        starts.setdefault(key, time.monotonic())
+        if key in ks[1:4]:
+            assert waiting.wait(10)  # the rest of the first window answers only once the 429 is seen
+        return real_put(bucket, key, *a, **k)
+
+    store.put = put  # type: ignore[method-assign]
+    out = go(folder, store, workers=4, sleep=sleep, clock=time.monotonic)
+    assert out["verified"] and len(waits) == 1
+    end = waits[0][1]
+    later = [starts[k] for k in ks[4:]]  # the parts after the first window
+    assert all(t >= end - 0.05 for t in later)  # none started before part 1's wait was over
 
 
 def test_the_deadline_starts_no_new_part_and_lets_the_ones_in_flight_finish(tmp_path: Path) -> None:

@@ -41,7 +41,7 @@ BACKOFF_MAX_S: Final = 30.0
 RETRY_AFTER_MAX_S: Final = 60.0  # the bucket's Retry-After is honoured up to this
 # The job's pool (`QD_MD_ARCHIVE_WORKERS`, read by `__main__.archive_workers`): parts in flight at once, and the bytes
 # they may hold together. Each part costs the client under a millisecond; the rest is the round trip to the bucket
-# (about a second through the egress proxy), so throughput grows with the parts in flight. The job's memory_max is
+# (a few hundred milliseconds through the egress proxy), so throughput grows with the parts in flight. The job's memory_max is
 # 512M; a part over INFLIGHT_BYTES (up to MAX_PART_BYTES) still goes, alone.
 WORKERS: Final = 16
 MAX_WORKERS: Final = 32
@@ -145,9 +145,13 @@ class _Retry:
     rand: Callable[[], float]
     deadline: float | None
     retries: int = 0  # tries after the first, across every call (the pool's threads share it)
+    hold_until: float = float("-inf")  # after a 429, the pool starts no new part until this one's wait is over
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
+
+    def holding(self) -> bool:
+        return self.clock() < self.hold_until
 
     def call(self, fn: Callable[[], Reply], what: str) -> Reply:
         last = Failed("transport", f"no try on {what}")
@@ -178,6 +182,9 @@ class _Retry:
         pause = min(after, RETRY_AFTER_MAX_S) if after is not None and after >= 0 else backoff
         if self.deadline is not None and self.clock() + pause > self.deadline:
             raise _Deadline  # no try that would start past the deadline
+        if last.code == "status_429":
+            with self._lock:
+                self.hold_until = max(self.hold_until, self.clock() + pause)
         self.sleep(pause)
 
 
@@ -300,8 +307,8 @@ def upload(
     straight to the conditional PUT: a run of several workers can leave holes, and an object that is there after all
     answers 412 and is proved by HEAD. A different one is a mismatch: never overwritten. A failed result carries `code`
     (`status_429`, `status_5xx`, `status_4xx`, `transport`, `etag_mismatch`, `too_big`, `verify`, `deadline`; any
-    other failure outranks `deadline`, so it pages), `index` (1-based, of the lowest object that stopped it) and the
-    part counts. `sent_bytes`, `retries` and `seconds` say what the run moved; they are not in the receipt."""
+    other failure outranks `deadline`, so it pages), `index` (1-based: the lowest object that failed, or, with only the
+    deadline, the lowest one it left) and the part counts. While a part waits out a 429, no new part is started. `sent_bytes`, `retries` and `seconds` say what the run moved; they are not in the receipt."""
     names = files_of(folder)
     out: dict[str, Any] = {
         "session": folder.name,
@@ -349,14 +356,15 @@ def upload(
     def late() -> bool:
         return deadline is not None and clock() > deadline
 
+    workers = max(1, min(workers, MAX_WORKERS))  # the R2 client keeps that many connections alive
     parts = range(1, len(names))  # every part; the manifest (the last name) is sent after them
-    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="archive") as pool:
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="archive") as pool:
         flight: dict[Future[tuple[bool, dict[str, Any]]], tuple[int, int]] = {}
         held = 0
         nxt = iter(parts)
         i = next(nxt, None)
         while True:
-            while i is not None and not stops and len(flight) < max(1, workers):
+            while i is not None and not stops and len(flight) < workers and not (flight and retry.holding()):
                 if late():
                     stops[i] = _Stop("deadline", "deadline")
                     break
@@ -371,7 +379,8 @@ def upload(
                 i = next(nxt, None)
             if not flight:
                 break
-            finished, _ = wait(flight, return_when=FIRST_COMPLETED)
+            # a 429's wait: look again within a second, so new parts start once it is over
+            finished, _ = wait(flight, timeout=1.0 if retry.holding() else None, return_when=FIRST_COMPLETED)
             for f in sorted(finished, key=lambda f: flight[f][0]):
                 n, size = flight.pop(f)
                 held -= size
