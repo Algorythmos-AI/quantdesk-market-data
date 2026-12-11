@@ -417,9 +417,20 @@ def lines(monkeypatch: pytest.MonkeyPatch) -> Lines:
     return keep
 
 
+@pytest.mark.parametrize(
+    ("workers", "uploaded"),
+    [
+        ("1", (1, 0)),  # one at a time: what went before the failed part
+        (None, (2, 2)),  # the job's pool: every part of these small sessions was in flight before the failure came
+    ],
+)
 def test_each_failed_session_logs_one_archive_problem_line_with_its_cause_and_counts(
-    tmp_path: Path, lines: Lines
+    tmp_path: Path, lines: Lines, monkeypatch: pytest.MonkeyPatch, workers: str | None, uploaded: tuple[int, int]
 ) -> None:
+    if workers is None:
+        monkeypatch.delenv("QD_MD_ARCHIVE_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("QD_MD_ARCHIVE_WORKERS", workers)
     tape = tmp_path / "tape"
     a = session(tape, "2026-11-27", parts=3)
     session(tape, "2026-11-30", parts=3)
@@ -429,8 +440,8 @@ def test_each_failed_session_logs_one_archive_problem_line_with_its_cause_and_co
     assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", store) == 1
     got = [x for x in lines if x["event"] == "archive_problem"]
     assert [(x["session"], x["code"], x["index"], x["uploaded"], x["skipped"], x["total"]) for x in got] == [
-        ("2026-11-27", "status_5xx", 2, 1, 0, 4),
-        ("2026-11-30", "status_429", 1, 0, 0, 4),
+        ("2026-11-27", "status_5xx", 2, uploaded[0], 0, 4),
+        ("2026-11-30", "status_429", 1, uploaded[1], 0, 4),
     ]
     text = json.dumps(got)
     assert "tape/" not in text and "r2.cloudflarestorage" not in text and "sip-" not in text

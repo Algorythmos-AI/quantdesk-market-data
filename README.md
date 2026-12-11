@@ -58,6 +58,12 @@ The container (`python -m quantdesk_market_data <command>`):
 tape lock refuses pages (`md-archive-locked`, priority 4, the priority of a failed upload); the next run that goes
 ahead resolves it.
 
+The archive sends a session's parts 16 at a time (`QD_MD_ARCHIVE_WORKERS`, 1 to 32), holding at most 128 MiB of them
+at once, over the R2 client's kept-alive connections. Each part costs the client well under a millisecond; the rest
+is the round trip to the bucket, so the parts in flight set the rate. Every part stays a conditional create, a resumed
+session is still asked for by HEAD, and the manifest goes only once every part is confirmed, the receipt after it. The
+`archive` log line says what the run moved: `workers`, `uploaded` (parts sent now), `sent_bytes`, `retries`, `seconds`.
+
 ### Tape prune
 
 The recorder and the archive job never delete anything. `prune` is the only thing that removes tape from local disk.

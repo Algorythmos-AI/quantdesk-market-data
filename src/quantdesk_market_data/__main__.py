@@ -36,7 +36,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_core.sanitise import day as page_day
 
 from quantdesk_market_data import logs, pings
-from quantdesk_market_data.archive import bucket_of, sealed, upload_all
+from quantdesk_market_data.archive import MAX_WORKERS, WORKERS, bucket_of, sealed, upload_all
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
@@ -182,6 +182,16 @@ def archive_deadline_s(env: Mapping[str, str]) -> float:
     return min(ARCHIVE_DEADLINE_S, float(int(raw) - ARCHIVE_MARGIN_S))
 
 
+_WORKERS_RAW: Final = re.compile(r"[1-9][0-9]?")
+
+
+def archive_workers(env: Mapping[str, str]) -> int:
+    """The archive's parts in flight at once: `QD_MD_ARCHIVE_WORKERS` when it is plain digits from 1 to MAX_WORKERS,
+    otherwise WORKERS."""
+    raw = env.get("QD_MD_ARCHIVE_WORKERS", "")
+    return int(raw) if _WORKERS_RAW.fullmatch(raw) and int(raw) <= MAX_WORKERS else WORKERS
+
+
 def _archive_problem_lines(log: logging.Logger, results: list[dict[str, Any]]) -> None:
     """One `archive_problem` line per failed session: its date, the code, the index of the object that stopped it and
     the part counts. Never a key, a path, a host or the text of a remote's answer (a transport error: its class)."""
@@ -231,7 +241,8 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
         time.sleep(2 if pages is not None else 0)
         return 2
     recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
-    results = upload_all(settings.tape_root, s, bucket, deadline)  # type: ignore[arg-type]
+    workers = archive_workers(os.environ)
+    results = upload_all(settings.tape_root, s, bucket, deadline, workers=workers)  # type: ignore[arg-type]
     skipped = [r for r in results if r.get("skipped")]
     left = [r for r in results if r.get("attempted") is False]
     bad = [r for r in results if not r["verified"] and not r.get("skipped")]
@@ -243,6 +254,11 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
             "failed": len(bad) - len(left),
             "skipped": len(skipped),
             "not_attempted": len(left),
+            "workers": workers,  # what the run moved: parts sent now, their bytes, retries and seconds in upload
+            "uploaded": sum(r.get("parts_uploaded", 0) for r in results),
+            "sent_bytes": sum(r.get("sent_bytes", 0) for r in results),
+            "retries": sum(r.get("retries", 0) for r in results),
+            "seconds": round(sum(r.get("seconds", 0.0) for r in results), 1),
         },
     )
     if _archive_pages(bad, settings.tape_root):

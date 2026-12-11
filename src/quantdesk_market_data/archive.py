@@ -20,8 +20,10 @@ import hashlib
 import json
 import random
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -37,6 +39,14 @@ TRIES: Final = 4  # tries per call to the bucket for a 429, a 5xx or a transport
 BACKOFF_BASE_S: Final = 2.0  # before try n+1: min(max, base * 2**(n-1)), times a jitter in [0.5, 1)
 BACKOFF_MAX_S: Final = 30.0
 RETRY_AFTER_MAX_S: Final = 60.0  # the bucket's Retry-After is honoured up to this
+# The job's pool (`QD_MD_ARCHIVE_WORKERS`, read by `__main__.archive_workers`): parts in flight at once, and the bytes
+# they may hold together. Each part costs the client under a millisecond; the rest is the round trip to the bucket
+# (about a second through the egress proxy), so throughput grows with the parts in flight. The job's memory_max is
+# 512M; a part over INFLIGHT_BYTES (up to MAX_PART_BYTES) still goes, alone.
+WORKERS: Final = 16
+MAX_WORKERS: Final = 32
+INFLIGHT_BYTES: Final = 128 * 1024 * 1024
+_RUN_ONLY: Final = frozenset({"sent_bytes", "retries", "seconds"})  # what this run moved: never in a receipt
 _MD5: Final = re.compile(r"[0-9a-f]{32}")
 _TRANSPORT: Final = (httpx.TransportError, OSError)
 
@@ -134,12 +144,18 @@ class _Retry:
     clock: Callable[[], float]
     rand: Callable[[], float]
     deadline: float | None
+    retries: int = 0  # tries after the first, across every call (the pool's threads share it)
+
+    def __post_init__(self) -> None:
+        self._lock = threading.Lock()
 
     def call(self, fn: Callable[[], Reply], what: str) -> Reply:
         last = Failed("transport", f"no try on {what}")
         for attempt in range(TRIES):
             if attempt:
                 self._wait(attempt, last)
+                with self._lock:
+                    self.retries += 1
             try:
                 r = fn()
             except _TRANSPORT as e:
@@ -248,6 +264,19 @@ def files_of(folder: Path) -> list[str]:
     return [*sorted(p.name for p in folder.glob("*.jsonl.gz")), MANIFEST]
 
 
+class _TooBig(Exception):
+    pass
+
+
+@dataclass
+class _Stop:
+    """Why an object was not confirmed: the code and line `upload` reports, and the class of a transport error."""
+
+    code: str
+    detail: str
+    exc: str = ""
+
+
 def upload(
     folder: Path,
     store: Store,
@@ -257,13 +286,22 @@ def upload(
     sleep: Callable[[float], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     rand: Callable[[], float] = random.random,
+    workers: int = 1,
+    inflight_bytes: int = INFLIGHT_BYTES,
 ) -> dict[str, Any]:
     """Upload one sealed session; write a receipt only when every object is in place, the manifest last.
 
+    The parts go up `workers` at a time (the job runs `WORKERS`), holding at most `inflight_bytes` together (one larger
+    part goes alone). The manifest is sent only once every part is confirmed and none is in flight. No part is started
+    after the deadline or after a failure; the ones in flight finish (each within its own retries and the deadline).
+
     Resumable: while the bucket holds the session's first objects (an earlier run stopped part way), each object is
-    asked for by HEAD and an equal one is not sent again. A different one is a mismatch: never overwritten. A failed
-    result carries `code` (`status_429`, `status_5xx`, `status_4xx`, `transport`, `etag_mismatch`, `too_big`,
-    `verify`, `deadline`), `index` (1-based, of the object that stopped it) and the part counts."""
+    asked for by HEAD and an equal one is not sent again. Once one object is found missing and sent, the rest go
+    straight to the conditional PUT: a run of several workers can leave holes, and an object that is there after all
+    answers 412 and is proved by HEAD. A different one is a mismatch: never overwritten. A failed result carries `code`
+    (`status_429`, `status_5xx`, `status_4xx`, `transport`, `etag_mismatch`, `too_big`, `verify`, `deadline`; any
+    other failure outranks `deadline`, so it pages), `index` (1-based, of the lowest object that stopped it) and the
+    part counts. `sent_bytes`, `retries` and `seconds` say what the run moved; they are not in the receipt."""
     names = files_of(folder)
     out: dict[str, Any] = {
         "session": folder.name,
@@ -272,44 +310,92 @@ def upload(
         "parts_uploaded": 0,
         "parts_present": 0,
         "parts_total": len(names),
+        "sent_bytes": 0,
+        "retries": 0,
+        "seconds": 0.0,
     }
     if deadline is not None and clock() > deadline:  # before the session is hashed (every part is read)
         return {**out, "verified": False, "problems": ["deadline"], "code": "deadline", "index": 0}
     problems = verify(folder)
     if problems:
         return {**out, "verified": False, "problems": problems, "code": "verify", "index": 0}
+    began = time.monotonic()
     retry = _Retry(sleep or time.sleep, clock, rand, deadline)
-    ask_first = True  # until the first object the bucket lacks: objects go up in order, so the rest are not there
-    for i, name in enumerate(names, 1):
-        if deadline is not None and clock() > deadline:
-            out.update(code="deadline", index=i)
-            out["problems"].append("deadline")
-            break
-        path = folder / name
+    sent_one = threading.Event()  # set once the bucket lacked an object: HEAD first only until then
+    done: dict[int, tuple[bool, dict[str, Any]]] = {}
+    stops: dict[int, _Stop] = {}
+
+    def one(i: int) -> tuple[bool, dict[str, Any]]:
+        path = folder / names[i - 1]
         if path.stat().st_size > MAX_PART_BYTES:
-            out.update(code="too_big", index=i)
-            out["problems"].append(f"{name} too large")
-            break
+            raise _TooBig
         body = path.read_bytes()
-        key = key_of(folder.name, name)
-        try:
-            sent = _confirm(store, bucket, key, body, retry, ask_first)
-        except _Deadline:
-            out.update(code="deadline", index=i)
-            out["problems"].append("deadline")
-            break
-        except Failed as e:
-            out.update(code=e.code, index=i)
-            if e.exc:
-                out["exc"] = e.exc
-            out["problems"].append(e.detail)
-            break
+        key = key_of(folder.name, names[i - 1])
+        sent = _confirm(store, bucket, key, body, retry, not sent_one.is_set())
         if sent:
-            out["parts_uploaded"] += 1
-            ask_first = False
+            sent_one.set()
+        return sent, {"key": key, "sha256": _sha(body), "bytes": len(body)}
+
+    def settle(i: int, run: Callable[[], tuple[bool, dict[str, Any]]]) -> None:
+        try:
+            done[i] = run()
+        except _Deadline:
+            stops[i] = _Stop("deadline", "deadline")
+        except _TooBig:
+            stops[i] = _Stop("too_big", f"{names[i - 1]} too large")
+        except Failed as e:
+            stops[i] = _Stop(e.code, e.detail, e.exc)
+
+    def late() -> bool:
+        return deadline is not None and clock() > deadline
+
+    parts = range(1, len(names))  # every part; the manifest (the last name) is sent after them
+    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="archive") as pool:
+        flight: dict[Future[tuple[bool, dict[str, Any]]], tuple[int, int]] = {}
+        held = 0
+        nxt = iter(parts)
+        i = next(nxt, None)
+        while True:
+            while i is not None and not stops and len(flight) < max(1, workers):
+                if late():
+                    stops[i] = _Stop("deadline", "deadline")
+                    break
+                size = (folder / names[i - 1]).stat().st_size
+                if size > MAX_PART_BYTES:
+                    stops[i] = _Stop("too_big", f"{names[i - 1]} too large")
+                    break
+                if flight and held + size > inflight_bytes:
+                    break  # wait for room; a part over the bound goes once nothing else is in flight
+                flight[pool.submit(one, i)] = (i, size)
+                held += size
+                i = next(nxt, None)
+            if not flight:
+                break
+            finished, _ = wait(flight, return_when=FIRST_COMPLETED)
+            for f in sorted(finished, key=lambda f: flight[f][0]):
+                n, size = flight.pop(f)
+                held -= size
+                settle(n, f.result)  # anything else (an OSError, a kill) is raised here, as before the pool
+    m = len(names)
+    if not stops and len(done) == m - 1:
+        if late():
+            stops[m] = _Stop("deadline", "deadline")
         else:
-            out["parts_present"] += 1
-        out["objects"].append({"key": key, "sha256": _sha(body), "bytes": len(body)})
+            settle(m, lambda: one(m))
+    for n in sorted(done):
+        sent, obj = done[n]
+        out["parts_uploaded" if sent else "parts_present"] += 1
+        out["sent_bytes"] += obj["bytes"] if sent else 0
+        out["objects"].append(obj)
+    if stops:
+        real = [n for n in sorted(stops) if stops[n].code != "deadline"]
+        first = real[0] if real else min(stops)
+        out.update(code=stops[first].code, index=first)
+        if stops[first].exc:
+            out["exc"] = stops[first].exc
+        out["problems"] = [stops[first].detail, *(stops[n].detail for n in sorted(stops) if n != first)]
+    out["retries"] = retry.retries
+    out["seconds"] = round(time.monotonic() - began, 3)
     out["verified"] = not out["problems"] and len(out["objects"]) == len(names)
     if out["verified"]:
         out.update(
@@ -317,7 +403,7 @@ def upload(
             bucket=bucket,
             uploaded_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         )
-        receipt = {k: v for k, v in out.items() if not k.startswith("parts_")}
+        receipt = {k: v for k, v in out.items() if not k.startswith("parts_") and k not in _RUN_ONLY}
         rp = receipt_path(folder.parent, folder.name)
         rp.parent.mkdir(exist_ok=True)
         atomic_write(rp, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -333,10 +419,12 @@ def upload_all(
     sleep: Callable[[float], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     rand: Callable[[], float] = random.random,
+    workers: int = 1,
+    inflight_bytes: int = INFLIGHT_BYTES,
 ) -> list[dict[str, Any]]:
     """Every sealed session without a receipt for this bucket, oldest first, so a backlog drains in order. One bad
     session never stops the others, and a session whose folder vanished after it was listed is reported `skipped`,
-    not failed. Once the deadline has passed, each session left is reported `attempted: False`, code `deadline`, and
+    not failed. The sessions go one at a time; within one, `upload` sends `workers` parts at once. Once the deadline has passed, each session left is reported `attempted: False`, code `deadline`, and
     is neither hashed nor sent: the next run resumes it."""
     out: list[dict[str, Any]] = []
     for f in sealed(root):  # sorted by name, and the names are ISO dates: the oldest first
@@ -354,7 +442,19 @@ def upload_all(
             )
             continue
         try:
-            out.append(upload(f, store, bucket, deadline, sleep=sleep, clock=clock, rand=rand))
+            out.append(
+                upload(
+                    f,
+                    store,
+                    bucket,
+                    deadline,
+                    sleep=sleep,
+                    clock=clock,
+                    rand=rand,
+                    workers=workers,
+                    inflight_bytes=inflight_bytes,
+                )
+            )
         except Exception as e:  # noqa: BLE001 — a network or disk error on one session: the next run retries
             out.append(
                 {
