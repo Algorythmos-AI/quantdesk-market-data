@@ -20,6 +20,7 @@ from quantdesk_core.config import SECRETS_DIR, FileSecrets
 REGION, SERVICE = "auto", "s3"
 EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 _ACCOUNT: Final = re.compile(r"[a-f0-9]{32}")
+KEEPALIVE: Final = 32  # connections kept alive (httpx keeps 20 by default): one for each of the archive's workers
 
 
 class R2Secrets(FileSecrets):
@@ -87,7 +88,11 @@ class R2:
             raise ValueError("an R2 account id is 32 hex characters")
         self.account = account_id
         self._access, self._secret = access_key, secret_key
-        self._client = client or httpx.Client(timeout=120.0, follow_redirects=False)
+        self._client = client or httpx.Client(
+            timeout=120.0,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=KEEPALIVE, max_keepalive_connections=KEEPALIVE),
+        )
 
     @classmethod
     def from_secrets(cls, secrets_dir: Path = SECRETS_DIR) -> R2:
