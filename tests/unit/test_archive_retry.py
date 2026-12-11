@@ -172,7 +172,9 @@ def test_the_backoff_grows_has_jitter_and_honours_a_capped_retry_after(tmp_path:
     k3 = keys(folder3)[0]
     store3.script[("PUT", k3)] = [_with_retry_after(429, 7.0), _with_retry_after(429, 10_000.0)]
     assert go(folder3, store3, sleep=sleeps3)["verified"]
-    assert sleeps3.seen == [7.0, RETRY_AFTER_MAX_S]
+    assert sleeps3.seen == pytest.approx(
+        [7.0 * 1.125, RETRY_AFTER_MAX_S * 1.125], abs=0.05
+    )  # never before it: jitter on top (rand 0.5)
 
 
 def _with_retry_after(status: int, s: float) -> Reply:
@@ -417,9 +419,26 @@ def lines(monkeypatch: pytest.MonkeyPatch) -> Lines:
     return keep
 
 
+@pytest.mark.parametrize(
+    ("workers", "uploaded"),
+    [
+        ("1", ((1,), (0,))),  # one at a time: what went before the failed part
+        # the job's pool: the first session's three parts were all in flight before the 503s ran out. In the second,
+        # a 429 on part 1 stops new parts until its wait is over, so parts 2 and 3 went only if they had started first.
+        (None, ((2,), (0, 1, 2))),
+    ],
+)
 def test_each_failed_session_logs_one_archive_problem_line_with_its_cause_and_counts(
-    tmp_path: Path, lines: Lines
+    tmp_path: Path,
+    lines: Lines,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: str | None,
+    uploaded: tuple[tuple[int, ...], tuple[int, ...]],
 ) -> None:
+    if workers is None:
+        monkeypatch.delenv("QD_MD_ARCHIVE_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("QD_MD_ARCHIVE_WORKERS", workers)
     tape = tmp_path / "tape"
     a = session(tape, "2026-11-27", parts=3)
     session(tape, "2026-11-30", parts=3)
@@ -428,10 +447,11 @@ def test_each_failed_session_logs_one_archive_problem_line_with_its_cause_and_co
     store.script[("PUT", key_of("2026-11-30", files_of(tape / "2026-11-30")[0]))] = [429] * TRIES
     assert _archive(Settings(data_dir=tmp_path, tape_bucket=BUCKET), tmp_path / "no-secrets", store) == 1
     got = [x for x in lines if x["event"] == "archive_problem"]
-    assert [(x["session"], x["code"], x["index"], x["uploaded"], x["skipped"], x["total"]) for x in got] == [
-        ("2026-11-27", "status_5xx", 2, 1, 0, 4),
-        ("2026-11-30", "status_429", 1, 0, 0, 4),
+    assert [(x["session"], x["code"], x["index"], x["skipped"], x["total"]) for x in got] == [
+        ("2026-11-27", "status_5xx", 2, 0, 4),
+        ("2026-11-30", "status_429", 1, 0, 4),
     ]
+    assert got[0]["uploaded"] in uploaded[0] and got[1]["uploaded"] in uploaded[1]
     text = json.dumps(got)
     assert "tape/" not in text and "r2.cloudflarestorage" not in text and "sip-" not in text
     total = next(x for x in lines if x["event"] == "archive")
