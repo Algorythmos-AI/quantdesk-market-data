@@ -20,11 +20,12 @@ import datetime as dt
 import json
 import logging
 import re
+import signal
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -46,7 +47,7 @@ from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
-from quantdesk_market_data.tape import TapeRecorder, atomic_write
+from quantdesk_market_data.tape import STOP_BUDGET_S, TapeRecorder, atomic_write
 from quantdesk_market_data.tapelock import tape_lock
 
 
@@ -55,6 +56,40 @@ def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
         return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
     except FailClosedError:
         return None  # no Telegram bot token or chat id: the service still runs, and says so in its health and logs
+
+
+SHUTDOWN_HTTP_S: Final = 3  # open HTTP requests get this long after SIGTERM: the tape needs the rest of the grace
+
+
+async def serve_then_stop(config: Any, stop: Callable[[float], Awaitable[None]]) -> int:
+    """Serve HTTP until SIGTERM (or SIGINT), then `await stop(stop_by)`, `stop_by` being the first signal's monotonic
+    time plus `STOP_BUDGET_S`, and return 0.
+
+    uvicorn's `Server` raises the captured signal again once `serve()` returns, with the default handlers back: the
+    process would die there, before any shutdown code ran, and every row the tape still buffered would be lost
+    uncounted. So the signal is recorded, not raised again, and further SIGTERMs are ignored while `stop` runs (the
+    container's SIGKILL after its grace still ends it)."""
+    import uvicorn
+
+    signalled: list[float] = []
+
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            if not signalled:
+                signalled.append(time.monotonic())  # the stop grace runs from the first signal
+            super().handle_exit(sig, frame)
+            self._captured_signals.clear()  # never raised again after serve(): the shutdown below must run
+
+    server = _Server(config)
+    try:
+        await server.serve()
+    finally:
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second SIGTERM must not cut the stop short
+        try:
+            await stop((signalled[0] if signalled else time.monotonic()) + STOP_BUDGET_S)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    return 0
 
 
 async def _serve(settings: Settings, secrets_dir: Path) -> int:
@@ -69,12 +104,15 @@ async def _serve(settings: Settings, secrets_dir: Path) -> int:
         log.warning("no pager: pages cannot be sent")
     svc = build(settings, secrets_dir, pages)
     await svc.start()
-    server = uvicorn.Server(uvicorn.Config(make_app(svc), host=settings.host, port=settings.port, log_config=None))
-    try:
-        await server.serve()
-    finally:
-        await svc.stop()
-    return 0
+    config = uvicorn.Config(
+        make_app(svc),
+        host=settings.host,
+        port=settings.port,
+        log_config=None,
+        timeout_graceful_shutdown=SHUTDOWN_HTTP_S,
+    )
+    # everything, the tape's last parts included, is done STOP_BUDGET_S after the signal (the grace is 30 s)
+    return await serve_then_stop(config, lambda by: svc.stop(stop_by=by))
 
 
 async def _probe(settings: Settings, secrets_dir: Path) -> int:

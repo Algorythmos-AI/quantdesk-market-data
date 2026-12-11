@@ -24,7 +24,14 @@ from quantdesk_market_data.streams import plain_doc
 
 
 class TapeSink(Protocol):
-    def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None: ...
+    def record(
+        self,
+        stream: str,
+        events: list[dict[str, Any]],
+        recv: dt.datetime,
+        size: int = 0,
+        frame: str | bytes | None = None,
+    ) -> None: ...
 
     def gap(self, stream: str, event: str, at: dt.datetime) -> None: ...
 
@@ -116,10 +123,17 @@ class MarketState:
         if self._on_lost is not None:
             self._on_lost()
 
-    def on_events(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
+    def on_events(
+        self,
+        stream: str,
+        events: list[dict[str, Any]],
+        recv: dt.datetime,
+        size: int = 0,
+        frame: str | bytes | None = None,
+    ) -> None:
         if self._sink:
             try:
-                self._sink.record(stream, events, recv, size=size)
+                self._sink.record(stream, events, recv, size=size, frame=frame)
             except Exception:  # noqa: BLE001 — a tape that cannot take an event must never stop the stream
                 self.tape_errors += 1
         if stream != "sip":

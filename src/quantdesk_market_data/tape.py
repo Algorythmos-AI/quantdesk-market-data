@@ -22,9 +22,19 @@ full buffer wakes one dedicated writer thread, which flushes everything buffered
 because every flush takes the whole buffer under the lock and the flushes themselves are serialised by `_io_lock`. The
 part number is cached per session and stream after one directory listing, re-listed only if the cached name exists.
 
-The caller's thread (the event loop, for the service) does no encoding: `record` keeps a reference to the decoded
-events with their receive time, and the flush turns them into lines, the same bytes as before (`encode_lines`; an option
-event's msgpack timestamp or raw bytes, left raw by the loop's decode, become here the string the loop used to make). The
+The caller's thread (the event loop, for the service) does no encoding. With the writer running, `record` keeps the
+frame as it came off the wire (`_on_frame` passes it when its events, without control messages, are exactly the ones
+recorded), and the writer thread sends each part's frames to an encoder process (`tape_worker`), which decodes them
+again with the stream's own codec, encodes and compresses them on an interpreter lock of its own, and sends back the
+gzip part: the same bytes as before. There are `encoders` processes (`QD_MD_TAPE_ENCODERS`, default `ENCODERS`): a
+flush's parts go to them in windows of that many, encoded at once (the first on the writer thread, the others on a
+small pool whose threads wait without the lock), and are held in the window's order, so the parts of a session and
+stream are written in the order their rows came. Once every part of the flush is held, they are written as before. A
+part a process cannot make (it died, hung past its time or failed) is encoded on the thread that waited for it, so no
+row is lost to it; it is counted (`encoder_failures`, and the session in `encoder_failed_sessions`) and logged, and the
+process is started again no sooner than a minute later. `/health` shows the tape's encoders degraded meanwhile. Without the writer (the archive job) or without a frame (a gap row), `record` keeps a reference to the decoded
+events and the flush turns them into lines (`encode_lines`; an option event's msgpack timestamp or raw bytes, left raw
+by the loop's decode, become here the string the loop used to make). The
 session key is cached until the session's 17:00 boundary, and whether a session is sealed is asked of the disk at most
 once a second per session (this recorder's own `seal` marks it at once). Before every part the writer takes the
 session's flock (`<root>/locks/<session>.lock`, outside the session folder), asks for the manifest and writes the part
@@ -35,16 +45,18 @@ A session the prune has taken (its `receipts/<session>.pruned.json` exists) is c
 never made again, and rows for it are counted late.
 
 Backpressure is bounded and explicit. With `MAX_PENDING_PARTS` parts' worth of rows waiting the writer is behind:
-the caller still only wakes it, and `behind` counts it. Memory is bounded in bytes, by one total: each buffered frame
-is charged `WIRE_FACTOR` times its length on the wire, at least `ROW_BYTES` a row (decoded memory measured about 7
-times the wire size: about 990 B a SIP event, 460-600 B an OPRA one; a large event costs less per byte, so it is
-never under-counted), rows the writer is encoding at `INFLIGHT_FACTOR` times their charge, and the compressed parts
-held. Once the total reaches `MAX_BUFFER_BYTES` (checked before each frame, so at most one frame past it) and the
+the caller still only wakes it, and `behind` counts it. Memory is bounded in bytes, by one total: a buffered raw frame
+is charged its own length plus `FRAME_OVERHEAD`; buffered decoded events are charged `WIRE_FACTOR` times their frame's
+length on the wire, at least `ROW_BYTES` a row (decoded memory measured about 7 times the wire size: about 990 B a SIP
+event, 460-600 B an OPRA one; a large event costs less per byte, so it is never under-counted); rows the writer is
+encoding at `INFLIGHT_FACTOR` times their charge; and the compressed parts held. Each of the `ENCODERS` processes holds
+one part at a time, outside this total. Once the total reaches `MAX_BUFFER_BYTES` (checked before each frame, so at most one frame past it) and the
 writer has not caught up, the caller never flushes (no encoding, gzip, fsync or lock wait on the loop): it wakes the
 writer, and the frame's rows are dropped and counted (`backlog`). Only a recorder with no writer (the archive job)
 flushes on the caller.
 Measured (tracemalloc, writes failing, a stalled writer, the bound reached): 253 MiB peak for SIP rows of a 1 GiB
-container.
+container. `close()` encodes for at most `CLOSE_ENCODE_S` (inside the container's 30 s stop grace); rows it has no time
+for are counted (`stop`).
 
 A failed part write (EIO, EROFS, a full disk) pages, keeps `last_error`, and is retried after 5 s, doubling to 5
 minutes. Meanwhile rows are still compressed once, by the writer, and held as finished parts (never compressed again,
@@ -74,6 +86,7 @@ buffered when the process is killed (at most one in-flight batch).
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import contextlib
 import datetime as dt
 import fcntl
@@ -85,14 +98,14 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
 from quantdesk_core.clock import ET, et, require_aware
 
 from quantdesk_market_data.pages import Pages, page, recovered
-from quantdesk_market_data.streams import tape_default
+from quantdesk_market_data.tape_worker import FRAME_KINDS, EncoderProcess, Frame, WorkerError, encode_part, stop_all
 from quantdesk_market_data.window import fixed_window
 
 log = logging.getLogger("qd")
@@ -110,6 +123,15 @@ INFLIGHT_ROW_BYTES: Final = 2048  # a row being encoded: its event plus its line
 WIRE_FACTOR: Final = 8  # decoded memory per byte of a frame on the wire (measured about 7 for SIP and OPRA events)
 INFLIGHT_FACTOR: Final = 2  # a row being encoded costs its charge twice: its event, and its share of the part text
 MAX_BUFFER_BYTES: Final = 256 * 1024**2  # buffered + in flight + held: beyond it the caller flushes, as before
+FRAME_OVERHEAD: Final = 256  # what a buffered raw frame costs beyond its bytes (its tuple, object and list slot)
+ENCODERS: Final = (
+    2  # default encoder processes (`QD_MD_TAPE_ENCODERS`, 1-4): parts of a flush encoded this many at a time
+)
+MAX_ENCODERS: Final = 4
+CLOSE_ENCODE_S: Final = 20.0  # `close()` encodes for at most this long (the stop grace is 30 s); the rest is `stop`
+STOP_BUDGET_S: Final = 27.0  # from SIGTERM, `close()` is done by then: the container's stop grace is 30 s
+CLOSE_WRITE_S: Final = 5.0  # of that budget, the end is kept for writing the parts encoded (`_write_by`)
+CLOSE_REAP_S: Final = 1.0  # and the very end for stopping the encoder process
 WRITE_RETRY_S: Final = 5.0  # after a failed part write, the next try; doubling per failure in a row
 WRITE_RETRY_MAX_S: Final = 300.0
 MAX_HELD_BYTES: Final = MAX_BUFFER_BYTES // 2  # compressed parts held while writes fail; beyond, new rows are dropped
@@ -120,9 +142,10 @@ HELD_MARK_SUFFIX: Final = ".held"  # `<stream>.held` in a session folder: anothe
 HELD_MARK_TTL_S: Final = 900.0  # a `.held` file older than this is from a process that is gone
 DROPPED_DIR: Final = "dropped"  # `<root>/dropped/<session>.json`: rows of the session that were dropped, by cause
 SEALED_RECHECK_S: Final = 1.0  # how long "not sealed" is believed before the disk is asked again
-# what json.dumps(..., these options) calls, with `default` giving a value the option stream's decode leaves raw (a
-# msgpack timestamp, raw bytes) the plain value it had when the loop converted it, and `str()` for anything else
-_ENCODE = json.JSONEncoder(separators=(",", ":"), default=tape_default()).encode
+
+
+# (receive time in ns, the frame as received or the events received together, memory charge, rows)
+_Item = tuple[int, tuple[Any, ...] | Frame, int, int]
 
 
 def session_key(ts: dt.datetime) -> str:
@@ -133,14 +156,6 @@ def session_key(ts: dt.datetime) -> str:
 def session_end(session: str) -> dt.datetime:
     """When a session closes: 17:00 New York on its date (UTC)."""
     return et(dt.date.fromisoformat(session), SESSION_ROLL_HHMM).astimezone(dt.UTC)
-
-
-def encode_lines(stream: str, recv_ns: int, events: Iterable[Any]) -> list[str]:
-    """The tape lines for events received together: for each, exactly
-    `json.dumps({"recv_ns": recv_ns, "stream": stream, "ev": event}, separators=(",", ":"), default=str)`, with the
-    shared head encoded once."""
-    head = '{"recv_ns":' + _ENCODE(recv_ns) + ',"stream":' + _ENCODE(stream) + ',"ev":'
-    return [head + _ENCODE(e) + "}" for e in events]
 
 
 def dropped_path(root: Path, session: str) -> Path:
@@ -232,6 +247,7 @@ class TapeRecorder:
         max_buffer_bytes: int = MAX_BUFFER_BYTES,
         monotonic: Callable[[], float] = time.monotonic,
         max_held_bytes: int | None = None,
+        encoders: int = ENCODERS,
     ) -> None:
         self.root = root
         self._degraded = calendar_degraded
@@ -244,8 +260,9 @@ class TapeRecorder:
         self._free = free_bytes or (lambda p: shutil.disk_usage(p).free)
         self._lock = threading.Lock()  # the buffers
         self._io_lock = threading.Lock()  # one flush at a time, so two never pick the same part number
-        # per (session, stream): (receive time in ns, the events received together), encoded only when flushed
-        self._buf: dict[tuple[str, str], list[tuple[int, tuple[Any, ...], int]]] = {}  # (recv ns, events, charge)
+        # per (session, stream): (receive time in ns, the frame as received or the events, charge, rows), encoded only
+        # when flushed
+        self._buf: dict[tuple[str, str], list[_Item]] = {}
         self._rows: dict[tuple[str, str], int] = {}  # rows buffered per (session, stream)
         self._pending = 0  # rows buffered in all
         self._inflight = 0  # rows the flush has taken and not yet compressed
@@ -261,6 +278,8 @@ class TapeRecorder:
         self._held_rows = 0
         self._max_held_bytes = max_buffer_bytes // 2 if max_held_bytes is None else max_held_bytes
         self._marked: set[tuple[str, str]] = set()  # (session, stream) with a `.held` file written by this recorder
+        # (session, stream) -> (rows, mtime) of a `.held` file an earlier process left: its rows are added, never lost
+        self._inherited: dict[tuple[str, str], tuple[int, float]] = {}
         self._dropped: dict[str, dict[str, int]] = {}  # session -> {"late", "write", "stop"} rows not yet on disk
         self._dropped_dirty: set[str] = set()  # sessions whose dropped file is behind
         self._dropped_seen: dict[str, int] = {}  # session -> rows in its dropped file, as read or written (never lower)
@@ -269,6 +288,13 @@ class TapeRecorder:
         self._write_failures = 0
         self._retry_at = 0.0  # monotonic time before which no write is tried again
         self._writer: threading.Thread | None = None
+        if not 1 <= encoders <= MAX_ENCODERS:
+            raise ValueError(f"encoders must be 1 to {MAX_ENCODERS}")
+        self._n_encoders = encoders
+        self._encoders: list[EncoderProcess] = []  # the encoder processes, once the writer runs (`tape_worker`)
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None  # waits on encoders 2..n (the writer, on 1)
+        self._close_by: float | None = None  # set by `close()`: no part is encoded after it (its rows count `stop`)
+        self._write_by: float | None = None  # set by `close()`: no part is written after it (counted `stop`)
         self._writer_stop = threading.Event()
         self._wake = threading.Event()  # a full buffer is waiting for the writer
         self._idle = threading.Event()  # the writer has written everything it was woken for
@@ -284,6 +310,8 @@ class TapeRecorder:
         self.behind = 0  # full buffers that found the writer past its high-water mark (the caller only woke it)
         self.writer_flushes = 0
         self.writer_errors = 0  # flushes on the writer thread that raised something other than an OSError
+        self.encoder_failures = 0  # parts an encoder process failed (each then encoded on the thread that waited)
+        self.encoder_failed_sessions: set[str] = set()  # sessions with such a part: `/health` degrades for them
         self.last_error: str | None = None
 
     # ---- the writer thread ----
@@ -293,6 +321,10 @@ class TapeRecorder:
             return
         self._writer_stop.clear()
         self._idle.clear()
+        if not self._encoders:  # each started on the first part it gets that holds a frame
+            self._encoders = [EncoderProcess() for _ in range(self._n_encoders)]
+        if self._pool is None and self._n_encoders > 1:
+            self._pool = concurrent.futures.ThreadPoolExecutor(self._n_encoders - 1, thread_name_prefix="tape-encode")
         self._writer = threading.Thread(target=self._writer_loop, name="tape-writer", daemon=True)
         self._writer.start()
 
@@ -337,6 +369,11 @@ class TapeRecorder:
     def _accounted(self) -> int:
         """The memory the tape holds, in bytes, as counted against MAX_BUFFER_BYTES. Call with `_lock` held."""
         return self._pending_bytes + self._inflight_bytes * INFLIGHT_FACTOR + self._held_bytes
+
+    def encoders_down(self) -> int:
+        """Encoder processes of a running writer that are dead or waiting out a failure (`RETRY_AFTER_S`): their parts
+        are encoded on a thread of this process meanwhile, at a fraction of the capacity. Read-only (`down`)."""
+        return sum(1 for e in list(self._encoders) if e.down)
 
     def buffer_bytes(self) -> int:
         with self._lock:
@@ -413,9 +450,23 @@ class TapeRecorder:
             self._open_sessions = found
 
     # ---- the sink the stream state calls ----
-    def record(self, stream: str, events: list[dict[str, Any]], recv: dt.datetime, size: int = 0) -> None:
-        """Keep the events (as references; nothing is encoded here) for the next flush. `size` is the frame's length
-        on the wire: the rows are charged WIRE_FACTOR times it against the memory bound (at least ROW_BYTES a row)."""
+    def record(
+        self,
+        stream: str,
+        events: list[dict[str, Any]],
+        recv: dt.datetime,
+        size: int = 0,
+        frame: str | bytes | None = None,
+    ) -> None:
+        """Keep the frame for the next flush, as it came off the wire, or else the events (as references; nothing is
+        encoded here). `frame`, when given, is the wire frame whose events, without control messages, are exactly
+        `events` (`_on_frame` passes it only then): with the writer running it is kept instead of the events, charged
+        its own length plus FRAME_OVERHEAD, and decoded again only by the encoder process. Otherwise the rows are
+        charged WIRE_FACTOR times `size`, the frame's length on the wire (at least ROW_BYTES a row)."""
+        kind = FRAME_KINDS.get(stream)
+        if frame is not None and kind is not None and self._writer is not None and events:
+            self._add(stream, recv, Frame(kind, frame), rows=len(events), charge=len(frame) + FRAME_OVERHEAD)
+            return
         self._add(stream, recv, tuple(events), size)
 
     def gap(self, stream: str, event: str, at: dt.datetime) -> None:
@@ -448,18 +499,28 @@ class TapeRecorder:
         """Sealed (its manifest is there) or taken by the prune (its record is there): rows for it are late."""
         return (self.root / session / MANIFEST).exists() or prune_record_path(self.root, session).exists()
 
-    def _add(self, stream: str, at: dt.datetime, events: tuple[Any, ...], size: int = 0) -> None:
-        if not events:
+    def _add(
+        self,
+        stream: str,
+        at: dt.datetime,
+        events: tuple[Any, ...] | Frame,
+        size: int = 0,
+        rows: int | None = None,
+        charge: int | None = None,
+    ) -> None:
+        n = rows if rows is not None else 0 if isinstance(events, Frame) else len(events)  # a frame's: the loop's count
+        if not n:
             return
         key = self._session(at)
         if self.stopped_for_disk:  # the disk-low latch: nothing more is recorded, and every row is counted
-            self._drop(key, "disk", len(events))
+            self._drop(key, "disk", n)
             return
         if self._is_sealed(key):
-            self._drop(key, "late", len(events))
+            self._drop(key, "late", n)
             return
         failing = self._retry_at > 0.0 and self.write_backoff
-        item = (int(at.timestamp() * 1_000_000_000), events, max(len(events) * ROW_BYTES, WIRE_FACTOR * size))
+        cost = max(n * ROW_BYTES, WIRE_FACTOR * size) if charge is None else charge
+        item: _Item = (int(at.timestamp() * 1_000_000_000), events, cost, n)
         k = (key, stream)
         with self._lock:
             over = self._accounted() >= self._max_buffer_bytes
@@ -477,7 +538,7 @@ class TapeRecorder:
             self.flush()
             return
         if failing:  # writes are failing and the tape is at its memory bound: counted, dropped
-            self._drop(key, "write", len(events))
+            self._drop(key, "write", n)
             return
         if self._writer is None:  # no writer (the archive job, a test): the caller flushes, as before
             with self._lock:
@@ -488,13 +549,13 @@ class TapeRecorder:
         # lock. The writer is woken, the frame's rows are counted and dropped (`backlog`), and the loop goes on.
         self._idle.clear()
         self._wake.set()
-        self._drop(key, "backlog", len(events))
+        self._drop(key, "backlog", n)
 
-    def _append(self, k: tuple[str, str], item: tuple[int, tuple[Any, ...], int]) -> bool:
+    def _append(self, k: tuple[str, str], item: _Item) -> bool:
         """Buffer one frame. Call with `_lock` held. True when the buffer holds a part's worth of rows."""
         self._buf.setdefault(k, []).append(item)
-        n = self._rows[k] = self._rows.get(k, 0) + len(item[1])
-        self._pending += len(item[1])
+        n = self._rows[k] = self._rows.get(k, 0) + item[3]
+        self._pending += item[3]
         self._pending_bytes += item[2]
         return n >= self._flush_rows
 
@@ -536,12 +597,31 @@ class TapeRecorder:
             log.info("tape disk latch cleared", extra={"free_bytes": free})
             recovered(self._pages, "md-tape-disk", "TAPE_DISK_LOW")
 
-    def close(self) -> int:
-        """Stop the writer and write everything, held parts included, whatever the retry time. Rows that still cannot
-        be written are logged and counted (`stop_dropped`, and in their session's dropped file if the disk allows)."""
+    def close(self, stop_by: float | None = None) -> int:
+        """Stop the writer and write everything, held parts included, whatever the retry time, by `stop_by` (monotonic;
+        the service passes its SIGTERM time plus `STOP_BUDGET_S`, so the shutdown before this call is paid for;
+        default `STOP_BUDGET_S` from now). Encoding stops `CLOSE_WRITE_S` before it (and at most `CLOSE_ENCODE_S`
+        from now), writing at `CLOSE_REAP_S` before it. Before any part is written the drop counts are persisted
+        and the held parts marked, so a SIGKILL in the middle loses no row uncounted (the mark is counted `stop` by
+        the seal). Rows that cannot be written in time are logged and counted (`stop_dropped`, and in their
+        session's dropped file if the disk allows)."""
+        now = self._monotonic()
+        by = now + STOP_BUDGET_S if stop_by is None else stop_by
+        # one deadline for every encoding from now on, the writer's flush in progress included (it checks it per part,
+        # and the encoder process gives up a part in flight at it)
+        self._close_by = min(now + CLOSE_ENCODE_S, by - CLOSE_WRITE_S)
+        self._write_by = by - CLOSE_REAP_S
+        for enc in self._encoders:
+            enc.cap_at = self._close_by
         self.stop_writer()
         with self._io_lock:
             written = self._flush(force=True)
+            stop_all(self._encoders, wait_s=max(0.0, min(2.0, by - self._monotonic())))  # one shared deadline
+            self._encoders = []  # a flush after this one (a seal already under way) encodes on its own thread
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+            self._close_by = self._write_by = None
             with self._lock:
                 left = [(k, sum(r for _, r in q)) for k, q in self._held.items() if q]
             for (session, _), rows in left:
@@ -553,6 +633,11 @@ class TapeRecorder:
                     recorded = [k for k, _ in left if k[0] not in self._dropped_dirty]
                 for k in recorded:  # counted in the dropped file: the mark would count them again at seal
                     self._unmark(k)
+                with self._lock:  # counted: they are not held any more
+                    for k, _ in left:
+                        q = self._held.pop(k)
+                        self._held_bytes -= sum(len(b) for b, _ in q)
+                        self._held_rows -= sum(r for _, r in q)
         return written
 
     def _flush(self, force: bool = False) -> int:
@@ -562,49 +647,123 @@ class TapeRecorder:
         with self._lock:
             pending, self._buf = self._buf, {}
             self._rows, self._pending = {}, 0
-            self._inflight = sum(len(ev) for chunks in pending.values() for _, ev, _ in chunks)
+            self._inflight = sum(item[3] for chunks in pending.values() for item in chunks)
             self._inflight_bytes, self._pending_bytes = self._pending_bytes, 0
         held_more = False
         try:
+            window: list[tuple[tuple[str, str], list[_Item], int, int]] = []  # parts encoded together, kept in order
             for key in sorted(pending):
-                session, stream = key
+                session = key[0]
                 frames = collections.deque(pending.pop(key))
                 while frames:
                     # one part of about `flush_rows` rows (a frame is never split); its events are let go once encoded
-                    part: list[tuple[int, tuple[Any, ...], int]] = []
+                    part: list[_Item] = []
                     rows = charge = 0
                     while frames and (not part or rows < self._flush_rows):
                         part.append(frames.popleft())
-                        rows += len(part[-1][1])
+                        rows += part[-1][3]
                         charge += part[-1][2]
                     if session in self._sealed or self._closed(session):  # sealed (archive job) or pruned
                         self._sealed.add(session)
                         self._drop(session, "late", rows)
                     elif self._held_bytes >= self._max_held_bytes:  # the disk has failed for long: the memory bound
                         self._drop(session, "write", rows)
+                    elif self._close_by is not None and self._monotonic() >= self._close_by:  # `close()` is out of time
+                        self._drop(session, "stop", rows)
                     else:
-                        lines = [line for recv_ns, events, _ in part for line in encode_lines(stream, recv_ns, events)]
-                        body = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), compresslevel=6, mtime=0)
-                        del lines
-                        with self._lock:
-                            self._held.setdefault(key, collections.deque()).append((body, rows))
-                            self._held_bytes += len(body)
-                            self._held_rows += rows
-                        held_more = True
+                        window.append((key, part, rows, charge))
+                        if len(window) < max(1, len(self._encoders)):
+                            continue
+                        held_more |= self._encode_window(window)
+                        window = []
+                        continue
                     del part
-                    with self._lock:
-                        self._inflight -= rows
-                        self._inflight_bytes -= charge
+                    self._let_go(rows, charge)
+            if window:
+                held_more |= self._encode_window(window)
         finally:
             with self._lock:
                 self._inflight = self._inflight_bytes = 0
         written = 0
+        if self._write_by is not None:  # closing: what may be lost to a SIGKILL is counted (or marked) first
+            self._persist_dropped()
+            self._mark_held()
         if force or self._monotonic() >= self._retry_at:
             written = self._write_held()
         elif held_more:
             self._mark_held()  # in the backoff: the marks say how many rows are held now
         self._persist_dropped()
         return written
+
+    def _let_go(self, rows: int, charge: int) -> None:
+        with self._lock:
+            self._inflight -= rows
+            self._inflight_bytes -= charge
+
+    def _encode_window(self, window: list[tuple[tuple[str, str], list[_Item], int, int]]) -> bool:
+        """Encode the parts of `window` at once, one per encoder process (the first on this thread, the others on the
+        pool's), then hold them in the window's order: parts are written in the order their rows came, whichever
+        process finished first. A part that cannot be encoded is counted (`write`) and the others are held."""
+        encs: list[EncoderProcess | None] = list(self._encoders) or [None]
+        pool = self._pool
+        futures: dict[int, concurrent.futures.Future[tuple[bytes, int] | None]] = {}
+        if pool is not None:
+            for i, (key, part, rows, _) in enumerate(window[1 : len(encs)], start=1):
+                futures[i] = pool.submit(self._encode, key, part, rows, encs[i])
+        bodies: list[tuple[bytes, int] | None] = []
+        try:
+            for i, (key, part, rows, _) in enumerate(window):
+                if i in futures:
+                    try:
+                        bodies.append(futures[i].result())
+                    except Exception as e:  # noqa: BLE001 — `_encode` catches its own; this is the last guard, never a batch
+                        log.error("tape part not encodable", extra={"exc": e.__class__.__name__, "rows": window[i][2]})
+                        bodies.append(None)
+                else:
+                    bodies.append(self._encode(key, part, rows, encs[i] if i < len(encs) else None))
+        finally:  # never leave a pool thread on an encoder's pipe: the next flush would use it from two threads
+            concurrent.futures.wait(futures.values())
+        held_more = False
+        for ((session, stream), part, rows, charge), made in zip(window, bodies, strict=True):
+            if made is None:  # could not be encoded at all: counted
+                self._drop(session, "write", rows)
+            else:
+                body, got = made
+                if got < rows:  # the thread's own encoding left out what it could not decode: counted
+                    self._drop(session, "write", rows - got)
+                with self._lock:
+                    self._held.setdefault((session, stream), collections.deque()).append((body, got))
+                    self._held_bytes += len(body)
+                    self._held_rows += got
+                held_more = True
+            part.clear()
+            self._let_go(rows, charge)
+        return held_more
+
+    def _encode(
+        self, key: tuple[str, str], part: list[_Item], rows: int, enc: EncoderProcess | None
+    ) -> tuple[bytes, int] | None:
+        """The part's gzip bytes: from encoder process `enc` when the part holds a frame and the process is up (or may
+        be started), else encoded here. A failure of the process is logged and counted, and the part is encoded here:
+        no row is lost to it. While `close()` runs, the process gets no longer than what is left of its deadline.
+        None when the part cannot be encoded at all (an event `json` refuses): the caller counts its rows, and the
+        rest of the batch goes on."""
+        session, stream = key
+        items = [(recv_ns, payload, n) for recv_ns, payload, _, n in part]
+        if enc is not None and enc.available and any(isinstance(p, Frame) for _, p, _ in items):
+            left = None if self._close_by is None else self._close_by - self._monotonic()
+            try:
+                return enc.encode(stream, items, rows, timeout_s=left), rows  # the process checked the count
+            except WorkerError:
+                with self._lock:
+                    self.encoder_failures += 1
+                    self.encoder_failed_sessions.add(session)
+                log.error("tape encoder process failed", extra={"error": enc.last_error, "rows": rows})
+        try:
+            return encode_part(stream, items)
+        except Exception as e:  # noqa: BLE001 — one part that cannot be encoded never costs the rest of the batch
+            log.error("tape part not encodable", extra={"exc": e.__class__.__name__, "rows": rows})
+            return None
 
     def _write_held(self) -> int:
         """Write every held part in order. The manifest is asked about before each part: a session sealed meanwhile
@@ -618,6 +777,8 @@ class TapeRecorder:
             try:
                 folder = self.root / session
                 while queue:
+                    if self._write_by is not None and self._monotonic() >= self._write_by:
+                        return written  # out of time at close: the rest stays held, marked, and is counted `stop`
                     body, rows = queue[0]
                     self.root.mkdir(parents=True, exist_ok=True)  # the root; the session folder waits for the check
                     if self._free(self.root) < self._min_free:
@@ -671,17 +832,30 @@ class TapeRecorder:
         for (session, stream), rows in held:
             if prune_record_path(self.root, session).exists():
                 continue  # pruned since its rows were held: no folder is made for it (the write counts them late)
+            key = (session, stream)
+            mark = self.root / session / f"{stream}{HELD_MARK_SUFFIX}"
             try:
+                if key not in self._marked and key not in self._inherited and mark.exists():
+                    self._inherited[key] = (_mark_rows(mark), mark.stat().st_mtime)  # an earlier process's: kept
                 (self.root / session).mkdir(parents=True, exist_ok=True)
-                atomic_write(self.root / session / f"{stream}{HELD_MARK_SUFFIX}", f'{{"rows":{rows}}}\n'.encode())
-                self._marked.add((session, stream))
+                total = rows + self._inherited.get(key, (0, 0.0))[0]
+                atomic_write(mark, f'{{"rows":{total}}}\n'.encode())
+                self._marked.add(key)
             except OSError:
                 pass  # the disk is failing: the archive job may seal over these rows, which are then counted late
 
     def _unmark(self, key: tuple[str, str]) -> None:
+        """This recorder holds nothing more for `key`. A count inherited from an earlier process stays in the mark, with
+        that mark's old time, so the seal counts it (`stop`) as it would have."""
         if key in self._marked:
+            mark = self.root / key[0] / f"{key[1]}{HELD_MARK_SUFFIX}"
             try:
-                (self.root / key[0] / f"{key[1]}{HELD_MARK_SUFFIX}").unlink(missing_ok=True)
+                if key in self._inherited:
+                    rows, mtime = self._inherited[key]
+                    atomic_write(mark, f'{{"rows":{rows}}}\n'.encode())
+                    os.utime(mark, (mtime, mtime))
+                else:
+                    mark.unlink(missing_ok=True)
                 self._marked.discard(key)
             except OSError:
                 pass
@@ -838,14 +1012,7 @@ class TapeRecorder:
         marks = sorted(folder.glob(f"*{HELD_MARK_SUFFIX}"))
         if not marks:
             return
-        lost = 0
-        for m in marks:
-            try:
-                doc = json.loads(m.read_text(encoding="utf-8"))
-                rows = doc.get("rows") if isinstance(doc, dict) else None
-                lost += rows if isinstance(rows, int) and rows > 0 else 1  # an unreadable mark still means a loss
-            except (OSError, ValueError):
-                lost += 1
+        lost = sum(_mark_rows(m) for m in marks)
         add_dropped(self.root, folder.name, {"stop": lost})
         log.error("tape rows lost by an earlier process", extra={"rows": lost})
         for m in marks:
@@ -862,6 +1029,16 @@ class TapeRecorder:
             except OSError:
                 continue
         return False
+
+
+def _mark_rows(mark: Path) -> int:
+    """The rows a `.held` file counts; an unreadable one still means a loss (1), as at seal."""
+    try:
+        doc = json.loads(mark.read_text(encoding="utf-8"))
+        rows = doc.get("rows") if isinstance(doc, dict) else None
+        return rows if isinstance(rows, int) and rows > 0 else 1
+    except (OSError, ValueError):
+        return 1
 
 
 def verify(folder: Path) -> list[str]:

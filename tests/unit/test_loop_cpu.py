@@ -12,6 +12,7 @@ import gzip
 import json
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from quantdesk_market_data import state as state_mod
-from quantdesk_market_data import streams, tape
+from quantdesk_market_data import streams, tape, tape_worker
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.looplag import LoopLag
 from quantdesk_market_data.models import quote_from, trade_from
@@ -102,7 +103,7 @@ _json = st.recursive(
 def test_tape_lines_are_byte_identical_to_the_old_encoding(events: list[dict[str, Any]]) -> None:
     for stream in ("sip", "opra"):
         recv_ns = int(T.timestamp() * 1_000_000_000)
-        assert tape.encode_lines(stream, recv_ns, events) == [old_line(stream, T, e) for e in events]
+        assert tape_worker.encode_lines(stream, recv_ns, events) == [old_line(stream, T, e) for e in events]
 
 
 def test_a_written_part_is_byte_identical_to_the_old_one(tmp_path: Path) -> None:
@@ -867,7 +868,9 @@ async def test_the_stream_passes_each_frames_size_to_the_tape(tmp_path: Path) ->
     seen: list[int] = []
 
     class Sink:
-        def record(self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0) -> None:
+        def record(
+            self, stream: str, events: list[dict[str, Any]], recv: Any, size: int = 0, frame: Any = None
+        ) -> None:
             seen.append(size)
 
         def gap(self, stream: str, event: str, at: Any) -> None:
@@ -1118,3 +1121,63 @@ def test_the_write_retry_doubles_to_its_cap_and_resets_after_a_good_write(tmp_pa
     disk.broken = True
     opra_rows(r, 10, 10)
     assert r._retry_at - clock["t"] == 5.0  # the count of failures in a row started again
+
+
+async def _check(svc: Any, name: str) -> tuple[str, str | None]:
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
+    doc = (await c.get("/health")).json()
+    check = next(x for x in doc["checks"] if x["name"] == name)
+    return check["status"], check.get("code")
+
+
+async def test_health_degrades_once_an_encoder_process_fails_in_the_session(tmp_path: Path) -> None:
+    """A failing encoder costs no row, but its parts are encoded on a thread at a fraction of the capacity: /health
+    says so (qd-md-live pages on degraded), for the session it failed in and while a process waits out its failure."""
+    svc, _, _ = make_service(tmp_path)
+    assert await svc.gate.probe()
+    assert await _check(svc, "tape_encoders") == ("ok", None)
+    svc.recorder.encoder_failed_sessions.add("2026-11-27")  # an earlier session: not this one
+    assert await _check(svc, "tape_encoders") == ("ok", None)
+    svc.recorder.encoder_failed_sessions.add("2026-11-30")  # T0 is in 2026-11-30
+    assert await _check(svc, "tape_encoders") == ("degraded", "TAPE_ENCODER_FAILED")
+    doc = svc.health()
+    assert doc["status"] in ("degraded", "down")
+
+
+async def test_health_degrades_while_an_encoder_process_waits_out_a_failure(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path)
+    assert await svc.gate.probe()
+    rec = svc.recorder
+    rec.start_writer()
+    try:
+        assert await _check(svc, "tape_encoders") == ("ok", None)
+        rec._encoders[-1]._failed_at = time.monotonic()  # failed just now: not to be started for a minute
+        assert rec.encoders_down() == 1
+        assert await _check(svc, "tape_encoders") == ("degraded", "TAPE_ENCODER_FAILED")
+    finally:
+        rec.close()
+
+
+def test_a_restarted_process_adds_to_the_mark_a_dead_one_left_and_never_overwrites_it(
+    tmp_path: Path, disk: Disk
+) -> None:
+    """The process that died held 70 rows (its mark says so). The next one holds 10 of its own in the same session:
+    the mark must say 80, and once the 10 are written, 70 again with the dead mark's old time, so the seal counts
+    the 70 (`stop`) as it would have."""
+    folder = tmp_path / "2026-11-30"
+    folder.mkdir()
+    mark = folder / "opra.held"
+    mark.write_text('{"rows":70}\n')
+    old = mark.stat().st_mtime - tape.HELD_MARK_TTL_S - 1
+    os.utime(mark, (old, old))
+    clock = {"t": 0.0}
+    rec = failing_recorder(tmp_path, clock)
+    opra_rows(rec, 0, 10)  # held: the disk refuses
+    assert json.loads(mark.read_text()) == {"rows": 80}
+    disk.broken = False
+    clock["t"] += tape.WRITE_RETRY_MAX_S
+    rec.flush()  # its own 10 are written
+    assert json.loads(mark.read_text()) == {"rows": 70} and mark.stat().st_mtime == pytest.approx(old)
+    (folder / "sip-0001.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    TapeRecorder(tmp_path, free_bytes=lambda p: 10**12).seal_due(AFTER_CLOSE, grace_s=120.0)
+    assert tape.read_dropped(tmp_path, "2026-11-30")["stop"] == 70
