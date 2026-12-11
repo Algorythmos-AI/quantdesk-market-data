@@ -61,7 +61,9 @@ ahead resolves it.
 The archive sends a session's parts 16 at a time (`QD_MD_ARCHIVE_WORKERS`, 1 to 32), holding at most 128 MiB of them
 at once, over the R2 client's kept-alive connections. Each part costs the client well under a millisecond; the rest
 is the round trip to the bucket, so the parts in flight set the rate. Every part stays a conditional create, a resumed
-session is still asked for by HEAD, and the manifest goes only once every part is confirmed, the receipt after it. The
+session is still asked for by HEAD, and the manifest goes only once every part is confirmed, the receipt after it. A
+429 is shared: every part waits out its hold (the Retry-After, capped, plus jitter), one part at a time tries while the
+storm lasts, and after `TRIES` such tries the session fails `status_429`, so a storm costs about one part's tries. The
 `archive` log line says what the run moved: `workers`, `uploaded` (parts sent now), `sent_bytes`, `retries`, `seconds`.
 
 ### Tape prune

@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import logging
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -120,7 +121,8 @@ def test_the_manifest_is_sent_only_after_every_part_is_confirmed(tmp_path: Path)
 
 def test_the_receipt_is_the_same_as_one_at_a_time(tmp_path: Path) -> None:
     a = session(tmp_path / "a", parts=8)
-    b = session(tmp_path / "b", parts=8)
+    b = tmp_path / "b" / a.name
+    shutil.copytree(a, b)  # the same bytes: two seals could differ in the manifest's sealed_at
     assert go(a, Pool(gate=4), workers=4)["verified"]
     assert go(b, Flaky(), workers=1)["verified"]
     ra, rb = read_receipt(a.parent, a.name), read_receipt(b.parent, b.name)
@@ -235,8 +237,8 @@ def test_no_new_part_starts_while_one_waits_out_a_429(tmp_path: Path) -> None:
 
     store.put = put  # type: ignore[method-assign]
     out = go(folder, store, workers=4, sleep=sleep, clock=time.monotonic)
-    assert out["verified"] and len(waits) == 1
-    end = waits[0][1]
+    assert out["verified"] and waits  # part 1, and any part of the window that tried during the hold, waited it out
+    end = min(w[1] for w in waits)
     later = [starts[k] for k in ks[4:]]  # the parts after the first window
     assert all(t >= end - 0.05 for t in later)  # none started before part 1's wait was over
 
@@ -262,6 +264,49 @@ def test_the_deadline_starts_no_new_part_and_lets_the_ones_in_flight_finish(tmp_
     assert (BUCKET, keys(folder)[-1]) not in store.objects
     again = go(folder, store, workers=4, deadline=None)
     assert again["verified"] and again["parts_present"] == 4
+
+
+# ---- a 429 storm: the pool's tries are shared ----
+class Storm(Pool):
+    """Pool whose part PUTs answer 429 `times` times each (forever when None); every part's first PUT waits until
+    `first` of them have arrived, so they are all in flight when the storm starts. `attempts` counts part PUTs."""
+
+    def __init__(self, first: int, times: int | None) -> None:
+        super().__init__()
+        self.first = threading.Barrier(first, timeout=10)
+        self.times = times
+        self.seen: dict[str, int] = {}
+        self.attempts = 0
+
+    def put(self, bucket: str, key: str, body: bytes, *a: Any, **k: Any) -> Reply:
+        if key.endswith(MANIFEST):
+            return super().put(bucket, key, body, *a, **k)
+        with self.lock:
+            n = self.seen.get(key, 0)
+            self.seen[key] = n + 1
+            self.attempts += 1
+        if n == 0:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                self.first.wait()
+        if self.times is None or n < self.times:
+            return Reply(429)
+        return super().put(bucket, key, body, *a, **k)
+
+
+def test_a_429_storm_costs_the_parts_in_flight_plus_the_probes_not_every_parts_tries(tmp_path: Path) -> None:
+    folder, store = session(tmp_path, parts=8), Storm(first=8, times=None)
+    out = go(folder, store, workers=8)
+    assert not out["verified"] and out["code"] == "status_429" and out["index"] == 1
+    assert store.attempts <= 8 + TRIES - 1  # one at a time: each was TRIES (32 here)
+    assert not receipt_path(tmp_path, folder.name).exists()
+
+
+def test_a_429_storm_that_ends_lets_every_part_through(tmp_path: Path) -> None:
+    folder, store, sleeps = session(tmp_path, parts=8), Storm(first=8, times=1), Sleeps()
+    out = go(folder, store, workers=8, sleep=sleeps)
+    assert out["verified"] and receipt_ok(folder, BUCKET)
+    assert store.attempts <= 16 and out["retries"] <= 8
+    assert sleeps.seen and all(s > 0 for s in sleeps.seen)  # the hold was waited out before the tries again
 
 
 # ---- the job ----

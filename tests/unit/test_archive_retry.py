@@ -172,7 +172,9 @@ def test_the_backoff_grows_has_jitter_and_honours_a_capped_retry_after(tmp_path:
     k3 = keys(folder3)[0]
     store3.script[("PUT", k3)] = [_with_retry_after(429, 7.0), _with_retry_after(429, 10_000.0)]
     assert go(folder3, store3, sleep=sleeps3)["verified"]
-    assert sleeps3.seen == [7.0, RETRY_AFTER_MAX_S]
+    assert sleeps3.seen == pytest.approx(
+        [7.0 * 1.125, RETRY_AFTER_MAX_S * 1.125], abs=0.05
+    )  # never before it: jitter on top (rand 0.5)
 
 
 def _with_retry_after(status: int, s: float) -> Reply:

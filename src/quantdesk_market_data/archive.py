@@ -8,7 +8,8 @@ are deleted only by `prune.py` (the `prune --delete` command), and only against 
 repository ever deletes from the bucket.
 
 Each call to the bucket is tried up to `TRIES` times on a 429, a 5xx or a transport error, with backoff and jitter
-(or the bucket's Retry-After, capped), never past the run's deadline; any other answer is final. A session an
+(a 429: the bucket's Retry-After, capped, with jitter on top, shared by every call; see `_Retry`), never past the
+run's deadline; any other answer is final. A session an
 earlier run left part way is resumed: an object the bucket already holds with the local md5 (its single-PUT ETag)
 and size is not sent again, and one it holds with other bytes fails the session and is never overwritten.
 """
@@ -138,53 +139,108 @@ def _status_code(status: int) -> str:
 @dataclass
 class _Retry:
     """Bounded tries for one call to the bucket: a 429, a 5xx or a transport error is tried again, after a backoff
-    with jitter (or the bucket's Retry-After, capped), never past the deadline. Any other answer is returned."""
+    with jitter, never past the deadline. Any other answer is returned.
+
+    A 429 is the bucket (or the proxy) asking the whole client to slow down, so it is shared by the pool's threads: it
+    sets a hold (the Retry-After, capped, or the backoff, with jitter added on top) that every call waits out before
+    its next try (a new part's first try too). While a 429 storm lasts, one call at a time tries
+    (the probe); the others wait without spending their tries. Each probe that gets a 429 counts once, and after TRIES
+    of them the storm has spent the pool's tries: every call still waiting fails `status_429`, without a request. Any
+    answer below 500 other than 429 ends the storm; its hold still runs its time. So a storm costs the parts already in flight plus TRIES - 1
+    probes, not TRIES for every part. One call alone (workers=1) tries exactly as before."""
 
     sleep: Callable[[float], None]
     clock: Callable[[], float]
     rand: Callable[[], float]
     deadline: float | None
     retries: int = 0  # tries after the first, across every call (the pool's threads share it)
-    hold_until: float = float("-inf")  # after a 429, the pool starts no new part until this one's wait is over
+    hold_until: float = float("-inf")  # after a 429: no call tries until then
+    storm: int = 0  # 429s counted in the current storm (the first, then the probes')
+    served: float = float("-inf")  # the latest hold a call has slept through: waited once, not again by each call
+    probing: bool = False
 
     def __post_init__(self) -> None:
-        self._lock = threading.Lock()
-
-    def holding(self) -> bool:
-        return self.clock() < self.hold_until
+        self._cond = threading.Condition()
 
     def call(self, fn: Callable[[], Reply], what: str) -> Reply:
         last = Failed("transport", f"no try on {what}")
         for attempt in range(TRIES):
             if attempt:
-                self._wait(attempt, last)
-                with self._lock:
+                if last.code != "status_429":  # a 429's wait is the shared hold, waited in _admit
+                    self._wait(attempt, last)
+                with self._cond:
                     self.retries += 1
+            probe = self._admit(what)
             try:
                 r = fn()
             except _TRANSPORT as e:
+                self._settle(probe, "other")
                 last = Failed("transport", f"{e.__class__.__name__} on {what}", exc=e.__class__.__name__)
                 continue
-            if r.status == 429 or 500 <= r.status <= 599:
+            if r.status == 429:
                 after = getattr(r, "retry_after", None)
                 last = Failed(
-                    _status_code(r.status),
+                    "status_429",
                     f"status {r.status} on {what}",
                     retry_after=float(after) if isinstance(after, int | float) else None,
                 )
+                self._settle(probe, "429", last.retry_after)
+                continue
+            self._settle(probe, "other" if 500 <= r.status <= 599 else "ok")
+            if 500 <= r.status <= 599:
+                last = Failed(_status_code(r.status), f"status {r.status} on {what}")
                 continue
             return r
         raise last
 
+    def _admit(self, what: str) -> bool:
+        """Wait until this call may try: past the hold, and, during a storm, as the one probe. True for the probe."""
+        with self._cond:
+            while True:
+                if self.storm >= TRIES:
+                    raise Failed("status_429", f"status 429 on {what}")
+                hold = self.hold_until
+                if hold > self.served:  # a hold not yet slept through (once slept, its time has passed)
+                    pause = hold - self.clock()
+                    if pause > 0:
+                        if self.deadline is not None and self.clock() + pause > self.deadline:
+                            raise _Deadline  # no try that would start past the deadline
+                        self._cond.release()
+                        try:
+                            self.sleep(pause)
+                        finally:
+                            self._cond.acquire()
+                    self.served = max(self.served, hold)
+                    continue
+                if self.storm == 0:
+                    return False
+                if not self.probing:
+                    self.probing = True
+                    return True
+                if self.deadline is not None and self.clock() > self.deadline:
+                    raise _Deadline
+                self._cond.wait(0.05)
+
+    def _settle(self, probe: bool, outcome: str, retry_after: float | None = None) -> None:
+        with self._cond:
+            if probe:
+                self.probing = False
+            if outcome == "429":
+                if probe or self.storm == 0:
+                    self.storm += 1
+                backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (self.storm - 1)) * (0.5 + self.rand() / 2)
+                after = retry_after is not None and retry_after >= 0
+                # the bucket's Retry-After, capped, never shortened: jitter only adds, so the pool does not try at once
+                pause = min(retry_after or 0.0, RETRY_AFTER_MAX_S) * (1 + self.rand() / 4) if after else backoff
+                self.hold_until = max(self.hold_until, self.clock() + pause)
+            elif outcome == "ok":  # the bucket takes requests again: the storm is over (its hold still runs out)
+                self.storm = 0
+            self._cond.notify_all()
+
     def _wait(self, attempt: int, last: Failed) -> None:
-        backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (attempt - 1)) * (0.5 + self.rand() / 2)
-        after = last.retry_after
-        pause = min(after, RETRY_AFTER_MAX_S) if after is not None and after >= 0 else backoff
+        pause = min(BACKOFF_MAX_S, BACKOFF_BASE_S * 2 ** (attempt - 1)) * (0.5 + self.rand() / 2)
         if self.deadline is not None and self.clock() + pause > self.deadline:
             raise _Deadline  # no try that would start past the deadline
-        if last.code == "status_429":
-            with self._lock:
-                self.hold_until = max(self.hold_until, self.clock() + pause)
         self.sleep(pause)
 
 
@@ -308,7 +364,7 @@ def upload(
     answers 412 and is proved by HEAD. A different one is a mismatch: never overwritten. A failed result carries `code`
     (`status_429`, `status_5xx`, `status_4xx`, `transport`, `etag_mismatch`, `too_big`, `verify`, `deadline`; any
     other failure outranks `deadline`, so it pages), `index` (1-based: the lowest object that failed, or, with only the
-    deadline, the lowest one it left) and the part counts. While a part waits out a 429, no new part is started. `sent_bytes`, `retries` and `seconds` say what the run moved; they are not in the receipt."""
+    deadline, the lowest one it left) and the part counts. A 429 is shared by the pool (`_Retry`). `sent_bytes`, `retries` and `seconds` say what the run moved; they are not in the receipt."""
     names = files_of(folder)
     out: dict[str, Any] = {
         "session": folder.name,
@@ -364,7 +420,7 @@ def upload(
         nxt = iter(parts)
         i = next(nxt, None)
         while True:
-            while i is not None and not stops and len(flight) < workers and not (flight and retry.holding()):
+            while i is not None and not stops and len(flight) < workers:
                 if late():
                     stops[i] = _Stop("deadline", "deadline")
                     break
@@ -379,8 +435,7 @@ def upload(
                 i = next(nxt, None)
             if not flight:
                 break
-            # a 429's wait: look again within a second, so new parts start once it is over
-            finished, _ = wait(flight, timeout=1.0 if retry.holding() else None, return_when=FIRST_COMPLETED)
+            finished, _ = wait(flight, return_when=FIRST_COMPLETED)
             for f in sorted(finished, key=lambda f: flight[f][0]):
                 n, size = flight.pop(f)
                 held -= size
