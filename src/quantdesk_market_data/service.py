@@ -206,6 +206,8 @@ class Service:
                 await t
         # held parts are written whatever the retry time, by the deadline; what cannot be is counted
         self.recorder.close(stop_by=by)
+        if self.ledger is not None:
+            await asyncio.to_thread(self.ledger.close)
         await self.rest.aclose()
         await self.calendar.aclose()
         if self.relay is not None:
@@ -825,7 +827,7 @@ def build(settings: Settings, secrets_dir: Path, pages: Pages | None) -> Service
     secrets = DataSecrets.load(secrets_dir)
     budget = RateBudget(settings.budget_per_min, pages=pages)
     holder: dict[str, EntitlementGate] = {}
-    ledger = Ledger(settings.p2_root)
+    ledger = Ledger(settings.p2_root, background=True)  # written off the loop: see ledger.py
     rest = DataRest(
         secrets.qd_data_key_id,
         secrets.qd_data_secret_key,
