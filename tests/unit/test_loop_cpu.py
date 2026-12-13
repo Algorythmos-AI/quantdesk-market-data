@@ -470,6 +470,28 @@ async def test_health_is_degraded_and_the_ledger_carries_drops_in_the_current_se
         "tape_drops held_rows_max=0 late_dropped=2 write_dropped=1 stop_dropped=0 disk_dropped=0 backlog_dropped=0 flag=DROPPED"
         in text
     )
+    assert "ledger_drops max=0 flag=none" in text  # every row the ledger meant to write was written
+
+
+async def test_rows_the_ledger_dropped_are_counted_in_the_next_heartbeat_and_flagged_in_the_report(
+    tmp_path: Path,
+) -> None:
+    # a full ledger queue drops rows (never blocks the loop); the report must say records were lost, not undercount
+    from quantdesk_market_data.ledger import Ledger
+    from quantdesk_market_data.p2_report import report
+
+    svc, _, _ = make_service(tmp_path)
+    assert await svc.gate.probe()
+    svc.ledger = Ledger(tmp_path / "p2", now=lambda: T0)
+    svc.ledger._dropped_on = {
+        dt.date(2026, 11, 30): 4,
+        dt.date(2026, 11, 29): 9,
+    }  # 4 today; yesterday's are not today's
+    svc.heartbeat_doc()
+    svc._on_heartbeat(True, "http_200")
+    row = json.loads(next((tmp_path / "p2").glob("*.jsonl")).read_text().splitlines()[0])
+    assert row["ldrop"] == 4
+    assert "ledger_drops max=4 flag=LOST" in "\n".join(report(tmp_path, dt.date(2026, 11, 30)))
 
 
 def test_the_archive_job_never_seals_a_session_another_process_holds_rows_for(tmp_path: Path, disk: Disk) -> None:

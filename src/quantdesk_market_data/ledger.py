@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import queue
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ class Ledger:
     ) -> None:
         self.root, self._now = root, now
         self.dropped = 0
+        self._dropped_on: dict[dt.date, int] = {}  # by New York day: a report covers one day
         self._q: queue.Queue[tuple[dt.date, str] | None] | None = None
         self._thread: threading.Thread | None = None
         if background:
@@ -50,6 +52,11 @@ class Ledger:
             self._q.put_nowait((day, line))
         except queue.Full:
             self.dropped += 1
+            self._dropped_on[day] = self._dropped_on.get(day, 0) + 1
+
+    def dropped_on(self, day: dt.date) -> int:
+        """Rows of this New York day lost to a full queue."""
+        return self._dropped_on.get(day, 0)
 
     def _write(self, day: dt.date, line: str) -> None:
         try:
@@ -64,15 +71,18 @@ class Ledger:
         while (item := self._q.get()) is not None:
             self._write(*item)
 
-    def close(self, timeout_s: float = 5.0) -> None:
-        """Write what is queued, then stop the writer (shutdown). Waits at most `timeout_s`."""
+    def close(self, deadline: float | None = None) -> None:
+        """Write what is queued, then stop the writer (shutdown), by `deadline` (time.monotonic(); default 5 s from now).
+        One deadline for both steps: the service passes what is left of its stop budget, so a stuck disk can never
+        push the stop past the container's grace. Rows still queued then are lost with the process."""
         if self._q is None or self._thread is None:
             return
+        end = time.monotonic() + 5.0 if deadline is None else deadline
         try:
-            self._q.put(None, timeout=timeout_s)
+            self._q.put(None, timeout=max(0.0, end - time.monotonic()))
         except queue.Full:
             return
-        self._thread.join(timeout_s)
+        self._thread.join(max(0.0, end - time.monotonic()))
 
 
 def read(root: Path, day: dt.date) -> list[dict[str, Any]]:

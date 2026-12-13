@@ -152,6 +152,9 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             + "".join(f" {k}={v}" for k, v in drops.items())
             + f" flag={'DROPPED' if any(drops.values()) else 'none'}"
         )
+    if hb:
+        lost = max(_int(r.get("ldrop")) for r in hb)  # a running count: the largest is the day's loss
+        out.append(f"ledger_drops max={lost} flag={'LOST' if lost else 'none'}")
     return out
 
 
