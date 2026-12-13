@@ -483,7 +483,10 @@ async def test_rows_the_ledger_dropped_are_counted_in_the_next_heartbeat_and_fla
     svc, _, _ = make_service(tmp_path)
     assert await svc.gate.probe()
     svc.ledger = Ledger(tmp_path / "p2", now=lambda: T0)
-    svc.ledger.dropped = 4  # four 429 rows lost to a full queue
+    svc.ledger._dropped_on = {
+        dt.date(2026, 11, 30): 4,
+        dt.date(2026, 11, 29): 9,
+    }  # 4 today; yesterday's are not today's
     svc.heartbeat_doc()
     svc._on_heartbeat(True, "http_200")
     row = json.loads(next((tmp_path / "p2").glob("*.jsonl")).read_text().splitlines()[0])

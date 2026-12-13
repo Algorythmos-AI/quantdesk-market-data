@@ -30,6 +30,7 @@ class Ledger:
     ) -> None:
         self.root, self._now = root, now
         self.dropped = 0
+        self._dropped_on: dict[dt.date, int] = {}  # by New York day: a report covers one day
         self._q: queue.Queue[tuple[dt.date, str] | None] | None = None
         self._thread: threading.Thread | None = None
         if background:
@@ -51,6 +52,11 @@ class Ledger:
             self._q.put_nowait((day, line))
         except queue.Full:
             self.dropped += 1
+            self._dropped_on[day] = self._dropped_on.get(day, 0) + 1
+
+    def dropped_on(self, day: dt.date) -> int:
+        """Rows of this New York day lost to a full queue."""
+        return self._dropped_on.get(day, 0)
 
     def _write(self, day: dt.date, line: str) -> None:
         try:

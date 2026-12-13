@@ -67,3 +67,18 @@ def test_close_with_the_deadline_already_passed_returns_at_once(tmp_path: Path) 
     t = time.monotonic()
     led.close(deadline=t - 1)
     assert time.monotonic() - t < 0.2
+
+
+def test_drops_are_counted_by_the_new_york_day_of_the_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = threading.Event()
+    monkeypatch.setattr(ledger_mod.Ledger, "_write", lambda self, day, line: gate.wait(5))
+    clock = [dt.datetime(2026, 12, 9, 4, 50, tzinfo=dt.UTC)]  # 23:50 New York, 8 Dec
+    led = Ledger(tmp_path / "p2", now=lambda: clock[0], background=True, max_queue=1)
+    for _ in range(4):
+        led.add("429")
+    clock[0] = dt.datetime(2026, 12, 9, 5, 10, tzinfo=dt.UTC)  # 00:10 New York, 9 Dec
+    for _ in range(2):
+        led.add("429")
+    gate.set()
+    led.close()
+    assert led.dropped_on(dt.date(2026, 12, 9)) == 2 and led.dropped_on(dt.date(2026, 12, 8)) >= 2

@@ -319,7 +319,7 @@ class Service:
             st=self._last_doc["status"],
             c={k["name"]: k["status"] for k in self._last_doc["checks"]},
             lag={**self.lag.snapshot(), "tick_max_ms": self.lag.take_tick_max_ms()},
-            ldrop=self.ledger.dropped,  # rows this ledger lost to a full queue since start: the report says so
+            ldrop=self.ledger.dropped_on(now.astimezone(ET).date()),  # rows of this NY day lost to a full queue
             tape={
                 "pending": self.recorder.pending_rows(),
                 "inline": self.recorder.inline_flushes,
