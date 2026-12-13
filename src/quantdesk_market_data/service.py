@@ -207,7 +207,7 @@ class Service:
         # held parts are written whatever the retry time, by the deadline; what cannot be is counted
         self.recorder.close(stop_by=by)
         if self.ledger is not None:
-            await asyncio.to_thread(self.ledger.close)
+            await asyncio.to_thread(self.ledger.close, by)  # within the same stop budget as the tape
         await self.rest.aclose()
         await self.calendar.aclose()
         if self.relay is not None:
@@ -319,6 +319,7 @@ class Service:
             st=self._last_doc["status"],
             c={k["name"]: k["status"] for k in self._last_doc["checks"]},
             lag={**self.lag.snapshot(), "tick_max_ms": self.lag.take_tick_max_ms()},
+            ldrop=self.ledger.dropped,  # rows this ledger lost to a full queue since start: the report says so
             tape={
                 "pending": self.recorder.pending_rows(),
                 "inline": self.recorder.inline_flushes,
