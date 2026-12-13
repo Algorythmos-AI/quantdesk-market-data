@@ -1,0 +1,49 @@
+"""The P2 ledger is written on the asyncio loop at every heartbeat and every 429, to the volume the tape writer fsyncs.
+In the service it writes on its own thread: a slow disk delays the record, never the loop that serves quotes."""
+
+from __future__ import annotations
+
+import datetime as dt
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from quantdesk_market_data import ledger as ledger_mod
+from quantdesk_market_data.ledger import Ledger, read
+
+T0 = dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.UTC)
+
+
+def test_a_slow_disk_never_holds_the_caller_and_the_rows_land_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    real = ledger_mod.Ledger._write
+
+    def slow(self: Ledger, day: dt.date, line: str) -> None:
+        gate.wait(5)  # an fsync stuck behind the tape's
+        real(self, day, line)
+
+    monkeypatch.setattr(ledger_mod.Ledger, "_write", slow)
+    led = Ledger(tmp_path / "p2", now=lambda: T0, background=True)
+    t = time.monotonic()
+    for i in range(3):
+        led.add("hb", n=i)
+    assert time.monotonic() - t < 0.5  # returned at once, while the disk is held
+    gate.set()
+    led.close()
+    assert [r["n"] for r in read(tmp_path / "p2", T0.date())] == [0, 1, 2]
+
+
+def test_a_full_queue_drops_the_row_and_never_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = threading.Event()
+    monkeypatch.setattr(ledger_mod.Ledger, "_write", lambda self, day, line: gate.wait(5))
+    led = Ledger(tmp_path / "p2", now=lambda: T0, background=True, max_queue=2)
+    t = time.monotonic()
+    for i in range(10):
+        led.add("hb", n=i)
+    assert time.monotonic() - t < 0.5 and led.dropped >= 1
+    gate.set()
+    led.close()
