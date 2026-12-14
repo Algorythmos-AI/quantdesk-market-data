@@ -1,8 +1,8 @@
-"""The P2 subscription list: while the calendar is degraded no engine asks for anything, so the streams would carry
-only halts. This subscribes the configured underlyings (`QD_MD_P2_SYMBOLS`) so the tape and the stream checks have
-real traffic. Stocks go straight to SIP. OPRA takes no `*` for quotes, so each underlying's near-the-money, nearest
+"""The P2 subscription list: with no engine asking for anything, the streams would carry only halts, with or without
+a real calendar. This subscribes the configured underlyings (`QD_MD_P2_SYMBOLS`) so the tape and the stream checks
+have real traffic. Stocks go straight to SIP. OPRA takes no `*` for quotes, so each underlying's near-the-money, nearest
 expiry contracts are read from the OPRA chain on the DATA host (never the trading host's contracts route) and
-subscribed through `want()`, so engines can evict them later. Only used while degraded; nothing here is a calendar."""
+subscribed through `want()`, so engines can evict them later. Nothing here is a calendar."""
 
 from __future__ import annotations
 

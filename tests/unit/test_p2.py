@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from collections.abc import Callable
@@ -441,3 +442,49 @@ def test_p2_report_command_needs_a_day_and_prints(
     assert "p2-report day=2026-12-07" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         entry.main(["p2-report"])
+
+
+class Runs:
+    """A P2 subscriber that only counts its runs."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+        self.failed_roots = 0
+
+    async def run_once(self) -> None:
+        self.runs += 1
+
+
+async def one_p2_pass(svc: Service, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Run the P2 loop until its first sleep and return the waits it asked for."""
+    waits: list[float] = []
+
+    async def stop(s: float) -> None:
+        waits.append(s)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("quantdesk_market_data.service.asyncio.sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._p2_loop()
+    return waits
+
+
+@pytest.mark.parametrize("calendar", [False, True])
+async def test_the_p2_subscriptions_run_with_or_without_a_real_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calendar: bool
+) -> None:
+    # 2026-12-14: the first session with execution's calendar relay recorded no P2 roots, because a real calendar
+    # switched the P2 subscriptions off and no engine was asking for data. P2 needs them until it is closed.
+    svc, _, _ = make_service(tmp_path, calendar=calendar)
+    assert await svc.gate.probe()
+    assert svc.calendar_degraded is not calendar
+    sub = Runs()
+    svc.p2 = sub  # type: ignore[assignment]
+    assert await one_p2_pass(svc, monkeypatch) == [3600.0] and sub.runs == 1
+
+
+async def test_the_p2_subscriptions_wait_for_the_entitlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, _, _ = make_service(tmp_path, calendar=True)  # gate never probed
+    sub = Runs()
+    svc.p2 = sub  # type: ignore[assignment]
+    assert await one_p2_pass(svc, monkeypatch) == [60.0] and sub.runs == 0
