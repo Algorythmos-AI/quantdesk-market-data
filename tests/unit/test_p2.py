@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from collections.abc import Callable
@@ -174,12 +175,31 @@ def test_a_session_written_with_a_calendar_is_stamped_ok_and_the_mark_is_not_a_p
 
 # ---- the P2 subscriptions ----
 class Wants:
+    """Records wants and releases, and stamps each want as the stream client does."""
+
     def __init__(self) -> None:
         self.by_channel: dict[str, list[str]] = {}
+        self.released: dict[str, list[str]] = {}
+        self.stamps: dict[str, dict[str, int]] = {}
+        self.n = 0
 
     async def want(self, channel: str, symbols: Any) -> list[str]:
-        self.by_channel.setdefault(channel, []).extend(symbols)
+        syms = list(symbols)
+        self.by_channel.setdefault(channel, []).extend(syms)
+        self.n += 1
+        self.stamps.setdefault(channel, {}).update(dict.fromkeys(syms, self.n))
         return []
+
+    def stamp(self, channel: str, symbol: str) -> int | None:
+        return self.stamps.get(channel, {}).get(symbol)
+
+    async def release(self, channel: str, stamps: Any) -> list[str]:
+        book = self.stamps.get(channel, {})
+        gone = [s for s, t in stamps.items() if book.get(s) == t]
+        for s in gone:
+            del book[s]
+        self.released.setdefault(channel, []).extend(gone)
+        return gone
 
 
 def chain_handler(mock_log: list[httpx.Request]) -> Callable[[httpx.Request], httpx.Response]:
@@ -441,3 +461,98 @@ def test_p2_report_command_needs_a_day_and_prints(
     assert "p2-report day=2026-12-07" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         entry.main(["p2-report"])
+
+
+class Runs:
+    """A P2 subscriber that only counts its runs."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+        self.failed_roots = 0
+
+    async def run_once(self) -> None:
+        self.runs += 1
+
+
+async def one_p2_pass(svc: Service, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Run the P2 loop until its first sleep and return the waits it asked for."""
+    waits: list[float] = []
+
+    async def stop(s: float) -> None:
+        waits.append(s)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("quantdesk_market_data.service.asyncio.sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._p2_loop()
+    return waits
+
+
+@pytest.mark.parametrize("calendar", [False, True])
+async def test_the_p2_subscriptions_run_with_or_without_a_real_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calendar: bool
+) -> None:
+    # 2026-12-14: the first session with execution's calendar relay recorded no P2 roots, because a real calendar
+    # switched the P2 subscriptions off and no engine was asking for data. P2 needs them until it is closed.
+    svc, _, _ = make_service(tmp_path, calendar=calendar)
+    assert await svc.gate.probe()
+    assert svc.calendar_degraded is not calendar
+    sub = Runs()
+    svc.p2 = sub  # type: ignore[assignment]
+    assert await one_p2_pass(svc, monkeypatch) == [3600.0] and sub.runs == 1
+
+
+async def test_the_p2_subscriptions_wait_for_the_entitlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, _, _ = make_service(tmp_path, calendar=True)  # gate never probed
+    sub = Runs()
+    svc.p2 = sub  # type: ignore[assignment]
+    assert await one_p2_pass(svc, monkeypatch) == [60.0] and sub.runs == 0
+
+
+def moving_chain(strikes: list[list[int]], spot: list[float]) -> Callable[[httpx.Request], httpx.Response]:
+    """A data host whose AAA spot and near-the-money strikes change on each P2 pass."""
+    base = data_handler()
+    calls = {"quote": 0, "chain": 0}
+
+    def h(r: httpx.Request) -> httpx.Response:
+        if r.url.path == "/v1beta1/options/snapshots/AAA":
+            i = min(calls["chain"], len(strikes) - 1)
+            calls["chain"] += 1
+            return httpx.Response(200, json={"snapshots": {f"AAA261204C{k:08d}": {} for k in strikes[i]}})
+        if r.url.path.endswith("/AAA/quotes/latest"):
+            i = min(calls["quote"], len(spot) - 1)
+            calls["quote"] += 1
+            p = spot[i]
+            return httpx.Response(200, json={"symbol": "AAA", "quote": {"t": "2026-12-04T15:00:00Z", "bp": p, "ap": p}})
+        return base(r)
+
+    return h
+
+
+async def test_a_refresh_releases_the_contracts_it_no_longer_picks_but_keeps_one_an_engine_wanted() -> None:
+    mock = MockData(moving_chain([[9900, 10000, 10100], [10100, 10200, 10300]], [100.0, 102.0]))
+    opra = Wants()
+    sub = P2Subscriber(("AAA",), 3, make_rest(mock), Wants(), opra, now=lambda: T0)  # type: ignore[arg-type]
+    await sub.run_once()
+    first = list(opra.stamps["quotes"])
+    assert len(first) == 3
+    await opra.want("quotes", ["AAA261204C00009900"])  # an engine reads this one meanwhile
+    await sub.run_once()
+    assert opra.released["quotes"] == ["AAA261204C00010000"]  # 9900 is the engine's now; 10100 is picked again
+    assert sorted(opra.released["trades"]) == ["AAA261204C00009900", "AAA261204C00010000"]
+    assert sorted(opra.stamps["trades"]) == ["AAA261204C00010100", "AAA261204C00010200", "AAA261204C00010300"]
+
+
+async def test_a_failed_refresh_keeps_the_previous_contracts() -> None:
+    ok = moving_chain([[9900, 10000, 10100]], [100.0])
+    fail = {"on": False}
+
+    def h(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(500) if fail["on"] and "options" in r.url.path else ok(r)
+
+    opra = Wants()
+    sub = P2Subscriber(("AAA",), 3, make_rest(MockData(h)), Wants(), opra, now=lambda: T0)  # type: ignore[arg-type]
+    await sub.run_once()
+    fail["on"] = True
+    await sub.run_once()
+    assert sub.failed_roots == 1 and opra.released == {} and len(opra.stamps["quotes"]) == 3
