@@ -149,7 +149,9 @@ fixed 04:00-20:00 New York window on every date (no weekday guess), and each ses
 `"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar. With or
 without a real calendar, the streams subscribe the symbols in `QD_MD_P2_SYMBOLS` (default SPY, QQQ, IWM, TSLA, NVDA,
 AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT` near-the-money option contracts each, read from the OPRA
-chain on the data host, refreshed hourly), so the tape has P2 traffic when no engine asks for data. The calendar is
+chain on the data host, refreshed hourly, every 5 min after a failed root). A refresh releases the contracts it no
+longer picks unless an engine has wanted them since, so P2 holds at most that many contracts a root. The tape has P2
+traffic when no engine asks for data. The calendar is
 fetched once a day; after a failed fetch it is asked again after 60 s, then 120 s, 240 s and every 300 s until it
 answers (the calendar source's own client: no data-host request, no REST budget token).
 

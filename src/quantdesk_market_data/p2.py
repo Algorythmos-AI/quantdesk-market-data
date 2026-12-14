@@ -35,6 +35,8 @@ class P2Subscriber:
         self.symbols, self.per_root, self.rest, self.sip, self.opra, self._now = symbols, per_root, rest, sip, opra, now
         self.option_symbols = 0
         self.failed_roots = 0
+        # root -> channel -> contract -> the stamp of P2's own want: what to release once a refresh no longer picks it
+        self._held: dict[str, dict[str, dict[str, int]]] = {}
 
     async def contracts(self, root: str) -> list[str]:
         q = await self.rest.stock_latest_quote(root, STOCK_FEED)
@@ -68,6 +70,23 @@ class P2Subscriber:
                 self.failed_roots += 1
                 continue
             if occ:
-                await self.opra.want("quotes", occ)
-                await self.opra.want("trades", occ)
+                await self._refresh(root, occ)
                 self.option_symbols += len(occ)
+
+    async def _refresh(self, root: str, occ: list[str]) -> None:
+        """Want this refresh's contracts, then release the ones the last refresh of this root picked and this one does
+        not (the price moved, or the nearest expiry passed). One an engine wanted since is kept: `release` checks the
+        stamp. So a root holds at most `per_root` contracts; one that fails or finds nothing keeps its previous ones
+        until a refresh of it succeeds."""
+        if self.opra is None:
+            return
+        held: dict[str, dict[str, int]] = {}
+        picked = set(occ)
+        for channel in ("quotes", "trades"):
+            await self.opra.want(channel, occ)
+            before = self._held.get(root, {}).get(channel, {})
+            gone = {s: t for s, t in before.items() if s not in picked}
+            if gone:
+                await self.opra.release(channel, gone)
+            held[channel] = {s: t for s in occ if (t := self.opra.stamp(channel, s)) is not None}
+        self._held[root] = held

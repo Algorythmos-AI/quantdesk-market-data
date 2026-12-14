@@ -275,7 +275,9 @@ class StreamClient:
         self._limit_backoff_s = limit_backoff_s
         self._max_quotes = max_quote_symbols
         self._always = {c: set(s) for c, s in (always or {}).items()}
-        self._wanted: dict[str, collections.OrderedDict[str, None]] = {c: collections.OrderedDict() for c in channels}
+        # symbol -> the stamp of its latest want, oldest first (the cap evicts from the front)
+        self._wanted: dict[str, collections.OrderedDict[str, int]] = {c: collections.OrderedDict() for c in channels}
+        self._stamp = 0
         self._ws: Socket | None = None
         self._live = False  # authenticated and every wanted subscription sent
         self._stop = False
@@ -305,8 +307,9 @@ class StreamClient:
         )
         book = self._wanted[channel]
         new = [s for s in syms if s not in book]
+        self._stamp += 1
         for s in syms:
-            book[s] = None
+            book[s] = self._stamp
             book.move_to_end(s)
         evicted: list[str] = []
         if self._max_quotes is not None and channel == "quotes":
@@ -319,6 +322,22 @@ class StreamClient:
             if new:
                 await self._send_chunks("subscribe", {channel: [s for s in new if s not in evicted]})
         return evicted
+
+    def stamp(self, channel: str, symbol: str) -> int | None:
+        """The stamp of the symbol's latest want on the channel, or None when it is not wanted."""
+        return self._wanted[channel].get(symbol)
+
+    async def release(self, channel: str, stamps: Mapping[str, int]) -> list[str]:
+        """Stop wanting each symbol whose latest want is still the one stamped: a symbol wanted again since (by an
+        engine, say) is kept. Returns the symbols released, which are unsubscribed (never one always subscribed)."""
+        book = self._wanted[channel]
+        gone = [s for s, t in stamps.items() if book.get(s) == t]
+        for s in gone:
+            del book[s]
+        off = [s for s in gone if s not in self._always.get(channel, set())]
+        if off and self._live and self._ws is not None:
+            await self._send_chunks("unsubscribe", {channel: off})
+        return gone
 
     async def _send_chunks(self, action: str, by_channel: dict[str, list[str]]) -> None:
         assert self._ws is not None
