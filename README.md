@@ -144,11 +144,14 @@ held one as `present=no partial=yes`, or `present=no held=yes` when nothing was 
 With no validated broker calendar (execution's relay is not deployed yet, or is down) the service does not stop: the
 entitlement probes, both streams, the tape, the archive job, the heartbeat and `/entitlement`, `/budget`, `/health`
 all run. Every engine-facing data route answers `503 CALENDAR_UNAVAILABLE`. `/health` is `degraded` (the `calendar`
-check is `down`, a `recording_window` check says the fixed window is in use). The streams subscribe the symbols in
-`QD_MD_P2_SYMBOLS` (default SPY, QQQ, IWM, TSLA, NVDA, AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT`
-near-the-money option contracts each, read from the OPRA chain on the data host). The tape and the report use a
+check is `down`, a `recording_window` check says the fixed window is in use). The tape and the report use a
 fixed 04:00-20:00 New York window on every date (no weekday guess), and each session folder written meanwhile has
-`"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar. The calendar is
+`"calendar": "degraded"` in its manifest. A real calendar ends all of it; there is no fallback calendar. With or
+without a real calendar, the streams subscribe the symbols in `QD_MD_P2_SYMBOLS` (default SPY, QQQ, IWM, TSLA, NVDA,
+AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT` near-the-money option contracts each, read from the OPRA
+chain on the data host, refreshed hourly, every 5 min after a failed root). A refresh releases the contracts it no
+longer picks unless an engine has wanted them since, so P2 holds at most that many contracts a root. The tape has P2
+traffic when no engine asks for data. The calendar is
 fetched once a day; after a failed fetch it is asked again after 60 s, then 120 s, 240 s and every 300 s until it
 answers (the calendar source's own client: no data-host request, no REST budget token).
 

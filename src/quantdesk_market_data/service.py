@@ -238,11 +238,12 @@ class Service:
         return ok
 
     async def _p2_loop(self) -> None:
-        """While the calendar is degraded, keep the configured P2 symbols subscribed (hourly refresh of the option
-        contracts). A real calendar ends it: engines then drive the subscriptions on demand."""
+        """Keep the configured P2 symbols subscribed (hourly refresh of the option contracts), with or without a real
+        calendar: a real calendar does not make an engine ask for data, so ending it there left the tape with no P2
+        roots (2026-12-14). Engines' own wants share the stream and can evict these (least recently wanted)."""
         while True:
             wait = 60.0
-            if self.p2 is not None and self.calendar_degraded and self.gate.ok:
+            if self.p2 is not None and self.gate.ok:
                 try:
                     await self.p2.run_once()
                     wait = 3600.0 if self.p2.failed_roots == 0 else 300.0

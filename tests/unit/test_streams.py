@@ -293,3 +293,22 @@ async def test_a_tape_that_cannot_take_an_event_never_stops_the_state() -> None:
     s = MarketState(sink=BadSink(), now=lambda: T0)
     s.on_events("sip", [{"T": "q", "S": "A", "bp": 1, "ap": 2, "bs": 1, "as": 1, "t": "2026-11-30T15:00:00Z"}], T0)
     assert s.tape_errors == 1 and "A" in s.stock_quotes
+
+
+async def test_release_drops_only_what_was_not_wanted_again_and_unsubscribes_it() -> None:
+    codec = MsgpackCodec()
+    sock = FakeSocket([CONNECTED, AUTHED], codec)
+    ev, conn = Events(), ScriptedConnect([sock])
+    c = opra_client(KEY, SECRET, ev, None, connect=conn, sleep=Sleeps())
+    task = asyncio.create_task(c.run())
+    await wait_until(lambda: bool(ev.up))
+    a, b = "AAPL261218C00000100", "AAPL261218C00000200"
+    await c.want("quotes", [a, b])
+    mine = {s: t for s in (a, b) if (t := c.stamp("quotes", s)) is not None}
+    await c.want("quotes", [b])  # wanted again since (an engine, say): kept
+    assert await c.release("quotes", mine) == [a]
+    assert c.desired()["quotes"] == [b] and c.stamp("quotes", a) is None
+    assert {"action": "unsubscribe", "quotes": [a]} in sock.sent
+    assert await c.release("quotes", mine) == []  # a second release changes nothing
+    await c.stop()
+    await asyncio.wait_for(task, 5)
