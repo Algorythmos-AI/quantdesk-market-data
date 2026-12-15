@@ -6,6 +6,8 @@ import datetime as dt
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1368,6 +1370,58 @@ def test_the_bucket_check_is_off_only_when_the_owner_says_0(tmp_path: Path) -> N
         assert Settings.from_env({"QD_MD_TAPE_PRUNE_REMOTE_CHECK": raw}).tape_prune_remote_check is on
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7", tape_prune_remote_check=False)
     assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and not (tmp_path / "tape" / OLD).exists()
+
+
+class Slow(MemoryStore):
+    """The archive's store, with a HEAD that takes a while (a round trip to the bucket), counting how many are in
+    flight at once. `bad` names an object whose HEAD answers 404."""
+
+    def __init__(self, inner: MemoryStore, pause: float = 0.02, bad: str = "") -> None:
+        super().__init__()
+        self.objects, self.pause, self.bad = inner.objects, pause, bad
+        self.lock, self.now, self.peak, self.asked = threading.Lock(), 0, 0, 0
+
+    def head(self, bucket: str, key: str) -> Any:
+        with self.lock:
+            self.now += 1
+            self.asked += 1
+            self.peak = max(self.peak, self.now)
+        try:
+            time.sleep(self.pause)
+            return Reply(404) if key.endswith(f"/{self.bad}") and self.bad else super().head(bucket, key)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+def _many_parts(root: Path, parts: int) -> MemoryStore:
+    """One old session of `parts` parts and a later one, sealed and uploaded as the archive does it."""
+    r = rec(root)
+    store = MemoryStore()
+    for day in (OLD, "2026-11-30"):
+        for n in range(parts if day == OLD else 1):
+            r.record("opra", [{"T": "q", "n": n}], at(day))
+            r.flush()
+        assert r.seal(day) is not None
+        assert upload(root / day, store, BUCKET)["verified"]
+    return store
+
+
+def test_the_bucket_is_asked_about_many_objects_at_once_not_one_after_another(tmp_path: Path) -> None:
+    # 12-15: one HEAD at a time, the 68,785 files of one session outlasted the job's 30 minutes and nothing was pruned
+    slow = Slow(_many_parts(tmp_path, 120))
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists()
+    assert slow.asked == 121 and slow.peak >= 8  # every part and the manifest, asked in parallel
+
+
+def test_one_object_the_bucket_lacks_keeps_a_large_session_and_stops_the_asking(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 400)
+    before = tree(tmp_path / OLD)
+    slow = Slow(store, pause=0.01, bad="opra-0003.jsonl.gz")
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"]
+    assert _kept_whole(tmp_path, before) and slow.asked < 401  # what was queued after the miss was never asked
 
 
 def test_r2_head_reads_the_size_and_the_etag() -> None:

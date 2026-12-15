@@ -91,7 +91,8 @@ A session folder is deleted only when all of this holds; otherwise the whole ses
   `calendar` and `window`. Any other file, a symlink or a folder inside the session keeps it.
 
 - **The bucket.** With `--delete`, after the local checks pass and before anything is moved or unlinked, the bucket
-  is asked (a HEAD, with the archive's R2 credentials) for every file about to be deleted: the object at
+  is asked (a HEAD, with the archive's R2 credentials, up to 32 in flight at once) for every file about to be
+  deleted: the object at
   `tape/<session>/<file>` must exist (`PRUNE_REMOTE_MISSING`) with the receipt's size
   (`PRUNE_REMOTE_SIZE_MISMATCH`), and when its ETag is an md5 (one PUT, as the archive writes), the local file's md5
   (`PRUNE_REMOTE_CHECKSUM_MISMATCH`). A request that fails or an answer other than 200 or 404 keeps the session

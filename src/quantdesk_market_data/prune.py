@@ -15,9 +15,10 @@ session is removed only when ALL hold:
      parts with those hashes. The calendar mark (never uploaded) must say what the receipted manifest says. A file that
      nothing accounts for, a symlink, a folder, or one mismatch keeps the WHOLE session;
   4. when `run` is given a store (the command gives it one with `--delete` unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`),
-     the bucket confirms every file about to be unlinked: a HEAD per object, which must exist with the receipt's size
-     and, when the ETag is an md5, the local file's md5 (`remote_check`). Unreachable, or any other answer, keeps the
-     session. It is asked after the local checks and before the record, the move or any unlink.
+     the bucket confirms every file about to be unlinked: a HEAD per object, up to `REMOTE_WORKERS` in flight at
+     once, which must exist with the receipt's size and, when the ETag is an md5, the local file's md5
+     (`remote_check`). Unreachable, or any other answer, keeps the session. It is asked after the local checks and
+     before the record, the move or any unlink.
 
 Scope: the listing compares local files with the local receipt the archive job wrote after it uploaded and verified
 each object; it never contacts the bucket and reads no secret. Only the deleting run asks the bucket.
@@ -53,12 +54,15 @@ import json
 import os
 import re
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
 
 from quantdesk_market_data.archive import RECEIPTS, key_of
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
+from quantdesk_market_data.r2 import KEEPALIVE
 from quantdesk_market_data.tape import DEGRADED_MARK, MANIFEST, session_end, session_key
 from quantdesk_market_data.tapelock import tape_lock
 
@@ -70,6 +74,9 @@ _SESSION: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PART: Final = re.compile(r"[a-z]+-\d{4,}\.jsonl\.gz")
 _SHA: Final = re.compile(r"[0-9a-f]{64}")
 _MD5: Final = re.compile(r"[0-9a-f]{32}")
+# HEADs in flight at once in `remote_check`: the R2 client keeps this many connections alive (`r2.KEEPALIVE`), the
+# archive's largest pool
+REMOTE_WORKERS: Final = KEEPALIVE
 _DIR: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW
 
@@ -337,37 +344,67 @@ def examine(folder_fd: int, session: str, receipt: dict[str, Any] | None, bucket
 
 # ---- the bucket's own word ----
 def remote_check(
-    store: Remote, bucket: str, session: str, folder_fd: int, names: list[str], want: dict[str, tuple[str, int]]
+    store: Remote,
+    bucket: str,
+    session: str,
+    folder_fd: int,
+    names: list[str],
+    want: dict[str, tuple[str, int]],
+    workers: int = REMOTE_WORKERS,
 ) -> str | None:
     """None when the bucket holds every file in `names` (the calendar mark is never uploaded) at its receipted key,
     with the receipt's size and, when the ETag is an md5 (one PUT, as the archive writes), the local file's md5.
-    Otherwise the first reason, and nothing more is asked: a HEAD that raises or answers anything but 200 or 404
-    is `PRUNE_REMOTE_UNREACHABLE`; an answer without a plain size is `PRUNE_REMOTE_UNREADABLE`."""
-    for name in names:
-        if name == DEGRADED_MARK:
-            continue
-        if name not in want:
-            return "PRUNE_FILE_WITHOUT_RECEIPT"
-        try:
-            r = store.head(bucket, key_of(session, name))
-        except Exception:  # noqa: BLE001 — a network, TLS or proxy error: the bucket was not asked, so nothing is known
-            return "PRUNE_REMOTE_UNREACHABLE"
-        status, size, etag = getattr(r, "status", None), getattr(r, "size", None), getattr(r, "etag", None)
-        if status == 404:
-            return "PRUNE_REMOTE_MISSING"
-        if status != 200:
-            return "PRUNE_REMOTE_UNREACHABLE"
-        if isinstance(size, bool) or not isinstance(size, int):
-            return "PRUNE_REMOTE_UNREADABLE"
-        if size != want[name][1]:
-            return "PRUNE_REMOTE_SIZE_MISMATCH"
-        tag = (etag if isinstance(etag, str) else "").removeprefix("W/").strip('"').lower()
-        if _MD5.fullmatch(tag):
-            local = _md5(name, folder_fd)
-            if local is None:
-                return "PRUNE_UNREADABLE"
-            if local != tag:
-                return "PRUNE_REMOTE_CHECKSUM_MISMATCH"
+    Otherwise a reason: a HEAD that raises or answers anything but 200 or 404 is `PRUNE_REMOTE_UNREACHABLE`; an answer
+    without a plain size is `PRUNE_REMOTE_UNREADABLE`.
+
+    Up to `workers` HEADs are in flight at once (one at a time, a session of tens of thousands of parts outlasted the
+    job). The first failure stops the asking: what was not yet asked is skipped, and the reason returned is that of
+    the earliest file in `names` found failing. A file without a receipt is refused before anything is asked."""
+    todo = [n for n in names if n != DEGRADED_MARK]
+    if any(n not in want for n in todo):
+        return "PRUNE_FILE_WITHOUT_RECEIPT"
+    if not todo:
+        return None
+    stop = threading.Event()
+    found: dict[int, str] = {}
+
+    def ask(i: int, name: str) -> None:
+        if stop.is_set():
+            return
+        why = _confirm(store, bucket, session, folder_fd, name, want[name][1])
+        if why:
+            found[i] = why
+            stop.set()
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
+        jobs = [pool.submit(ask, i, n) for i, n in enumerate(todo)]
+        for job in jobs:
+            job.result()  # an error that is not the bucket's answer is raised, as it was when asked one by one
+    return found[min(found)] if found else None
+
+
+def _confirm(store: Remote, bucket: str, session: str, folder_fd: int, name: str, size_wanted: int) -> str | None:
+    """One file: None when the bucket holds it with the receipt's size (and its md5, when the ETag is one)."""
+    try:
+        r = store.head(bucket, key_of(session, name))
+    except Exception:  # noqa: BLE001 — a network, TLS or proxy error: the bucket was not asked, so nothing is known
+        return "PRUNE_REMOTE_UNREACHABLE"
+    status, size, etag = getattr(r, "status", None), getattr(r, "size", None), getattr(r, "etag", None)
+    if status == 404:
+        return "PRUNE_REMOTE_MISSING"
+    if status != 200:
+        return "PRUNE_REMOTE_UNREACHABLE"
+    if isinstance(size, bool) or not isinstance(size, int):
+        return "PRUNE_REMOTE_UNREADABLE"
+    if size != size_wanted:
+        return "PRUNE_REMOTE_SIZE_MISMATCH"
+    tag = (etag if isinstance(etag, str) else "").removeprefix("W/").strip('"').lower()
+    if _MD5.fullmatch(tag):
+        local = _md5(name, folder_fd)
+        if local is None:
+            return "PRUNE_UNREADABLE"
+        if local != tag:
+            return "PRUNE_REMOTE_CHECKSUM_MISMATCH"
     return None
 
 
@@ -424,7 +461,8 @@ class Outcome:
 
 
 class Remote(Protocol):
-    """What the prune asks of the bucket: an object's size and ETag (`r2.R2.head`)."""
+    """What the prune asks of the bucket: an object's size and ETag (`r2.R2.head`). It is called from several threads
+    at once (`remote_check`), as the archive calls it."""
 
     def head(self, bucket: str, key: str) -> Any: ...
 
