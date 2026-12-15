@@ -733,6 +733,16 @@ class Service:
     def entitlement(self) -> dict[str, Any]:
         return self.gate.as_json()
 
+    def streams_view(self) -> dict[str, Any]:
+        """The streams' subscription counts and P2's holdings: counts, times and the configured P2 roots; no contract
+        symbol, no price. Always answered."""
+        return {
+            "sip": self.sip.status() if self.sip is not None else None,
+            "opra": self.opra.status() if self.opra is not None else None,
+            "p2": self.p2.view() if self.p2 is not None else None,
+            "served_at": _iso(self._now()),
+        }
+
     def budget_view(self) -> dict[str, Any]:
         s = self.budget.snapshot()
         s["last_rate_headers"] = dict(self.rest.last_rate_headers)
