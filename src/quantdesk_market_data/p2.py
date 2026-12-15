@@ -58,11 +58,11 @@ class P2Subscriber:
 
     async def run_once(self) -> None:
         """Idempotent: `want` of a symbol already wanted only refreshes its place. A failing root is skipped."""
-        if self.sip is not None:
-            await self.sip.want("quotes", self.symbols)
-            await self.sip.want("trades", self.symbols)
         failed, done = 0, False
         try:
+            if self.sip is not None:
+                await self.sip.want("quotes", self.symbols)
+                await self.sip.want("trades", self.symbols)
             for root in self.symbols:
                 if self.opra is None:
                     break

@@ -629,3 +629,15 @@ async def test_a_pass_that_stops_part_way_counts_every_root_as_failed() -> None:
         await sub.run_once()
     v = sub.view()
     assert v["failed_roots"] == 2 and v["last_run_at"] == first
+
+
+async def test_a_pass_that_stops_at_the_stock_stream_counts_every_root_as_failed() -> None:
+    class Breaks(Wants):
+        async def want(self, channel: str, symbols: Any) -> list[str]:
+            raise RuntimeError("socket closed")
+
+    rest = make_rest(MockData(moving_chain([[9900, 10000, 10100]], [100.0])))
+    sub = P2Subscriber(("AAA", "BBB"), 3, rest, Breaks(), Wants(), now=lambda: T0)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError):
+        await sub.run_once()
+    assert sub.view()["failed_roots"] == 2 and sub.view()["last_run_at"] is None
