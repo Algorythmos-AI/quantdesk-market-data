@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable
-from typing import Final
+from typing import Any, Final
 
 from quantdesk_core.clock import ET
 from quantdesk_core.errors import FailClosedError
@@ -37,6 +37,7 @@ class P2Subscriber:
         self.failed_roots = 0
         # root -> channel -> contract -> the stamp of P2's own want: what to release once a refresh no longer picks it
         self._held: dict[str, dict[str, dict[str, int]]] = {}
+        self.last_run_at: dt.datetime | None = None
 
     async def contracts(self, root: str) -> list[str]:
         q = await self.rest.stock_latest_quote(root, STOCK_FEED)
@@ -72,6 +73,19 @@ class P2Subscriber:
             if occ:
                 await self._refresh(root, occ)
                 self.option_symbols += len(occ)
+        self.last_run_at = self._now()
+
+    def view(self) -> dict[str, Any]:
+        """What each root holds now (its quote contracts, counts only), the roots the last pass could not refresh,
+        and when the last pass ended. Served by `GET /streams`."""
+        per_root = {r: len(self._held.get(r, {}).get("quotes", {})) for r in self.symbols}
+        return {
+            "roots": len(self.symbols),
+            "contracts_held": sum(per_root.values()),
+            "per_root": per_root,
+            "failed_roots": self.failed_roots,
+            "last_run_at": self.last_run_at.astimezone(dt.UTC).isoformat() if self.last_run_at else None,
+        }
 
     async def _refresh(self, root: str, occ: list[str]) -> None:
         """Want this refresh's contracts, then release the ones the last refresh of this root picked and this one does

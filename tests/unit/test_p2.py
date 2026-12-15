@@ -556,3 +556,44 @@ async def test_a_failed_refresh_keeps_the_previous_contracts() -> None:
     fail["on"] = True
     await sub.run_once()
     assert sub.failed_roots == 1 and opra.released == {} and len(opra.stamps["quotes"]) == 3
+
+
+async def test_the_p2_view_counts_what_each_root_holds_now() -> None:
+    ok = moving_chain([[9900, 10000, 10100], [10100, 10200, 10300, 10400]], [100.0, 102.0])
+    fail = {"on": False}
+
+    def h(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(500) if fail["on"] and "options" in r.url.path else ok(r)
+
+    sub = P2Subscriber(("AAA",), 3, make_rest(MockData(h)), Wants(), Wants(), now=lambda: T0)  # type: ignore[arg-type]
+    assert sub.view() == {
+        "roots": 1,
+        "contracts_held": 0,
+        "per_root": {"AAA": 0},
+        "failed_roots": 0,
+        "last_run_at": None,
+    }
+    await sub.run_once()
+    await sub.run_once()  # the price moved: three new contracts, the old ones released, still three held
+    v = sub.view()
+    assert v == {
+        "roots": 1,
+        "contracts_held": 3,
+        "per_root": {"AAA": 3},
+        "failed_roots": 0,
+        "last_run_at": T0.astimezone(dt.UTC).isoformat(),
+    }
+    fail["on"] = True
+    await sub.run_once()
+    assert sub.view()["per_root"] == {"AAA": 3} and sub.view()["failed_roots"] == 1
+
+
+async def test_streams_answers_with_counts_whatever_the_gate_says(tmp_path: Path) -> None:
+    svc, _, _ = make_service(tmp_path, data_handler(sip_status=403))
+    await svc.gate.probe()
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
+    r = await c.get("/streams")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    assert r.json() == {"sip": None, "opra": None, "p2": None, "served_at": T0.astimezone(dt.UTC).isoformat()}
+    svc.p2 = P2Subscriber(("AAA", "BBB"), 3, make_rest(MockData(data_handler())), Wants(), Wants(), now=lambda: T0)  # type: ignore[arg-type]
+    assert (await c.get("/streams")).json()["p2"]["per_root"] == {"AAA": 0, "BBB": 0}

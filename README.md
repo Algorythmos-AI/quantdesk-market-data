@@ -142,7 +142,7 @@ held one as `present=no partial=yes`, or `present=no held=yes` when nothing was 
 ### calendar: degraded
 
 With no validated broker calendar (execution's relay is not deployed yet, or is down) the service does not stop: the
-entitlement probes, both streams, the tape, the archive job, the heartbeat and `/entitlement`, `/budget`, `/health`
+entitlement probes, both streams, the tape, the archive job, the heartbeat and `/entitlement`, `/budget`, `/streams`, `/health`
 all run. Every engine-facing data route answers `503 CALENDAR_UNAVAILABLE`. `/health` is `degraded` (the `calendar`
 check is `down`, a `recording_window` check says the fixed window is in use). The tape and the report use a
 fixed 04:00-20:00 New York window on every date (no weekday guess), and each session folder written meanwhile has
