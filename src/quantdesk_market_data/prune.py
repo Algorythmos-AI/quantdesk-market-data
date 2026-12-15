@@ -359,7 +359,8 @@ def remote_check(
 
     Up to `workers` HEADs are in flight at once (one at a time, a session of tens of thousands of parts outlasted the
     job). The first failure stops the asking: what was not yet asked is skipped, and the reason returned is that of
-    the earliest file in `names` found failing. A file without a receipt is refused before anything is asked."""
+    the earliest file in `names` found failing (with several failing, which are found first can differ from run to
+    run; the session is kept either way). A file without a receipt is refused before anything is asked."""
     todo = [n for n in names if n != DEGRADED_MARK]
     if any(n not in want for n in todo):
         return "PRUNE_FILE_WITHOUT_RECEIPT"
@@ -371,15 +372,22 @@ def remote_check(
     def ask(i: int, name: str) -> None:
         if stop.is_set():
             return
-        why = _confirm(store, bucket, session, folder_fd, name, want[name][1])
+        try:
+            why = _confirm(store, bucket, session, folder_fd, name, want[name][1])
+        except BaseException:
+            stop.set()  # an error that is not the bucket's answer: nothing more is asked, and it is raised below
+            raise
         if why:
-            found[i] = why
+            found[i] = why  # recorded before the stop, so no file is skipped while `found` is still empty
             stop.set()
 
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo))))
+    try:
         jobs = [pool.submit(ask, i, n) for i, n in enumerate(todo)]
         for job in jobs:
             job.result()  # an error that is not the bucket's answer is raised, as it was when asked one by one
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     return found[min(found)] if found else None
 
 

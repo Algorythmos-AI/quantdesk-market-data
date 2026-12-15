@@ -21,7 +21,7 @@ from quantdesk_market_data.__main__ import _prune, main
 from quantdesk_market_data.archive import RECEIPTS, sealed, upload, upload_all
 from quantdesk_market_data.errors import PruneRefused
 from quantdesk_market_data.logs import JsonFormatter
-from quantdesk_market_data.prune import PRUNING, retention_days, run
+from quantdesk_market_data.prune import PRUNING, REMOTE_WORKERS, retention_days, run
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import DEGRADED_MARK, HEAD, MANIFEST, sha256_file
 from tests.unit.test_tape import MemoryStore, Reply, rec
@@ -1421,7 +1421,35 @@ def test_one_object_the_bucket_lacks_keeps_a_large_session_and_stops_the_asking(
     slow = Slow(store, pause=0.01, bad="opra-0003.jsonl.gz")
     got = _remote(tmp_path, slow)
     assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"]
-    assert _kept_whole(tmp_path, before) and slow.asked < 401  # what was queued after the miss was never asked
+    assert _kept_whole(tmp_path, before) and slow.asked <= 4 * REMOTE_WORKERS  # what was queued after it: never asked
+
+
+def test_an_error_that_is_not_the_buckets_answer_stops_the_asking_and_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_market_data import prune as mod
+
+    store = _many_parts(tmp_path, 400)
+    before = tree(tmp_path / OLD)
+    slow, real = Slow(store, pause=0.01), mod._confirm
+
+    def confirm(store: Any, bucket: str, session: str, folder_fd: int, name: str, size: int) -> str | None:
+        if name == "opra-0003.jsonl.gz":
+            raise RuntimeError("not the bucket's answer")
+        return real(store, bucket, session, folder_fd, name, size)
+
+    monkeypatch.setattr(mod, "_confirm", confirm)
+    with pytest.raises(RuntimeError):
+        _remote(tmp_path, slow)
+    assert tree(tmp_path / OLD) == before and slow.asked <= 4 * REMOTE_WORKERS
+
+
+def test_with_several_objects_wrong_the_earliest_found_gives_the_reason(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 3)
+    del store.objects[_key("opra-0003.jsonl.gz")]
+    store.objects[_key("opra-0001.jsonl.gz")] += b" "
+    got = _remote(tmp_path, Slow(store, pause=0.0))
+    assert got[OLD].codes == ["PRUNE_REMOTE_SIZE_MISMATCH"]  # opra-0001 comes first in the names; both are asked
 
 
 def test_r2_head_reads_the_size_and_the_etag() -> None:
