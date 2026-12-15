@@ -6,6 +6,8 @@ import datetime as dt
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,7 @@ from quantdesk_market_data.__main__ import _prune, main
 from quantdesk_market_data.archive import RECEIPTS, sealed, upload, upload_all
 from quantdesk_market_data.errors import PruneRefused
 from quantdesk_market_data.logs import JsonFormatter
-from quantdesk_market_data.prune import PRUNING, retention_days, run
+from quantdesk_market_data.prune import PRUNING, REMOTE_WORKERS, retention_days, run
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import DEGRADED_MARK, HEAD, MANIFEST, sha256_file
 from tests.unit.test_tape import MemoryStore, Reply, rec
@@ -1368,6 +1370,116 @@ def test_the_bucket_check_is_off_only_when_the_owner_says_0(tmp_path: Path) -> N
         assert Settings.from_env({"QD_MD_TAPE_PRUNE_REMOTE_CHECK": raw}).tape_prune_remote_check is on
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7", tape_prune_remote_check=False)
     assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and not (tmp_path / "tape" / OLD).exists()
+
+
+class Slow(MemoryStore):
+    """The archive's store, with a HEAD that takes a while (a round trip to the bucket), counting how many are in
+    flight at once. `bad` names an object whose HEAD answers 404."""
+
+    def __init__(self, inner: MemoryStore, pause: float = 0.02, bad: str = "") -> None:
+        super().__init__()
+        self.objects, self.pause, self.bad = inner.objects, pause, bad
+        self.lock, self.now, self.peak, self.asked = threading.Lock(), 0, 0, 0
+
+    def head(self, bucket: str, key: str) -> Any:
+        with self.lock:
+            self.now += 1
+            self.asked += 1
+            self.peak = max(self.peak, self.now)
+        try:
+            time.sleep(self.pause)
+            return Reply(404) if key.endswith(f"/{self.bad}") and self.bad else super().head(bucket, key)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+def _many_parts(root: Path, parts: int) -> MemoryStore:
+    """One old session of `parts` parts and a later one, sealed and uploaded as the archive does it."""
+    r = rec(root)
+    store = MemoryStore()
+    for day in (OLD, "2026-11-30"):
+        for n in range(parts if day == OLD else 1):
+            r.record("opra", [{"T": "q", "n": n}], at(day))
+            r.flush()
+        assert r.seal(day) is not None
+        assert upload(root / day, store, BUCKET)["verified"]
+    return store
+
+
+def test_the_bucket_is_asked_about_many_objects_at_once_not_one_after_another(tmp_path: Path) -> None:
+    # 12-15: one HEAD at a time, the 68,785 files of one session outlasted the job's 30 minutes and nothing was pruned
+    slow = Slow(_many_parts(tmp_path, 120))
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists()
+    assert slow.asked == 121 and slow.peak >= 8  # every part and the manifest, asked in parallel
+
+
+def test_one_object_the_bucket_lacks_keeps_a_large_session_and_stops_the_asking(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 400)
+    before = tree(tmp_path / OLD)
+    slow = Slow(store, pause=0.01, bad="opra-0003.jsonl.gz")
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"]
+    assert _kept_whole(tmp_path, before) and slow.asked <= 4 * REMOTE_WORKERS  # what was queued after it: never asked
+
+
+def test_an_error_that_is_not_the_buckets_answer_stops_the_asking_and_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_market_data import prune as mod
+
+    store = _many_parts(tmp_path, 400)
+    before = tree(tmp_path / OLD)
+    slow, real = Slow(store, pause=0.01), mod._confirm
+
+    def confirm(store: Any, bucket: str, session: str, folder_fd: int, name: str, size: int) -> str | None:
+        if name == "opra-0003.jsonl.gz":
+            raise RuntimeError("not the bucket's answer")
+        return real(store, bucket, session, folder_fd, name, size)
+
+    monkeypatch.setattr(mod, "_confirm", confirm)
+    with pytest.raises(RuntimeError):
+        _remote(tmp_path, slow)
+    assert tree(tmp_path / OLD) == before and slow.asked <= 4 * REMOTE_WORKERS
+
+
+def test_only_a_bounded_window_of_heads_is_queued_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the job runs under a 256M memory cap: a queued request for each of 68,785 files would not fit beside the receipt
+    import concurrent.futures as cf
+
+    from quantdesk_market_data import prune as mod
+
+    seen = {"now": 0, "peak": 0}
+    lock = threading.Lock()
+
+    class Counting(cf.ThreadPoolExecutor):
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            with lock:
+                seen["now"] += 1
+                seen["peak"] = max(seen["peak"], seen["now"])
+            job = super().submit(fn, *args, **kwargs)
+
+            def done(_: Any) -> None:
+                with lock:
+                    seen["now"] -= 1
+
+            job.add_done_callback(done)
+            return job
+
+    monkeypatch.setattr(mod, "ThreadPoolExecutor", Counting)
+    slow = Slow(_many_parts(tmp_path, 600), pause=0.002)
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "deleted" and slow.asked == 601
+    assert seen["peak"] <= 4 * REMOTE_WORKERS
+
+
+def test_with_several_objects_wrong_the_earliest_found_gives_the_reason(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 3)
+    del store.objects[_key("opra-0003.jsonl.gz")]
+    store.objects[_key("opra-0001.jsonl.gz")] += b" "
+    got = _remote(tmp_path, Slow(store, pause=0.0))
+    assert got[OLD].codes == ["PRUNE_REMOTE_SIZE_MISMATCH"]  # opra-0001 comes first in the names; both are asked
 
 
 def test_r2_head_reads_the_size_and_the_etag() -> None:
