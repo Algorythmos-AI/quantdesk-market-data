@@ -55,7 +55,7 @@ import os
 import re
 import stat
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -77,6 +77,7 @@ _MD5: Final = re.compile(r"[0-9a-f]{32}")
 # HEADs in flight at once in `remote_check`: the R2 client keeps this many connections alive (`r2.KEEPALIVE`), the
 # archive's largest pool
 REMOTE_WORKERS: Final = KEEPALIVE
+REMOTE_WINDOW: Final = 4  # HEADs queued at once, per worker: never one per file of a session (the job's memory cap)
 _DIR: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW
 
@@ -381,11 +382,20 @@ def remote_check(
             found[i] = why  # recorded before the stop, so no file is skipped while `found` is still empty
             stop.set()
 
-    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo))))
+    size = max(1, min(workers, len(todo)))
+    pool = ThreadPoolExecutor(max_workers=size)
+    queued: set[Future[None]] = set()
     try:
-        jobs = [pool.submit(ask, i, n) for i, n in enumerate(todo)]
-        for job in jobs:
-            job.result()  # an error that is not the bucket's answer is raised, as it was when asked one by one
+        for i, name in enumerate(todo):
+            if stop.is_set():
+                break
+            if len(queued) >= REMOTE_WINDOW * size:  # a bounded queue: the job runs under a memory cap
+                done, queued = wait(queued, return_when=FIRST_COMPLETED)
+                for job in done:
+                    job.result()  # an error that is not the bucket's answer is raised, as when asked one by one
+            queued.add(pool.submit(ask, i, name))
+        for job in queued:
+            job.result()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
     return found[min(found)] if found else None

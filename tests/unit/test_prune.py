@@ -1444,6 +1444,36 @@ def test_an_error_that_is_not_the_buckets_answer_stops_the_asking_and_is_raised(
     assert tree(tmp_path / OLD) == before and slow.asked <= 4 * REMOTE_WORKERS
 
 
+def test_only_a_bounded_window_of_heads_is_queued_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the job runs under a 256M memory cap: a queued request for each of 68,785 files would not fit beside the receipt
+    import concurrent.futures as cf
+
+    from quantdesk_market_data import prune as mod
+
+    seen = {"now": 0, "peak": 0}
+    lock = threading.Lock()
+
+    class Counting(cf.ThreadPoolExecutor):
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            with lock:
+                seen["now"] += 1
+                seen["peak"] = max(seen["peak"], seen["now"])
+            job = super().submit(fn, *args, **kwargs)
+
+            def done(_: Any) -> None:
+                with lock:
+                    seen["now"] -= 1
+
+            job.add_done_callback(done)
+            return job
+
+    monkeypatch.setattr(mod, "ThreadPoolExecutor", Counting)
+    slow = Slow(_many_parts(tmp_path, 600), pause=0.002)
+    got = _remote(tmp_path, slow)
+    assert got[OLD].action == "deleted" and slow.asked == 601
+    assert seen["peak"] <= 4 * REMOTE_WORKERS
+
+
 def test_with_several_objects_wrong_the_earliest_found_gives_the_reason(tmp_path: Path) -> None:
     store = _many_parts(tmp_path, 3)
     del store.objects[_key("opra-0003.jsonl.gz")]
