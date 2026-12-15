@@ -356,6 +356,7 @@ class StreamClient:
 
     async def _close(self) -> None:
         ws, self._ws, self._live = self._ws, None, False
+        self.subscribed = {}  # a closed socket carries nothing; the next acknowledgement says what it carries again
         if ws is not None:
             try:
                 await ws.close()
@@ -502,8 +503,8 @@ class StreamClient:
             "last_error": self.last_error,
             "last_message_at": self.last_message_at.isoformat() if self.last_message_at else None,
             "quotes_subscribed": len(self.subscribed.get("quotes", [])),
-            # counts only, never a symbol: what the host last acknowledged, and what the service wants (which the
-            # host's next acknowledgement should match, the always-subscribed `*` channels aside)
+            # counts only, never a symbol: what the host acknowledged on the socket that is open now (empty while
+            # none is), and what the service wants
             "subscribed": {c: len(v) for c, v in sorted(self.subscribed.items()) if v},
             "wanted": {c: len(v) for c, v in sorted(self._wanted.items()) if v},
         }

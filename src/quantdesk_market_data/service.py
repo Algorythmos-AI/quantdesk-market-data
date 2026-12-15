@@ -734,7 +734,8 @@ class Service:
         return self.gate.as_json()
 
     def streams_view(self) -> dict[str, Any]:
-        """The streams' subscription counts and P2's holdings: counts and times only, no symbol. Always answered."""
+        """The streams' subscription counts and P2's holdings: counts, times and the configured P2 roots; no contract
+        symbol, no price. Always answered."""
         return {
             "sip": self.sip.status() if self.sip is not None else None,
             "opra": self.opra.status() if self.opra is not None else None,

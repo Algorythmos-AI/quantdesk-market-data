@@ -323,7 +323,7 @@ async def test_status_counts_what_the_host_acknowledged_and_what_is_wanted_and_n
     c = opra_client(KEY, SECRET, ev, None, connect=conn, sleep=Sleeps())
     task = asyncio.create_task(c.run())
     await wait_until(lambda: bool(ev.up))
-    a, b = "AAPL261218C00000100", "AAPL261218C00000200"
+    a, b = "AAA261218C00000100", "AAA261218C00000200"
     await c.want("quotes", [a, b])
     await c.want("trades", [a])
     assert c.status()["subscribed"] == {}  # nothing is counted as subscribed before the host says so
@@ -334,6 +334,8 @@ async def test_status_counts_what_the_host_acknowledged_and_what_is_wanted_and_n
     await c.release("quotes", {a: c.stamp("quotes", a) or 0})
     assert c.status()["wanted"] == {"quotes": 1, "trades": 1}
     assert c.status()["subscribed"] == {"quotes": 2, "trades": 1}  # until the host acknowledges the change
-    assert "AAPL" not in json.dumps(c.status())
+    assert "AAA" not in json.dumps(c.status())
+    await c._close()  # the socket drops: what the host acknowledged on it no longer holds
+    assert c.status()["subscribed"] == {} and c.status()["wanted"] == {"quotes": 1, "trades": 1}
     await c.stop()
     await asyncio.wait_for(task, 5)

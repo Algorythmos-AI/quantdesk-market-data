@@ -236,7 +236,8 @@ entitlement gate, by route class (`news`, `corporate_actions`), since the servic
 
 ## `GET /streams`
 
-Answered even when the gate is closed or the calendar is degraded. Counts and times only: no symbol, no contract.
+Answered even when the gate is closed or the calendar is degraded. Counts, times and the configured P2 roots
+only: no contract symbol, no price.
 
 ```json
 {
@@ -253,12 +254,16 @@ Answered even when the gate is closed or the calendar is degraded. Counts and ti
 }
 ```
 
-`subscribed` counts, per channel, the symbols in the data host's latest subscription acknowledgement: what the stream
-really carries. `wanted` counts what the service has asked for (P2 and engines together; on SIP the `*` halt
-channels are not in it). The two match once the host has acknowledged the last change. `last_error` is a reason code.
-`p2` is null when no P2 symbols are configured; `per_root` counts the option quote contracts each configured root
-holds now (a root whose refresh failed keeps its previous ones and is counted in `failed_roots`; one never refreshed
-holds 0); `last_run_at` is when the last pass ended. A stream that is not started is null.
+`subscribed` counts, per channel, the symbols in the data host's subscription acknowledgement on the socket that is
+open now: what the stream really carries. It is empty while no socket is open (`state` other than `live`), until the
+host acknowledges again. `wanted` counts what the service has asked for (P2 and engines together; on SIP the `*` halt
+channels are not in it, and the host's acknowledgement may list channels the service never asks for). `last_error` is
+the reason code of the last disconnect and stays after a reconnect.
+`p2` is null when no P2 symbols are configured. `per_root` counts, by configured root, the option quote contracts P2
+picked for it that are still on the stream: one an engine's wants evicted (the quote cap) is not counted. A root whose
+refresh failed keeps its previous contracts and is counted in `failed_roots`; one whose chain came back empty keeps
+its previous ones and is not; one never refreshed holds 0. A pass that stopped part-way counts every root as failed.
+`last_run_at` is when the last pass that finished ended.
 
 ## `GET /health`
 

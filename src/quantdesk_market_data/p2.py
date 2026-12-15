@@ -61,24 +61,31 @@ class P2Subscriber:
         if self.sip is not None:
             await self.sip.want("quotes", self.symbols)
             await self.sip.want("trades", self.symbols)
-        self.failed_roots = 0
-        for root in self.symbols:
-            if self.opra is None:
-                break
-            try:
-                occ = await self.contracts(root)
-            except FailClosedError:
-                self.failed_roots += 1
-                continue
-            if occ:
-                await self._refresh(root, occ)
-                self.option_symbols += len(occ)
-        self.last_run_at = self._now()
+        failed, done = 0, False
+        try:
+            for root in self.symbols:
+                if self.opra is None:
+                    break
+                try:
+                    occ = await self.contracts(root)
+                except FailClosedError:
+                    failed += 1
+                    continue
+                if occ:
+                    await self._refresh(root, occ)
+                    self.option_symbols += len(occ)
+            done = True
+        finally:
+            # a pass that stopped part-way refreshed nothing it can vouch for: every root counts as failed, and
+            # `last_run_at` stays the end of the last pass that finished
+            self.failed_roots = failed if done else len(self.symbols)
+            if done:
+                self.last_run_at = self._now()
 
     def view(self) -> dict[str, Any]:
-        """What each root holds now (its quote contracts, counts only), the roots the last pass could not refresh,
-        and when the last pass ended. Served by `GET /streams`."""
-        per_root = {r: len(self._held.get(r, {}).get("quotes", {})) for r in self.symbols}
+        """What each root holds now (its quote contracts still on the stream, counted; no contract symbol), the roots
+        the last pass could not refresh, and when the last pass ended. Served by `GET /streams`."""
+        per_root = {r: self._still_held(r) for r in self.symbols}
         return {
             "roots": len(self.symbols),
             "contracts_held": sum(per_root.values()),
@@ -86,6 +93,13 @@ class P2Subscriber:
             "failed_roots": self.failed_roots,
             "last_run_at": self.last_run_at.astimezone(dt.UTC).isoformat() if self.last_run_at else None,
         }
+
+    def _still_held(self, root: str) -> int:
+        """P2's quote contracts for `root` that the stream still wants: one an engine's wants evicted (the quote cap)
+        is gone even though P2 picked it, and one an engine wanted since is still on the stream."""
+        if self.opra is None:
+            return 0
+        return sum(1 for s in self._held.get(root, {}).get("quotes", {}) if self.opra.stamp("quotes", s) is not None)
 
     async def _refresh(self, root: str, occ: list[str]) -> None:
         """Want this refresh's contracts, then release the ones the last refresh of this root picked and this one does
