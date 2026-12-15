@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
+import msgpack
 import pytest
 
 from quantdesk_market_data.errors import FeedNotNamed, FeedPaused
@@ -310,5 +312,30 @@ async def test_release_drops_only_what_was_not_wanted_again_and_unsubscribes_it(
     assert c.desired()["quotes"] == [b] and c.stamp("quotes", a) is None
     assert {"action": "unsubscribe", "quotes": [a]} in sock.sent
     assert await c.release("quotes", mine) == []  # a second release changes nothing
+    await c.stop()
+    await asyncio.wait_for(task, 5)
+
+
+async def test_status_counts_what_the_host_acknowledged_and_what_is_wanted_and_names_no_symbol() -> None:
+    codec = MsgpackCodec()
+    sock = FakeSocket([CONNECTED, AUTHED], codec)
+    ev, conn = Events(), ScriptedConnect([sock])
+    c = opra_client(KEY, SECRET, ev, None, connect=conn, sleep=Sleeps())
+    task = asyncio.create_task(c.run())
+    await wait_until(lambda: bool(ev.up))
+    a, b = "AAA261218C00000100", "AAA261218C00000200"
+    await c.want("quotes", [a, b])
+    await c.want("trades", [a])
+    assert c.status()["subscribed"] == {}  # nothing is counted as subscribed before the host says so
+    assert c.status()["wanted"] == {"quotes": 2, "trades": 1}
+    c._on_frame(msgpack.packb([{"T": "subscription", "quotes": [a, b], "trades": [a]}]))
+    s = c.status()
+    assert s["subscribed"] == {"quotes": 2, "trades": 1} and s["quotes_subscribed"] == 2
+    await c.release("quotes", {a: c.stamp("quotes", a) or 0})
+    assert c.status()["wanted"] == {"quotes": 1, "trades": 1}
+    assert c.status()["subscribed"] == {"quotes": 2, "trades": 1}  # until the host acknowledges the change
+    assert "AAA" not in json.dumps(c.status())
+    await c._close()  # the socket drops: what the host acknowledged on it no longer holds
+    assert c.status()["subscribed"] == {} and c.status()["wanted"] == {"quotes": 1, "trades": 1}
     await c.stop()
     await asyncio.wait_for(task, 5)

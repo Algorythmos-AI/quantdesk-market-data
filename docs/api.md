@@ -234,6 +234,37 @@ owner. `forbidden_by_route` counts the 403 answers of the data host on the route
 entitlement gate, by route class (`news`, `corporate_actions`), since the service started. A 503 answered from the
 5-minute cache is not a data-host answer and is not counted.
 
+## `GET /streams`
+
+Answered even when the gate is closed or the calendar is degraded. Counts, times and the configured P2 roots
+only: no contract symbol, no price.
+
+```json
+{
+  "sip":  {"state": "live", "connects": 1, "open_sockets": 1, "last_error": null,
+           "last_message_at": "2026-12-15T14:31:02.120000+00:00", "quotes_subscribed": 10,
+           "subscribed": {"lulds": 1, "quotes": 10, "statuses": 1, "trades": 10},
+           "wanted": {"quotes": 10, "trades": 10}},
+  "opra": {"state": "live", "connects": 1, "open_sockets": 1, "last_error": null,
+           "last_message_at": "2026-12-15T14:31:02.480000+00:00", "quotes_subscribed": 400,
+           "subscribed": {"quotes": 400, "trades": 400}, "wanted": {"quotes": 400, "trades": 400}},
+  "p2":   {"roots": 10, "contracts_held": 400, "per_root": {"AAA": 40, "BBB": 40}, "failed_roots": 0,
+           "last_run_at": "2026-12-15T14:41:13.900000+00:00"},
+  "served_at": "2026-12-15T14:45:00+00:00"
+}
+```
+
+`subscribed` counts, per channel, the symbols in the data host's subscription acknowledgement on the socket that is
+open now: what the stream really carries. It is empty while no socket is open (`state` other than `live`), until the
+host acknowledges again. `wanted` counts what the service has asked for (P2 and engines together; on SIP the `*` halt
+channels are not in it, and the host's acknowledgement may list channels the service never asks for). `last_error` is
+the reason code of the last disconnect and stays after a reconnect.
+`p2` is null when no P2 symbols are configured. `per_root` counts, by configured root, the option quote contracts P2
+picked for it that are still on the stream: one an engine's wants evicted (the quote cap) is not counted. A root whose
+refresh failed keeps its previous contracts and is counted in `failed_roots`; one whose chain came back empty keeps
+its previous ones and is not; one never refreshed holds 0. A pass that stopped part-way counts every root as failed.
+`last_run_at` is when the last pass that finished ended.
+
 ## `GET /health`
 
 The `quantdesk/health@1` contract (`contracts/health.schema.json`), validated before it is sent. `200` for `ok` and
@@ -257,7 +288,7 @@ With no validated calendar the `calendar` check is `down` (code `CALENDAR_UNAVAI
 (HTTP 200): it still streams, records and reports, and the heartbeat to the api carries this same document. Any other
 `down` check makes the service `down` as before. While degraded, every route in rule 3 above answers
 `503 CALENDAR_UNAVAILABLE` (after the entitlement check, so an unproven entitlement is still reported first), and
-`POST /arrival` writes nothing. `/entitlement`, `/budget` and `/health` always answer. A calendar that validates ends
+`POST /arrival` writes nothing. `/entitlement`, `/budget`, `/streams` and `/health` always answer. A calendar that validates ends
 the state.
 
 ## Streams are not part of the API

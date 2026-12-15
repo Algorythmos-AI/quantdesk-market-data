@@ -181,6 +181,9 @@ def make_app(service: Service) -> Starlette:
     async def budget(_: Request) -> Response:
         return _ok(service.budget_view())
 
+    async def streams(_: Request) -> Response:
+        return _ok(service.streams_view())
+
     async def health(_: Request) -> Response:
         # The body is the health contract and nothing else (the api validates it); the loop-lag numbers ride as headers.
         doc = service.health()
@@ -204,6 +207,7 @@ def make_app(service: Service) -> Starlette:
             Route("/calendar", calendar),
             Route("/entitlement", entitlement),
             Route("/budget", budget),
+            Route("/streams", streams),
             Route("/health", health),
         ]
     )
