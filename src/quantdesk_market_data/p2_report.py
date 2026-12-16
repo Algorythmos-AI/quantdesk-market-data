@@ -3,13 +3,21 @@ lines of counts, percentages, HTTP statuses and reason codes: never a symbol, a 
 
 Sources, all under the data directory: the per-day ledger the service writes (`p2/<day>.jsonl`: heartbeats with the
 stream states, REST 429s, entitlement probes), the 06:30 probe job's `entitlement/<day>.json`, and the tape folders
-`tape/<day>` (17:00 the evening before to 17:00) and `tape/<day+1>` (17:00 to 20:00). Day = New York date."""
+`tape/<day>` (17:00 the evening before to 17:00) and `tape/<day+1>` (17:00 to 20:00). Day = New York date.
+
+Tape rows come from the sealed manifest, never from reading the parts again: `seal` counts every part's rows once
+(gunzip, raising on a bad part) and records each part's sha256 and size beside the count. The report checks that the
+folder holds exactly the manifest's parts at the manifest's sizes and that the per-part rows add up to the manifest's
+total; then the counts are exact. Anything else prints `rows=unknown` with a reason code, never a number:
+`NOT_SEALED` (no manifest yet: the day's last folder seals at 17:00 the day after), `MANIFEST_UNREADABLE`,
+`MANIFEST_INCOMPLETE`, `MANIFEST_PART_INCOMPLETE`, `MANIFEST_FEED_UNKNOWN`, `MANIFEST_FILES_DIFFER` (a part missing,
+extra or of another size, as after a partial prune) and `MANIFEST_SUM_DIFFERS`. `unknown_rows` lists those lines, and
+the command then exits 3: a report with an uncounted day is not final."""
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import gzip
 import itertools
 import json
 from pathlib import Path
@@ -40,29 +48,78 @@ def _tape(root: Path, session: str) -> list[str]:
         if dropped_path(root, session).exists():
             out.append(_dropped(root, session, None))
         return out
-    try:
-        man: Any = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        man = None
-    out = [f"tape session={session} present=yes sealed={'yes' if man else 'no'}"]
-    if isinstance(man, dict):
-        out.append(f"tape session={session} calendar={man.get('calendar', 'unknown')} rows={man.get('rows', 0)}")
-    out.append(_dropped(root, session, man))
+    sealed = (folder / MANIFEST).exists()
+    man: Any = None
+    if sealed:
+        try:
+            man = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            man = None
+    out = [f"tape session={session} present=yes sealed={'yes' if sealed else 'no'}"]
+    if sealed:
+        total = man.get("rows") if isinstance(man, dict) else None
+        cal = man.get("calendar", "unknown") if isinstance(man, dict) else "unknown"
+        out.append(f"tape session={session} calendar={cal} rows={total if _count(total) else 'unknown'}")
+    out.append(_dropped(root, session, man if isinstance(man, dict) else None))
+    counts, why = _manifest_counts(folder, man) if sealed else (None, "NOT_SEALED")
     for feed in FEEDS:
-        parts = sorted(folder.glob(f"{feed}-*.jsonl.gz"))
-        rows = 0
-        for p in parts:
-            try:
-                with gzip.open(p, "rb") as f:
-                    rows += sum(1 for _ in f)
-            except OSError:
-                pass
+        if counts is not None:
+            parts, size, rows = counts[feed]
+            out.append(f"tape session={session} feed={feed} parts={parts} bytes={size} rows={rows}")
+            continue
+        files = sorted(folder.glob(f"{feed}-*.jsonl.gz"))
         size = 0
-        for p in parts:
+        for p in files:
             with contextlib.suppress(OSError):  # gone since it was listed
                 size += p.stat().st_size
-        out.append(f"tape session={session} feed={feed} parts={len(parts)} bytes={size} rows={rows}")
+        out.append(f"tape session={session} feed={feed} parts={len(files)} bytes={size} rows=unknown reason={why}")
     return out
+
+
+def _count(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _manifest_counts(folder: Path, man: Any) -> tuple[dict[str, tuple[int, int, int]] | None, str | None]:
+    """(parts, bytes, rows) per feed from a sealed manifest whose parts are exactly the folder's files, or None and the
+    reason code it cannot be used. The rows were counted at the seal; nothing here counts or guesses them."""
+    if not isinstance(man, dict):
+        return None, "MANIFEST_UNREADABLE"
+    parts, total = man.get("parts"), man.get("rows")
+    if not isinstance(parts, list) or not _count(total):
+        return None, "MANIFEST_INCOMPLETE"
+    listed: dict[str, tuple[int, int]] = {}
+    for p in parts:
+        if not (
+            isinstance(p, dict) and isinstance(p.get("file"), str) and _count(p.get("rows")) and _count(p.get("bytes"))
+        ):
+            return None, "MANIFEST_PART_INCOMPLETE"
+        listed[p["file"]] = (p["bytes"], p["rows"])
+    out = {feed: [0, 0, 0] for feed in FEEDS}
+    for name, (size, rows) in listed.items():
+        feed = name.split("-", 1)[0]
+        if feed not in out:
+            return None, "MANIFEST_FEED_UNKNOWN"
+        out[feed][0] += 1
+        out[feed][1] += size
+        out[feed][2] += rows
+    if sum(v[2] for v in out.values()) != total:
+        return None, "MANIFEST_SUM_DIFFERS"
+    on_disk = {p.name: p for p in folder.glob("*.jsonl.gz")}
+    if set(on_disk) != set(listed):
+        return None, "MANIFEST_FILES_DIFFER"
+    for name, p in on_disk.items():
+        try:
+            if p.stat().st_size != listed[name][0]:
+                return None, "MANIFEST_FILES_DIFFER"
+        except OSError:  # gone since it was listed
+            return None, "MANIFEST_FILES_DIFFER"
+    return {k: (v[0], v[1], v[2]) for k, v in out.items()}, None
+
+
+def unknown_rows(lines: list[str]) -> list[str]:
+    """The report's tape lines whose rows could not be counted (see the module's docstring)."""
+    return [x for x in lines if x.startswith("tape session=") and " rows=unknown" in x]
 
 
 DROP_CAUSES = ("late", "write", "stop", "disk", "backlog")
