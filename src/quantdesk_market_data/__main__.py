@@ -42,7 +42,7 @@ from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
-from quantdesk_market_data.prune import Remote, Verdict, retention_days
+from quantdesk_market_data.prune import PRUNE_BUDGET_S, Remote, Verdict, retention_days
 from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
@@ -281,8 +281,10 @@ def _prune(
 ) -> int:
     """List, or with `delete` remove, the local tape sessions the receipts account for (`prune.py`). The listing
     reaches no bucket and reads no secret. With `delete`, unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`, every file is
-    first confirmed in the bucket (a HEAD, with the archive's R2 credentials). 0: nothing past retention is left
-    unproven. 1: a session past retention could not be proven or deleted (it is kept). 2: refused (no retention, no
+    first confirmed in the bucket (a listing of the session's prefix, with the archive's R2 credentials), within a
+    budget of `PRUNE_BUDGET_S`: sessions not reached in it are left as they are (`deferred`) for the next run. Each
+    session's line is logged as soon as it is decided. 0: nothing past retention is left unproven (deferred
+    sessions included: they are counted in the summary line, not paged). 1: a session past retention could not be proven or deleted (it is kept). 2: refused (no retention, no
     bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted.
 
     A deleting run (the nightly job) is never silent: a refusal pages `md-prune-refused` with its code, a session past
@@ -311,6 +313,8 @@ def _prune(
             now or dt.datetime.now(dt.UTC),
             delete=delete,
             store=store if delete and settings.tape_prune_remote_check else None,
+            deadline=time.monotonic() + PRUNE_BUDGET_S if delete else None,
+            on_session=lambda v: log.info("tape prune session", extra=v.line()),
         )
     except PruneRefused as e:
         log.error("tape prune refused", extra={"codes": ",".join(e.codes)})
@@ -319,8 +323,6 @@ def _prune(
             page(pages, "md-prune-refused", e.codes[0] if e.codes else "TAPE_PRUNE_REFUSED", 4)
             time.sleep(2 if pages is not None else 0)
         return 2
-    for v in out.sessions:
-        log.info("tape prune session", extra=v.line())
     would = [v for v in out.sessions if v.action == "would_delete"]
     log.info(
         "tape prune",
@@ -336,6 +338,7 @@ def _prune(
             "listed_files": sum(v.files for v in would),
             "listed_bytes": sum(v.bytes for v in would),
             "unproven_sessions": len(out.unproven),
+            "deferred_sessions": len(out.deferred),
         },
     )
     if delete:
