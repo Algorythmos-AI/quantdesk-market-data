@@ -33,10 +33,11 @@ class Pages(Protocol):
 class DatedPages:
     """Adds the New York date to every key before it reaches core's Alerts or Pager.
 
-    Core's `Pager` raises `PageLostError` (from `fire`, `resolve`, `check` or `close`) when a priority-5 page could be
-    neither delivered nor spooled. The service must stay up but serve nothing while the owner cannot be told, so the
-    error is never allowed to travel: it is caught here, logged (a fixed word, no text), counted in `lost`, and
-    `on_lost` is called (the service sets it to close the entitlement gate)."""
+    Core's `Pager` raises `PageLostError` (from `fire`, `resolve`, `check` or `close`) when a priority-5 page was lost:
+    refused or unspoolable on every channel, or (core 0.3.0) sent on no channel within 60 s of being raised, spooled or
+    not. The service must stay up but serve nothing while the owner cannot be told, so the error is never allowed to
+    travel: it is caught here, logged (a fixed word, no text), counted in `lost`, and `on_lost` is called (the service
+    sets it to close the entitlement gate)."""
 
     def __init__(
         self,
@@ -49,7 +50,7 @@ class DatedPages:
 
     def _lost(self) -> None:
         self.lost += 1
-        log.error("a priority-5 page was lost: neither delivered nor spooled")
+        log.error("a priority-5 page was lost: not sent on any channel")
         if self.on_lost is not None:
             self.on_lost()
 
@@ -62,8 +63,8 @@ class DatedPages:
             except PageLostError:
                 self._lost()
 
-    def _key(self, key: str) -> str:
-        return f"{key}:{self._today().isoformat()}"
+    def _key(self, key: str, day: dt.date | None = None) -> str:
+        return f"{key}:{(day or self._today()).isoformat()}"
 
     def fire(self, key: str, title: str, message: str, priority: int = 4) -> object:
         try:
@@ -72,9 +73,10 @@ class DatedPages:
             self._lost()
             return None
 
-    def resolve(self, key: str, title: str, message: str) -> object:
+    def resolve(self, key: str, title: str, message: str, day: dt.date | None = None) -> object:
+        """`day`: the New York date the key was fired on, when that may be an earlier day than today."""
         try:
-            return self._inner.resolve(self._key(key), title, message)
+            return self._inner.resolve(self._key(key, day), title, message)
         except PageLostError:
             self._lost()
             return None
@@ -87,7 +89,11 @@ def page(pages: Pages | None, key: str, reason: str, priority: int = 4, detail: 
     pages.fire(key, SERVICE_WORDS, f"{code(reason)} {detail}".strip(), priority)
 
 
-def recovered(pages: Pages | None, key: str, reason: str) -> None:
+def recovered(pages: Pages | None, key: str, reason: str, day: dt.date | None = None) -> None:
+    """`day`: the New York date the page was fired on, so a recovery on a later day still reaches the dated key."""
     if pages is None:
+        return
+    if day is not None and isinstance(pages, DatedPages):
+        pages.resolve(key, SERVICE_WORDS, f"{code(reason)} recovered", day=day)
         return
     pages.resolve(key, SERVICE_WORDS, f"{code(reason)} recovered")

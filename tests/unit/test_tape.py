@@ -383,6 +383,8 @@ class MemoryStore:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.puts = 0
         self.heads = 0
+        self.lists = 0
+        self.page_size = 1000
 
     def get(self, bucket: str, key: str) -> Reply:
         b = self.objects.get((bucket, key))
@@ -409,6 +411,22 @@ class MemoryStore:
         if b is None:
             return Reply(404)
         return Reply(200, b"", f'"{hashlib.md5(b, usedforsecurity=False).hexdigest()}"', len(b))
+
+    def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+        """One ListObjectsV2 page of `page_size` keys after `token` (the last key of the previous page), in key order."""
+        from quantdesk_market_data.r2 import Listed, ListPage
+
+        self.lists += 1
+        keys = sorted(
+            k for b, k in self.objects if b == bucket and k.startswith(prefix) and (token is None or k > token)
+        )
+        page, more = keys[: self.page_size], len(keys) > self.page_size
+        objs = [Listed(k, len(self.objects[(bucket, k)]), self._etag(self.objects[(bucket, k)])) for k in page]
+        return ListPage(200, objs, page[-1] if more else None)
+
+    @staticmethod
+    def _etag(b: bytes) -> str:
+        return f'"{hashlib.md5(b, usedforsecurity=False).hexdigest()}"'
 
 
 def sealed_session(root: Path) -> Path:
