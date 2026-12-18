@@ -23,8 +23,8 @@ Agents never see a key, reach the host or the cloud project, arm trading, or pla
    only from `/run/secrets/<name>` files (`quantdesk_core.config.FileSecrets`): `qd_data_key_id`,
    `qd_data_secret_key` (the only broker credential: a paper-account key pair used for data only; the trading host is
    unreachable by egress and refused in code), `qd_publish_key`, `qd_hc_ping_key`, `qd_telegram_bot_token`,
-   `qd_telegram_chat_id`, `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key`. No dotenv, no environment variable
-   for a secret.
+   `qd_telegram_chat_id`, `qd_pushover_app_token` and `qd_pushover_user_key` (optional: read by core only),
+   `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key`. No dotenv, no environment variable for a secret.
 3. **Copy, never import, from `trading-lab-research`**, read only through `git -C <your trading-lab-research clone> show
    96b66c09:<path>`. Every ported file starts with `# Ported from trading-lab-research@96b66c09 <path>; changes: ...`.
    Nothing RESTRICTED is copied: no `research/specs/**`, no `knowledge/**`, no hypothesis or decision prose, no setup

@@ -33,10 +33,11 @@ class Pages(Protocol):
 class DatedPages:
     """Adds the New York date to every key before it reaches core's Alerts or Pager.
 
-    Core's `Pager` raises `PageLostError` (from `fire`, `resolve`, `check` or `close`) when a priority-5 page could be
-    neither delivered nor spooled. The service must stay up but serve nothing while the owner cannot be told, so the
-    error is never allowed to travel: it is caught here, logged (a fixed word, no text), counted in `lost`, and
-    `on_lost` is called (the service sets it to close the entitlement gate)."""
+    Core's `Pager` raises `PageLostError` (from `fire`, `resolve`, `check` or `close`) when a priority-5 page was lost:
+    refused or unspoolable on every channel, or (core 0.3.0) sent on no channel within 60 s of being raised, spooled or
+    not. The service must stay up but serve nothing while the owner cannot be told, so the error is never allowed to
+    travel: it is caught here, logged (a fixed word, no text), counted in `lost`, and `on_lost` is called (the service
+    sets it to close the entitlement gate)."""
 
     def __init__(
         self,
@@ -49,7 +50,7 @@ class DatedPages:
 
     def _lost(self) -> None:
         self.lost += 1
-        log.error("a priority-5 page was lost: neither delivered nor spooled")
+        log.error("a priority-5 page was lost: not sent on any channel")
         if self.on_lost is not None:
             self.on_lost()
 
