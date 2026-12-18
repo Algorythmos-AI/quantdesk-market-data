@@ -41,6 +41,7 @@ from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
+from quantdesk_market_data.p2_report import unknown_rows
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
 from quantdesk_market_data.prune import Remote, Verdict, retention_days
 from quantdesk_market_data.prune import run as run_prune
@@ -410,7 +411,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             day = dt.date.fromisoformat(args.day or "")
         except ValueError:
             ap.error("p2-report needs --day YYYY-MM-DD")
-        print("\n".join(p2_report(settings.data_dir, day)))
+        lines = p2_report(settings.data_dir, day)
+        print("\n".join(lines))
+        if uncounted := unknown_rows(lines):  # loud, and never a guessed count: the report is not final
+            print(f"p2-report: tape rows not counted on {len(uncounted)} line(s); exit 3", file=sys.stderr)
+            return 3
         return 0
     if args.command == "live":
         return _with_ping(lambda: _live(settings), pings.LIVE, settings, SECRETS_DIR)

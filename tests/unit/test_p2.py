@@ -20,7 +20,7 @@ from quantdesk_market_data import pings
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.ledger import Ledger
 from quantdesk_market_data.p2 import P2Subscriber
-from quantdesk_market_data.p2_report import report
+from quantdesk_market_data.p2_report import report, unknown_rows
 from quantdesk_market_data.service import Service
 from quantdesk_market_data.settings import DEFAULT_P2_SYMBOLS, Settings
 from quantdesk_market_data.tape import MANIFEST, TapeRecorder
@@ -641,3 +641,135 @@ async def test_a_pass_that_stops_at_the_stock_stream_counts_every_root_as_failed
     with pytest.raises(RuntimeError):
         await sub.run_once()
     assert sub.view()["failed_roots"] == 2 and sub.view()["last_run_at"] is None
+
+
+# ---- p2-report tape counts come from the sealed manifest (defect 5): exact, or `unknown` with a reason, never a guess
+
+
+def sealed_day(tmp_path: Path, session: str = "2026-12-07", seal: bool = True) -> Path:
+    """A tape folder with two SIP rows and three OPRA rows, sealed unless `seal` is false."""
+    r = TapeRecorder(tmp_path / "tape", free_bytes=lambda p: 10**12, calendar_degraded=lambda: True)
+    at = dt.datetime(2026, 12, 7, 15, 0, tzinfo=dt.UTC)
+    r.record("sip", [{"T": "q", "i": i} for i in range(2)], at)
+    r.record("opra", [{"T": "q", "i": i} for i in range(3)], at)
+    r.flush()
+    if seal:
+        r.seal(session)
+    return tmp_path / "tape" / session
+
+
+def tape_lines(tmp_path: Path) -> list[str]:
+    return [x for x in report(tmp_path, dt.date(2026, 12, 7)) if x.startswith("tape session=2026-12-07")]
+
+
+def rewrite_manifest(folder: Path, change: Callable[[dict[str, Any]], Any]) -> None:
+    doc = json.loads((folder / MANIFEST).read_text())
+    (folder / MANIFEST).write_text(json.dumps(change(doc)))
+
+
+def assert_uncounted(lines: list[str], reason: str) -> None:
+    feeds = [x for x in lines if " feed=" in x]
+    assert len(feeds) == 2
+    assert all(x.endswith(f"rows=unknown reason={reason}") for x in feeds), feeds
+    assert set(feeds) <= set(unknown_rows(lines))
+
+
+def test_p2_report_takes_each_feeds_rows_from_the_sealed_manifest(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    doc = json.loads((folder / MANIFEST).read_text())
+    size = {f: sum(p["bytes"] for p in doc["parts"] if p["file"].startswith(f)) for f in ("sip", "opra")}
+    lines = tape_lines(tmp_path)
+    assert f"tape session=2026-12-07 feed=sip parts=1 bytes={size['sip']} rows=2" in lines
+    assert f"tape session=2026-12-07 feed=opra parts=1 bytes={size['opra']} rows=3" in lines
+    assert "tape session=2026-12-07 calendar=degraded rows=5" in lines and unknown_rows(lines) == []
+
+
+def test_p2_report_counts_no_rows_of_a_session_not_yet_sealed(tmp_path: Path) -> None:
+    sealed_day(tmp_path, seal=False)
+    lines = tape_lines(tmp_path)
+    assert lines[0] == "tape session=2026-12-07 present=yes sealed=no"
+    assert_uncounted(lines, "NOT_SEALED")
+    assert any(x.startswith("tape session=2026-12-07 feed=sip parts=1 bytes=") for x in lines)  # what is on disk
+
+
+def test_p2_report_counts_nothing_from_a_manifest_that_does_not_parse_or_is_not_an_object(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    for body in ("{not json", "[1, 2]"):
+        (folder / MANIFEST).write_text(body)
+        lines = tape_lines(tmp_path)
+        assert "tape session=2026-12-07 present=yes sealed=yes" in lines
+        assert "tape session=2026-12-07 calendar=unknown rows=unknown" in lines
+        assert_uncounted(lines, "MANIFEST_UNREADABLE")
+
+
+def test_p2_report_prints_no_total_and_no_counts_when_the_manifest_has_no_total(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    rewrite_manifest(folder, lambda d: {k: v for k, v in d.items() if k != "rows"})
+    lines = tape_lines(tmp_path)
+    assert "tape session=2026-12-07 calendar=degraded rows=unknown" in lines  # was `rows=0`: a guess
+    assert_uncounted(lines, "MANIFEST_INCOMPLETE")
+
+
+@pytest.mark.parametrize("bad", [None, "2", -1, True, 2.0])
+def test_p2_report_counts_nothing_when_a_part_has_no_whole_row_count(tmp_path: Path, bad: Any) -> None:
+    folder = sealed_day(tmp_path)
+
+    def change(d: dict[str, Any]) -> dict[str, Any]:
+        if bad is None:
+            del d["parts"][0]["rows"]
+        else:
+            d["parts"][0]["rows"] = bad
+        return d
+
+    rewrite_manifest(folder, change)
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_PART_INCOMPLETE")
+
+
+def test_p2_report_counts_nothing_when_the_parts_do_not_add_up_to_the_total(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    rewrite_manifest(folder, lambda d: {**d, "rows": d["rows"] + 1})
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_SUM_DIFFERS")
+
+
+def test_p2_report_counts_nothing_when_a_listed_part_is_gone_as_after_a_partial_prune(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    next(folder.glob("opra-*.jsonl.gz")).unlink()
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_FILES_DIFFER")
+
+
+def test_p2_report_counts_nothing_when_a_part_is_not_in_the_manifest(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    (folder / "sip-9999.jsonl.gz").write_bytes(next(folder.glob("sip-*.jsonl.gz")).read_bytes())
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_FILES_DIFFER")
+
+
+def test_p2_report_counts_nothing_when_a_part_is_not_the_size_the_manifest_says(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+    part = next(folder.glob("sip-*.jsonl.gz"))
+    part.write_bytes(part.read_bytes() + b"\0")
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_FILES_DIFFER")
+
+
+def test_p2_report_counts_nothing_when_the_manifest_lists_a_feed_it_does_not_know(tmp_path: Path) -> None:
+    folder = sealed_day(tmp_path)
+
+    def change(d: dict[str, Any]) -> dict[str, Any]:
+        d["parts"][0]["file"] = "bars-0001.jsonl.gz"
+        return d
+
+    rewrite_manifest(folder, change)
+    assert_uncounted(tape_lines(tmp_path), "MANIFEST_FEED_UNKNOWN")
+
+
+def test_p2_report_command_exits_3_and_says_so_when_a_count_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("QD_MD_DATA_DIR", str(tmp_path))
+    sealed_day(tmp_path, seal=False)
+    assert entry.main(["p2-report", "--day", "2026-12-07"]) == 3
+    got = capsys.readouterr()
+    assert "rows=unknown reason=NOT_SEALED" in got.out
+    assert "tape rows not counted on 2 line(s); exit 3" in got.err
+    sealed_day(tmp_path / "other")
+    monkeypatch.setenv("QD_MD_DATA_DIR", str(tmp_path / "other"))
+    assert entry.main(["p2-report", "--day", "2026-12-07"]) == 0
