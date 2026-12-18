@@ -58,17 +58,17 @@ starved. The cause was CPython's GIL:
   saturated, the old drain was 0.01 of its idle rate at 5 ms and 0.04 at 0.2 ms: the interval alone does not fix
   the old writer.
 - **Then the hand-off.** With the per-row work fixed and the loop saturated, the drain was 0.08 of idle at 5 ms
-  and 0.77 at 0.2 ms. At 1 ms the writer drained over 90,000 rows/s against about 30,000 at 5 ms, and the loop
-  kept 93-97% of its own rate. The fix sets 1 ms when the writer starts (`SWITCH_INTERVAL_S`).
+  and 0.77 at 0.2 ms. A 1 ms interval was tried and rejected: through the `target` burst it raised the loop's own
+  lag (p99 120 ms against 20 ms at 5 ms), and the live quotes come first. The fixed writer meets the target at
+  CPython's 5 ms, and the interval stays there.
 - These figures are thread CPU time and drain rates on a developer Mac (one encoder, one row a frame), not
   GIL-held time measured directly.
 - **The memory accounting made it worse.** At the start of a flush, frames in flight were charged twice, so
   the bound was reached at half the real memory.
 
-The fix (fix/tape-writer-handoffs) keeps the drain at 0.70 of its idle rate with the loop 90% busy and 0.47 with
-it saturated (old: 0.25 and 0.01):
+The fix (fix/tape-writer-handoffs) keeps the drain at 0.60 to 0.64 of its idle rate with the loop 90% busy (old: 0.30
+to 0.31):
 
-- the writer runs with a 1 ms switch interval;
 - each part goes to its encoder process in one write;
 - parts are written as they are encoded, not after the last one;
 - the file-system checks are made once per session and stream, not once per part;
@@ -102,6 +102,11 @@ Two more runs set what to watch next:
   GIL limit is gone, the encoder processes are the limit, and that one scales with cores. The target holds with
   `QD_MD_TAPE_ENCODERS=3`, the host's setting. The code's default is 2.
 
+**Natively on the Mac (no container, no load core), final code, `target` profile.** At 5 ms: 29.94 M rows fed,
+none dropped, buffer peak 2.1 MiB, loop lag p99 20 ms. At 1 ms: 29.93 M fed, none dropped, buffer 2.9 MiB, loop lag
+p99 120 ms. (A first pair of runs, made while other work ran on the machine, fed only 70% and 84%: the fed-share
+check failed both, as it should.)
+
 **Calibration.** These runs are on a developer VM (Apple silicon), not the host. An e2-standard-4 core is likely
 slower: the host-read output (section J: the host's rows/s against the service's CPU in the 2026-12-18 sampler
 window) gives the host's cost per row. Until it is in, the target is met on the VM only, and the margin on the host
@@ -111,7 +116,7 @@ is an estimate. Any recommendation on host size or CPU limits that rests on thes
 
 | Where | What | When |
 |---|---|---|
-| CI (`make test`) | `test_tape_capacity_gate`: the writer's drain with the loop saturated must stay at least 0.2 of its idle drain. Before the fix it was 0.01; after it, 0.47 (Mac) and 0.80 to 0.95 (2-CPU Linux container, where the old code did not drain the backlog in 60 s). The structural tests in `test_tape_handoffs` count pipe writes per part, file-system calls per session, the in-flight charge, the switch interval, and the seal's locks. | Every PR |
+| CI (`make test`) | `test_tape_capacity_gate`: the writer's drain with the loop 90% busy must stay at least 0.45 of its idle drain (best of three). Before the fix it was 0.30 to 0.31; after it, 0.60 to 0.64 (Mac). The structural tests in `test_tape_handoffs` count pipe writes per part, file-system calls per session, the in-flight charge, and the seal's locks, and check that the writer leaves the switch interval alone. | Every PR |
 | Before a release | The `target` benchmark above, with `--require-no-drops`: exit 1 on any drop, and on a run whose loop fed under 99% of the profile's rows (a saturated loop is a failure, not a smaller pass). Its result goes in the release PR. Nothing enforces this yet: it is a release checklist step, not a CI job (it needs Docker and about 4 minutes). | Every release that touches `tape.py`, `tape_worker.py`, `streams.py` or `state.py` |
 | Live | The buffer reaching 50% of its bound pages `TAPE_HEADROOM_LOW` (priority 4) while no row is lost, and the `/health` check `tape_headroom` is degraded until the buffer is back under 10%. The header `x-qd-tape-buffer-pct` carries the buffer now. | Seconds |
 | Every heartbeat | `tape.peak_pct` (the highest buffer charge since the last row), `rows_in`, `rows_out`, `busy_ms` | 1 min |

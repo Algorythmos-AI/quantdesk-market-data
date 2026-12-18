@@ -1,18 +1,15 @@
-"""The capacity gate: the tape writer's drain must not collapse when the event loop is saturated.
+"""The capacity gate: the tape writer's drain must hold up while the event loop is busy.
 
 What lost rows on 2026-12-09 to 2026-12-18 was not a lack of CPU. The event loop holds the interpreter lock most of
-the time in the open's busiest seconds, and the writer thread needs it for its own work. Two things set the writer's
-drain then, both measured on a developer Mac (one encoder, one row a frame):
+the time in the open's busiest seconds, and the writer thread needs it for its own work: 3.8 us a row with the lock
+held before the fix (a pipe write and a poll per frame piece, a dozen file-system calls per part), 0.58 us after it
+(developer Mac, one encoder, one row a frame).
 
-- the work it does a row holding the lock: 3.8 us before the fix (a pipe write and a poll per frame piece, a dozen
-  file-system calls per part), 0.58 us after it;
-- with the loop never letting go by itself, the wait for each hand-off, up to the switch interval: CPython's 5 ms
-  before, 1 ms now (`tape.SWITCH_INTERVAL_S`, set by `start_writer`).
-
-Drain with the loop saturated, over the drain with it idle: 0.01 before the fix, 0.08 with the work fixed but the 5 ms
-interval, 0.47 with both. A rate in rows/s would depend on the machine CI runs on; this ratio does not, so it is the
-gate. The full benchmark, in the service's container limits with the `target` burst, is the pre-release check
-(`tests/bench/run_capacity.sh`, docs/tape-capacity.md).
+Drain with the loop 90% busy, over the drain with it idle: 0.30-0.31 before the fix, 0.60-0.64 after. A rate in
+rows/s would depend on the machine CI runs on; this ratio does not, so it is the gate. (A saturated loop is not used:
+then the wait for each hand-off, up to CPython's 5 ms switch interval, dominates, and a shorter interval was rejected
+because it raised the loop's own lag.) The full benchmark, in the service's container limits with the `target` burst,
+is the pre-release check (`tests/bench/run_capacity.sh`, docs/tape-capacity.md).
 """
 
 from __future__ import annotations
@@ -29,8 +26,8 @@ from bench_stream_cpu import opra_events
 from quantdesk_market_data.tape import TapeRecorder
 
 ROWS = 30_000
-LOOP_BUSY = 1.0  # the share of every 10 ms the stand-in event loop holds the lock: saturated (the open's worst)
-MIN_RATIO = 0.2  # saturated drain / idle drain: 0.01 before the fix, 0.08 without the 1 ms interval, 0.47 after
+LOOP_BUSY = 0.9  # the share of every 10 ms the stand-in event loop holds the lock (the open's busiest seconds)
+MIN_RATIO = 0.45  # busy drain / idle drain: 0.30-0.31 before the fix, 0.60-0.64 after it (Mac, 1 encoder)
 ATTEMPTS = 3  # a loaded CI runner only lowers a ratio: the best of three is the code's, not the neighbours'
 T = dt.datetime(2026, 12, 18, 15, 0, tzinfo=dt.UTC)
 
@@ -73,7 +70,7 @@ def drain_rate(tmp: Path, frames: list[bytes], busy: float) -> float:
     return (rec.rows_recorded - base) / secs
 
 
-def test_the_writers_drain_holds_up_while_the_event_loop_is_saturated(tmp_path: Path) -> None:
+def test_the_writers_drain_holds_up_while_the_event_loop_is_busy(tmp_path: Path) -> None:
     events = opra_events(ROWS, random.Random(7))
     frames = [bytes(msgpack.packb([e])) for e in events]
     seen: list[tuple[float, float]] = []
