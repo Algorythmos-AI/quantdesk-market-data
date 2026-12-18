@@ -40,6 +40,7 @@ from quantdesk_market_data.archive import MAX_WORKERS, WORKERS, bucket_of, seale
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
+from quantdesk_market_data.p2_report import drop_counts
 from quantdesk_market_data.p2_report import report as p2_report
 from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
 from quantdesk_market_data.prune import PRUNE_BUDGET_S, PRUNE_MARGIN_S, Remote, Verdict, retention_days
@@ -47,7 +48,7 @@ from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
 from quantdesk_market_data.rest import DataRest, DataSecrets
 from quantdesk_market_data.settings import Settings
-from quantdesk_market_data.tape import STOP_BUDGET_S, TapeRecorder, atomic_write
+from quantdesk_market_data.tape import MANIFEST, STOP_BUDGET_S, TapeRecorder, atomic_write
 from quantdesk_market_data.tapelock import tape_lock
 
 
@@ -225,6 +226,31 @@ def _archive_pages(bad: list[dict[str, Any]], root: Path) -> bool:
     return any(r.get("code") != "deadline" or r["session"] != newest for r in bad)
 
 
+def _completeness_page(pages: Pages | None, root: Path) -> list[str]:
+    """After the seal (17:00 New York: the next morning in Sydney), the newest sealed session either is complete or
+    pages `TAPE_SESSION_INCOMPLETE` with its date and the cause that dropped the most rows (`backlog`: the writer did
+    not keep up; `write`: the disk refused parts; `stop`: rows still held at a stop; `late`: rows after the seal;
+    `disk`: the disk-low latch). A complete session resolves it. Returns the page's words ([] for none)."""
+    try:
+        newest = max((f.name for f in sealed(root)), default="")
+        man = json.loads((root / newest / MANIFEST).read_text(encoding="utf-8")) if newest else None
+    except (OSError, ValueError):
+        newest, man = "", None
+    if not newest:
+        return []
+    counts = drop_counts(root, newest, man)
+    if not any(counts.values()):
+        recovered(pages, "md-tape-incomplete", "TAPE_SESSION_INCOMPLETE")
+        return []
+    cause = max(counts, key=lambda c: counts[c])
+    words = [page_day(newest), cause]
+    logs.setup().error(
+        "tape session incomplete", extra={"session": newest, **{f"{c}_dropped": n for c, n in counts.items()}}
+    )
+    page(pages, "md-tape-incomplete", "TAPE_SESSION_INCOMPLETE", 4, " ".join(words))
+    return words
+
+
 def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None = None) -> int:
     import os
 
@@ -234,6 +260,7 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
     recovered(pages, "md-archive-locked", "ARCHIVE_LOCKED")  # this run went ahead: an earlier refusal is over
     rec = TapeRecorder(settings.tape_root, pages=pages)
     rec.seal_due(dt.datetime.now(dt.UTC), grace_s=120.0)
+    _completeness_page(pages, settings.tape_root)
     try:
         bucket = bucket_of({"QD_MD_TAPE_BUCKET": settings.tape_bucket or os.environ.get("QD_MD_TAPE_BUCKET", "")})
         s = store or R2.from_secrets(secrets_dir)

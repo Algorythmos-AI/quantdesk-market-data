@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from quantdesk_market_data import ledger
-from quantdesk_market_data.tape import MANIFEST, dropped_path
+from quantdesk_market_data.tape import HEADROOM_PAGE, MANIFEST, dropped_path
 
 FEEDS = ("sip", "opra")
 WINDOW_MINUTES = 960  # the fixed 04:00-20:00 window, one heartbeat a minute
@@ -69,19 +69,24 @@ DROP_CAUSES = ("late", "write", "stop", "disk", "backlog")
 DROP_KEYS = tuple(f"{c}_dropped" for c in DROP_CAUSES)
 
 
-def _dropped(root: Path, session: str, man: Any) -> str:
+def drop_counts(root: Path, session: str, man: Any) -> dict[str, int]:
     """Rows of the session the service dropped, per cause the larger of the manifest's `dropped_rows` and the dropped
-    file (which goes on counting after the seal): a session with any is never complete. A manifest without
-    `dropped_rows` was sealed before drops were counted: unknown, unless the file shows drops."""
-    sealed = isinstance(man, dict)
-    m = man.get("dropped_rows") if sealed else None
+    file (which goes on counting after the seal)."""
+    m = man.get("dropped_rows") if isinstance(man, dict) else None
     m = m if isinstance(m, dict) else {}
     try:  # rows can be counted after the seal (late rows of a session sealed meanwhile): the file can be ahead
         f = json.loads(dropped_path(root, session).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         f = None
     f = f if isinstance(f, dict) else {}
-    counts = {c: max(_int(m.get(c)), _int(f.get(c))) for c in DROP_CAUSES}
+    return {c: max(_int(m.get(c)), _int(f.get(c))) for c in DROP_CAUSES}
+
+
+def _dropped(root: Path, session: str, man: Any) -> str:
+    """`drop_counts`: a session with any is never complete. A manifest without `dropped_rows` was sealed before drops
+    were counted: unknown, unless the file shows drops."""
+    sealed = isinstance(man, dict)
+    counts = drop_counts(root, session, man)
     if any(counts.values()):
         complete = "no"
     elif sealed and "dropped_rows" not in man:
@@ -152,10 +157,38 @@ def report(data_dir: Path, day: dt.date) -> list[str]:
             + "".join(f" {k}={v}" for k, v in drops.items())
             + f" flag={'DROPPED' if any(drops.values()) else 'none'}"
         )
+        out.append(_headroom([r for r in hb if isinstance(r.get("tape"), dict)]))
     if hb:
         lost = max(_int(r.get("ldrop")) for r in hb)  # a running count: the largest is the day's loss
         out.append(f"ledger_drops max={lost} flag={'LOST' if lost else 'none'}")
     return out
+
+
+def _headroom(hb: list[dict[str, Any]]) -> str:
+    """The tape's headroom over the day: the buffer's highest charge (% of its bound), and the busiest minute's rows in
+    and written per second and writer busy %, from the running counts of consecutive hb rows of one process (a count
+    that goes down is a restart: that pair is skipped). Older rows carry none of it: `ticks=0`."""
+    rows = [r for r in hb if "peak_pct" in r["tape"]]
+    if not rows:
+        return "tape_headroom ticks=0"
+    peak = max(float(r["tape"].get("peak_pct") or 0) for r in rows)
+    rate_in = rate_out = busy = 0.0
+    for a, b in itertools.pairwise(rows):
+        try:
+            secs = (dt.datetime.fromisoformat(b["ts"]) - dt.datetime.fromisoformat(a["ts"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            continue
+        d = {k: _int(b["tape"].get(k)) - _int(a["tape"].get(k)) for k in ("rows_in", "rows_out", "busy_ms")}
+        if secs <= 0 or min(d.values()) < 0:
+            continue
+        rate_in = max(rate_in, d["rows_in"] / secs)
+        rate_out = max(rate_out, d["rows_out"] / secs)
+        busy = max(busy, d["busy_ms"] / (10 * secs))
+    flag = "LOW" if peak >= 100 * HEADROOM_PAGE else "none"
+    return (
+        f"tape_headroom ticks={len(rows)} buffer_peak_pct={peak:.1f} rows_in_s_max={rate_in:.0f}"
+        f" rows_out_s_max={rate_out:.0f} writer_busy_pct_max={busy:.0f} flag={flag}"
+    )
 
 
 def _tick_max(x: dict[str, Any]) -> int:

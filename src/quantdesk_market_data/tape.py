@@ -158,6 +158,11 @@ HELD_MARK_SUFFIX: Final = ".held"  # `<stream>.held` in a session folder: anothe
 HELD_MARK_TTL_S: Final = 900.0  # a `.held` file older than this is from a process that is gone
 DROPPED_DIR: Final = "dropped"  # `<root>/dropped/<session>.json`: rows of the session that were dropped, by cause
 SEALED_RECHECK_S: Final = 1.0  # how long "not sealed" is believed before the disk is asked again
+# Headroom. The buffer reaching HEADROOM_PAGE of its bound pages (`TAPE_HEADROOM_LOW`, `/health` check `tape_headroom`)
+# while no row is lost yet: a burst twice as large would have been dropped. It resolves once the buffer is back
+# under HEADROOM_CLEAR. Capacity target and margin: docs/tape-capacity.md.
+HEADROOM_PAGE: Final = 0.5
+HEADROOM_CLEAR: Final = 0.1
 
 
 # (receive time in ns, the frame as received or the events received together, memory charge, rows)
@@ -334,6 +339,13 @@ class TapeRecorder:
         self.encoder_failures = 0  # parts an encoder process failed (each then encoded on the thread that waited)
         self.encoder_failed_sessions: set[str] = set()  # sessions with such a part: `/health` degrades for them
         self.last_error: str | None = None
+        # headroom (`headroom()`): rows offered to the tape (dropped or kept), the writer's busy seconds, and the
+        # highest buffer charge since the last `take_peak` (the heartbeat's) and since the last headroom check
+        self.rows_in = 0
+        self.writer_busy_s = 0.0
+        self._peak_bytes = 0
+        self._watch_peak = 0
+        self._headroom_day: dt.date | None = None  # New York date `TAPE_HEADROOM_LOW` was paged on, until it clears
 
     # ---- the writer thread ----
     def start_writer(self) -> None:
@@ -370,11 +382,13 @@ class TapeRecorder:
             if self._writer_stop.is_set():
                 return
             self._wake.clear()
+            t0 = time.perf_counter()
             try:
                 self.flush()  # an OSError is kept in last_error; anything else must not end the writer
             except Exception as e:  # noqa: BLE001 — the thread goes on, as the stream did when the caller flushed
                 self.writer_errors += 1
                 log.error("tape writer flush failed", extra={"exc": e.__class__.__name__})
+            self.writer_busy_s += time.perf_counter() - t0
             self.writer_flushes += 1
             if not self._wake.is_set():
                 self._idle.set()
@@ -401,6 +415,38 @@ class TapeRecorder:
     def buffer_bytes(self) -> int:
         with self._lock:
             return self._accounted()
+
+    @property
+    def max_buffer_bytes(self) -> int:
+        return self._max_buffer_bytes
+
+    def take_peak(self) -> int:
+        """The highest buffer charge, in bytes, since the last call (the heartbeat's), counting a row refused at the
+        bound as the bound itself; then starts again from the charge now."""
+        with self._lock:
+            peak, self._peak_bytes = self._peak_bytes, self._accounted()
+        return peak
+
+    @property
+    def headroom_low(self) -> bool:
+        """`TAPE_HEADROOM_LOW` is paged and not yet cleared (the buffer has not been back under HEADROOM_CLEAR)."""
+        return self._headroom_day is not None
+
+    def _watch_headroom(self) -> None:
+        """Page once the buffer has reached HEADROOM_PAGE of its bound since the last check, and resolve once it is back
+        under HEADROOM_CLEAR. Called after every flush, off the event loop (a page may touch the disk)."""
+        with self._lock:
+            now = self._accounted()
+            peak, self._watch_peak = max(self._watch_peak, now), now
+        bound = self._max_buffer_bytes
+        if self._headroom_day is None and peak >= HEADROOM_PAGE * bound:
+            self._headroom_day = dt.datetime.now(ET).date()
+            log.warning("tape headroom low", extra={"peak_pct": round(100 * peak / bound)})
+            page(self._pages, "md-tape-headroom", "TAPE_HEADROOM_LOW", 4)
+        elif self._headroom_day is not None and peak < HEADROOM_CLEAR * bound:
+            day, self._headroom_day = self._headroom_day, None
+            log.info("tape headroom back", extra={"peak_pct": round(100 * peak / bound)})
+            recovered(self._pages, "md-tape-headroom", "TAPE_HEADROOM_LOW", day)
 
     def _drop(self, session: str, cause: str, rows: int) -> None:
         """Count dropped rows, in all and for their session (written to its dropped file by the next flush)."""
@@ -534,6 +580,7 @@ class TapeRecorder:
         n = rows if rows is not None else 0 if isinstance(events, Frame) else len(events)  # a frame's: the loop's count
         if not n:
             return
+        self.rows_in += n
         key = self._session(at)
         if self.stopped_for_disk:  # the disk-low latch: nothing more is recorded, and every row is counted
             self._drop(key, "disk", n)
@@ -546,7 +593,11 @@ class TapeRecorder:
         item: _Item = (int(at.timestamp() * 1_000_000_000), events, cost, n)
         k = (key, stream)
         with self._lock:
-            over = self._accounted() >= self._max_buffer_bytes
+            charged = self._accounted()
+            over = charged >= self._max_buffer_bytes
+            seen = self._max_buffer_bytes if over else charged + cost  # a refused row counts as the bound
+            self._peak_bytes = max(self._peak_bytes, seen)
+            self._watch_peak = max(self._watch_peak, seen)
             if not over:
                 full = self._append(k, item)
                 if not full:
@@ -604,7 +655,9 @@ class TapeRecorder:
         """Write every buffer as a new part. Returns rows written. Never raises: a failure is kept in `last_error`."""
         with self._io_lock:
             self._recheck_disk()
-            return self._flush()
+            written = self._flush()
+        self._watch_headroom()
+        return written
 
     def _recheck_disk(self) -> None:
         """While the disk-low latch is set, ask for free space at most once every `DISK_RECHECK_S` (from the flush,
