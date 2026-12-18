@@ -288,16 +288,22 @@ def test_close_is_done_by_its_deadline_with_a_full_buffer_and_a_slow_encoder_and
     t0 = time.monotonic()
     rec.close(stop_by=t0 + 2.0)
     assert time.monotonic() - t0 < 2.0 + 0.3
-    assert rec.stop_dropped > 0 and rec.rows_recorded > 0
+    # forty parts of 0.2 s cannot all be encoded in 2 s, so some rows are always `stop`; how many are written first
+    # depends on the machine (on a disk with slow fsyncs, none): the next test pins that on its own clock
+    assert rec.stop_dropped > 0
     assert rec.rows_recorded + rec.stop_dropped == 80 * 50  # nothing lost uncounted
     assert tape.read_dropped(tmp_path, SESSION)["stop"] == rec.stop_dropped
-    assert len(lines(tmp_path)["opra"]) == rec.rows_recorded
+    assert len(lines(tmp_path).get("opra", [])) == rec.rows_recorded
 
 
 def test_at_close_the_drops_and_the_held_marks_are_on_disk_before_any_part_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A SIGKILL while `close()` writes loses no row uncounted: the dropped file and the `.held` marks come first."""
+    """A SIGKILL while `close()` writes loses no row uncounted: the dropped file and the `.held` marks come first.
+
+    The recorder's clock is the test's: each part takes 0.25 s to encode on it, so the outcome never depends on how
+    fast the machine starts a process (on a slow CI runner the real-time version encoded nothing in time)."""
+    clock = {"t": 0.0}
     seen: list[tuple[bool, bool]] = []
     real = TapeRecorder._write_held
 
@@ -307,23 +313,25 @@ def test_at_close_the_drops_and_the_held_marks_are_on_disk_before_any_part_is_wr
             seen.append((mark, tape.dropped_path(tmp_path, SESSION).exists()))
         return real(self)
 
+    def slow(self: EncoderProcess, stream: str, items: Any, rows: int, timeout_s: float | None = None) -> bytes:
+        assert timeout_s is not None and timeout_s > 0  # while closing, the part gets only what is left
+        clock["t"] += 0.25
+        body, got = tape_worker.encode_part(stream, items)
+        assert got == rows
+        return body
+
     monkeypatch.setattr(TapeRecorder, "_write_held", look)
-    monkeypatch.setattr(tape, "CLOSE_WRITE_S", 0.6)
-    monkeypatch.setattr(tape, "CLOSE_REAP_S", 0.2)
-    real_encode = EncoderProcess.encode
-
-    def slow(self: EncoderProcess, *a: Any, **kw: Any) -> bytes:
-        time.sleep(0.2)
-        return real_encode(self, *a, **kw)
-
+    monkeypatch.setattr(tape, "CLOSE_WRITE_S", 0.5)  # encoding ends at 1.5 s
+    monkeypatch.setattr(tape, "CLOSE_REAP_S", 0.25)  # writing at 1.75 s
     monkeypatch.setattr(EncoderProcess, "encode", slow)
-    rec, client = recorder(tmp_path, flush_rows=100)
+    rec, client = recorder(tmp_path, flush_rows=100, monotonic=lambda: clock["t"])
     with rec._io_lock:
-        for i in range(20):  # ten parts, two seconds of encoding: some are held, the rest counted `stop`
+        for i in range(20):  # ten parts of 100 rows: six are encoded by 1.5 s and held, four are counted `stop`
             client._on_frame(opra_frame(i))
-    rec.close(stop_by=time.monotonic() + 2.0)
-    assert rec.rows_recorded > 0 and rec.stop_dropped > 0
+    rec.close(stop_by=2.0)
     assert seen and seen[0] == (True, True)  # the mark and the dropped file, before the first part was written
+    assert (rec.rows_recorded, rec.stop_dropped) == (600, 400)
+    assert tape.read_dropped(tmp_path, SESSION)["stop"] == 400 and len(lines(tmp_path)["opra"]) == 600
 
 
 def test_the_encoder_process_gets_no_environment_of_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
