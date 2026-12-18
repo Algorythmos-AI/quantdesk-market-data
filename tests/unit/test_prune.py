@@ -6,7 +6,6 @@ import datetime as dt
 import json
 import logging
 import os
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,7 +20,7 @@ from quantdesk_market_data.__main__ import _prune, main
 from quantdesk_market_data.archive import RECEIPTS, sealed, upload, upload_all
 from quantdesk_market_data.errors import PruneRefused
 from quantdesk_market_data.logs import JsonFormatter
-from quantdesk_market_data.prune import PRUNING, REMOTE_WORKERS, retention_days, run
+from quantdesk_market_data.prune import OUT_OF_TIME, PRUNING, retention_days, run
 from quantdesk_market_data.settings import Settings
 from quantdesk_market_data.tape import DEGRADED_MARK, HEAD, MANIFEST, sha256_file
 from tests.unit.test_tape import MemoryStore, Reply, rec
@@ -49,7 +48,7 @@ def archived(root: Path, days: tuple[str, ...] = DAYS, degraded: bool = False) -
         r.flush()
         assert r.seal(day) is not None
         assert upload(root / day, store, BUCKET)["verified"]
-    store.heads = 0  # the archive asks before its first PUT of a session; only the prune's own HEADs are counted
+    store.heads = store.lists = 0  # the archive asks before its first PUT; only the prune's own asking is counted
     return store
 
 
@@ -628,7 +627,6 @@ def test_the_archive_job_refuses_while_a_prune_holds_the_tape_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import fcntl
-    import time
 
     from quantdesk_market_data.__main__ import _archive
 
@@ -1138,7 +1136,6 @@ def test_on_a_read_only_tape_root_the_archive_job_runs_without_the_lock_and_the_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import errno
-    import time
 
     from quantdesk_market_data.__main__ import _archive
 
@@ -1273,26 +1270,28 @@ def test_a_pruned_session_still_shows_the_rows_it_dropped(tmp_path: Path) -> Non
     assert len(rest) == 1 and "dropped_late=2" in rest[0] and rest[0].endswith("complete=no")
 
 
-# ---- the bucket's own word: a HEAD per object, before anything is deleted (on by default) ----
+# ---- the bucket's own word: the session's prefix listed, before anything is deleted (on by default) ----
 def _key(name: str, day: str = OLD) -> tuple[str, str]:
     return (BUCKET, f"tape/{day}/{name}")
 
 
 class Unreachable(MemoryStore):
-    """The archive's store, except that a HEAD fails: a network error, or a 5xx."""
+    """The archive's store, except that every listing page fails: a network error, or a 5xx."""
 
     def __init__(self, inner: MemoryStore, error: bool) -> None:
         super().__init__()
         self.objects, self.error = inner.objects, error
 
-    def head(self, bucket: str, key: str) -> Any:
+    def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+        self.lists += 1
         if self.error:
             raise httpx.ConnectError("no route")
         return Reply(503)
 
 
-def _remote(root: Path, store: Any) -> Any:
-    return {v.session: v for v in run(root, BUCKET, 7, NOW, delete=True, store=store).sessions}
+def _remote(root: Path, store: Any, **kw: Any) -> Any:
+    kw.setdefault("sleep", lambda s: None)  # the bucket's backoff, not waited in a test
+    return {v.session: v for v in run(root, BUCKET, 7, NOW, delete=True, store=store, **kw).sessions}
 
 
 def _kept_whole(root: Path, before: dict[str, bytes | str]) -> bool:
@@ -1303,7 +1302,7 @@ def test_a_session_whose_objects_the_bucket_confirms_is_deleted(tmp_path: Path) 
     store = archived(tmp_path)
     got = _remote(tmp_path, store)
     assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists()
-    assert store.heads == 4 * 3  # every uploaded file of the three deleted sessions (the calendar mark is never sent)
+    assert store.lists == 3 and store.heads == 0  # one listing page for each of the three deleted sessions
 
 
 def test_a_session_whose_object_is_missing_from_the_bucket_is_kept(tmp_path: Path) -> None:
@@ -1360,8 +1359,8 @@ def test_the_command_checks_the_bucket_by_default_and_refuses_without_its_creden
     assert s.tape_prune_remote_check and Settings.from_env({}).tape_prune_remote_check
     before = tree(tmp_path)
     assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 2 and tree(tmp_path) == before
-    assert _prune(s, False, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and store.heads == 0  # the listing: offline
-    assert _prune(s, True, NOW, store=store) == 0 and store.heads > 0 and not (tmp_path / "tape" / OLD).exists()
+    assert _prune(s, False, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and store.lists == 0  # the listing: offline
+    assert _prune(s, True, NOW, store=store) == 0 and store.lists > 0 and not (tmp_path / "tape" / OLD).exists()
 
 
 def test_the_bucket_check_is_off_only_when_the_owner_says_0(tmp_path: Path) -> None:
@@ -1370,28 +1369,6 @@ def test_the_bucket_check_is_off_only_when_the_owner_says_0(tmp_path: Path) -> N
         assert Settings.from_env({"QD_MD_TAPE_PRUNE_REMOTE_CHECK": raw}).tape_prune_remote_check is on
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7", tape_prune_remote_check=False)
     assert _prune(s, True, NOW, secrets_dir=tmp_path / "no-secrets") == 0 and not (tmp_path / "tape" / OLD).exists()
-
-
-class Slow(MemoryStore):
-    """The archive's store, with a HEAD that takes a while (a round trip to the bucket), counting how many are in
-    flight at once. `bad` names an object whose HEAD answers 404."""
-
-    def __init__(self, inner: MemoryStore, pause: float = 0.02, bad: str = "") -> None:
-        super().__init__()
-        self.objects, self.pause, self.bad = inner.objects, pause, bad
-        self.lock, self.now, self.peak, self.asked = threading.Lock(), 0, 0, 0
-
-    def head(self, bucket: str, key: str) -> Any:
-        with self.lock:
-            self.now += 1
-            self.asked += 1
-            self.peak = max(self.peak, self.now)
-        try:
-            time.sleep(self.pause)
-            return Reply(404) if key.endswith(f"/{self.bad}") and self.bad else super().head(bucket, key)
-        finally:
-            with self.lock:
-                self.now -= 1
 
 
 def _many_parts(root: Path, parts: int) -> MemoryStore:
@@ -1404,82 +1381,363 @@ def _many_parts(root: Path, parts: int) -> MemoryStore:
             r.flush()
         assert r.seal(day) is not None
         assert upload(root / day, store, BUCKET)["verified"]
+    store.heads = store.lists = 0
     return store
 
 
-def test_the_bucket_is_asked_about_many_objects_at_once_not_one_after_another(tmp_path: Path) -> None:
-    # 12-15: one HEAD at a time, the 68,785 files of one session outlasted the job's 30 minutes and nothing was pruned
-    slow = Slow(_many_parts(tmp_path, 120))
-    got = _remote(tmp_path, slow)
+def test_a_large_session_is_confirmed_by_listing_pages_not_by_one_request_per_file(tmp_path: Path) -> None:
+    # 12-15 to 12-18: a HEAD per object ran at 150-165 files a second; a session of 197,422 parts took 20 of the
+    # job's 30 minutes and the next one (244,677) was killed by the unit's time limit half-way
+    store = _many_parts(tmp_path, 120)
+    store.page_size = 10
+    got = _remote(tmp_path, store)
     assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists()
-    assert slow.asked == 121 and slow.peak >= 8  # every part and the manifest, asked in parallel
+    assert store.heads == 0 and store.lists == 13  # 121 objects of the old session, ten a page (2026-11-30 is newest)
 
 
-def test_one_object_the_bucket_lacks_keeps_a_large_session_and_stops_the_asking(tmp_path: Path) -> None:
-    store = _many_parts(tmp_path, 400)
+def test_one_object_the_bucket_lacks_keeps_a_large_session(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 40)
+    store.page_size = 7
     before = tree(tmp_path / OLD)
-    slow = Slow(store, pause=0.01, bad="opra-0003.jsonl.gz")
-    got = _remote(tmp_path, slow)
-    assert got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"]
-    assert _kept_whole(tmp_path, before) and slow.asked <= 4 * REMOTE_WORKERS  # what was queued after it: never asked
-
-
-def test_an_error_that_is_not_the_buckets_answer_stops_the_asking_and_is_raised(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from quantdesk_market_data import prune as mod
-
-    store = _many_parts(tmp_path, 400)
-    before = tree(tmp_path / OLD)
-    slow, real = Slow(store, pause=0.01), mod._confirm
-
-    def confirm(store: Any, bucket: str, session: str, folder_fd: int, name: str, size: int) -> str | None:
-        if name == "opra-0003.jsonl.gz":
-            raise RuntimeError("not the bucket's answer")
-        return real(store, bucket, session, folder_fd, name, size)
-
-    monkeypatch.setattr(mod, "_confirm", confirm)
-    with pytest.raises(RuntimeError):
-        _remote(tmp_path, slow)
-    assert tree(tmp_path / OLD) == before and slow.asked <= 4 * REMOTE_WORKERS
-
-
-def test_only_a_bounded_window_of_heads_is_queued_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # the job runs under a 256M memory cap: a queued request for each of 68,785 files would not fit beside the receipt
-    import concurrent.futures as cf
-
-    from quantdesk_market_data import prune as mod
-
-    seen = {"now": 0, "peak": 0}
-    lock = threading.Lock()
-
-    class Counting(cf.ThreadPoolExecutor):
-        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
-            with lock:
-                seen["now"] += 1
-                seen["peak"] = max(seen["peak"], seen["now"])
-            job = super().submit(fn, *args, **kwargs)
-
-            def done(_: Any) -> None:
-                with lock:
-                    seen["now"] -= 1
-
-            job.add_done_callback(done)
-            return job
-
-    monkeypatch.setattr(mod, "ThreadPoolExecutor", Counting)
-    slow = Slow(_many_parts(tmp_path, 600), pause=0.002)
-    got = _remote(tmp_path, slow)
-    assert got[OLD].action == "deleted" and slow.asked == 601
-    assert seen["peak"] <= 4 * REMOTE_WORKERS
+    del store.objects[_key("opra-0023.jsonl.gz")]
+    got = _remote(tmp_path, store)
+    assert (
+        got[OLD].action == "unproven" and got[OLD].codes == ["PRUNE_REMOTE_MISSING"] and _kept_whole(tmp_path, before)
+    )
 
 
 def test_with_several_objects_wrong_the_earliest_found_gives_the_reason(tmp_path: Path) -> None:
     store = _many_parts(tmp_path, 3)
     del store.objects[_key("opra-0003.jsonl.gz")]
     store.objects[_key("opra-0001.jsonl.gz")] += b" "
-    got = _remote(tmp_path, Slow(store, pause=0.0))
-    assert got[OLD].codes == ["PRUNE_REMOTE_SIZE_MISMATCH"]  # opra-0001 comes first in the names; both are asked
+    got = _remote(tmp_path, store)
+    assert got[OLD].codes == ["PRUNE_REMOTE_SIZE_MISMATCH"]  # opra-0001 comes first in the names; both are found
+
+
+class Flaky(MemoryStore):
+    """The archive's store, whose listing fails `fails` times (a reset connection, or `status`) before it answers."""
+
+    def __init__(self, inner: MemoryStore, fails: int, status: int | None = None) -> None:
+        super().__init__()
+        self.objects, self.fails, self.status, self.page_size = inner.objects, fails, status, inner.page_size
+
+    def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+        if self.fails:
+            self.fails -= 1
+            self.lists += 1
+            if self.status is None:
+                raise httpx.RemoteProtocolError("connection reset")
+            return Reply(self.status)
+        return super().list_page(bucket, prefix, token)
+
+
+@pytest.mark.parametrize("status", [None, 500, 503, 429])
+def test_a_page_that_fails_once_is_asked_again_and_the_session_is_deleted(tmp_path: Path, status: int | None) -> None:
+    # 12-17: one HEAD out of 197,422 failed, nothing asked it again, and the whole session was kept for a day
+    flaky = Flaky(archived(tmp_path), fails=1, status=status)
+    slept: list[float] = []
+    got = _remote(tmp_path, flaky, sleep=slept.append)
+    assert got[OLD].action == "deleted" and not (tmp_path / OLD).exists() and slept
+
+
+def test_a_bucket_still_failing_after_the_tries_keeps_the_session_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_market_data.archive import TRIES
+
+    lines: list[dict[str, Any]] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(json.loads(JsonFormatter().format(record)))
+
+    handler = Keep()
+    logging.getLogger("qd").addHandler(handler)
+    try:
+        store = archived(tmp_path)
+        before = tree(tmp_path / OLD)
+        flaky = Flaky(store, fails=10**6)
+        got = _remote(tmp_path, flaky)
+    finally:
+        logging.getLogger("qd").removeHandler(handler)
+    assert got[OLD].codes == ["PRUNE_REMOTE_UNREACHABLE"] and _kept_whole(tmp_path, before)
+    why = [x for x in lines if x.get("event") == "tape prune bucket unreachable" and x.get("session") == OLD]
+    assert why and why[0]["exc"] == "RemoteProtocolError" and why[0]["code"] == "transport"
+    assert flaky.lists >= TRIES  # the session was tried TRIES times before it was kept
+
+
+def test_a_page_the_client_cannot_read_or_a_listing_that_does_not_advance_proves_nothing(tmp_path: Path) -> None:
+    from quantdesk_market_data.r2 import ListPage
+
+    class Odd(MemoryStore):
+        def __init__(self, inner: MemoryStore, how: str) -> None:
+            super().__init__()
+            self.objects, self.how = inner.objects, how
+
+        def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+            self.lists += 1
+            assert self.lists < 50, "the listing was asked for again and again: no loop guard"
+            if self.how == "unreadable":
+                return ListPage(200, [], readable=False)
+            page = super().list_page(bucket, prefix, None)
+            return ListPage(200, page.objects[:1], "same-token")  # always the same token: never ends
+
+    for how in ("unreadable", "loop"):
+        root = tmp_path / how
+        store = archived(root)
+        before = tree(root / OLD)
+        got = _remote(root, Odd(store, how))
+        assert got[OLD].codes == ["PRUNE_REMOTE_UNREADABLE"] and tree(root / OLD) == before
+
+
+def test_sessions_not_reached_in_the_time_budget_are_deferred_untouched_and_the_run_ends_clean(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = {d.name: tree(d) for d in tmp_path.iterdir() if d.is_dir()}
+    ticks = iter([0.0, 5.0] + [99.0] * 100)  # the first session starts in time; every later check is past the deadline
+    got = _remote(tmp_path, store, deadline=10.0, clock=lambda: next(ticks))
+    assert got[OLD].action == "deleted"
+    later = [v for v in got.values() if v.action == "deferred"]
+    assert later and all(v.codes == [OUT_OF_TIME] for v in later)
+    for v in later:  # not one file touched, no record written
+        assert tree(tmp_path / v.session) == before[v.session]
+        assert not (tmp_path / RECEIPTS / f"{v.session}.pruned.json").exists()
+
+
+def test_a_bucket_check_that_would_run_past_the_deadline_leaves_the_session_untouched(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+    flaky = Flaky(store, fails=1)
+    now = {"t": 0.0}
+
+    def clock() -> float:
+        return now["t"]
+
+    def sleep(s: float) -> None:
+        now["t"] += s
+
+    got = _remote(tmp_path, flaky, deadline=0.5, clock=clock, sleep=sleep)  # the retry's backoff would end past it
+    assert got[OLD].action == "deferred" and got[OLD].codes == [OUT_OF_TIME] and _kept_whole(tmp_path, before)
+
+
+def test_a_429_storm_on_one_session_never_condemns_the_next_unasked(tmp_path: Path) -> None:
+    from quantdesk_market_data.archive import TRIES
+
+    store = archived(tmp_path)
+
+    class Throttled(MemoryStore):
+        """429 for every page of the first session asked about; the others answer."""
+
+        def __init__(self, inner: MemoryStore) -> None:
+            super().__init__()
+            self.objects = inner.objects
+            self.asked: list[str] = []
+
+        def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+            self.asked.append(prefix)
+            if prefix == f"tape/{OLD}/":
+                return Reply(429)
+            return super().list_page(bucket, prefix, token)
+
+    t = Throttled(store)
+    got = _remote(tmp_path, t)
+    assert got[OLD].codes == ["PRUNE_REMOTE_UNREACHABLE"] and t.asked.count(f"tape/{OLD}/") == TRIES
+    later = [v for v in got.values() if v.session > OLD and v.action == "deleted"]
+    assert later and all(f"tape/{v.session}/" in t.asked for v in later)  # each was asked, and proven
+
+
+def test_the_deadline_is_checked_before_every_page_so_a_slow_bucket_cannot_outrun_it(tmp_path: Path) -> None:
+    store = _many_parts(tmp_path, 30)
+    store.page_size = 5
+    before = tree(tmp_path / OLD)
+    now = {"t": 0.0}
+
+    class SlowPages(MemoryStore):
+        def __init__(self, inner: MemoryStore) -> None:
+            super().__init__()
+            self.objects, self.page_size = inner.objects, inner.page_size
+
+        def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+            now["t"] += 100.0  # each page answers after 100 s
+            return super().list_page(bucket, prefix, token)
+
+    got = _remote(tmp_path, SlowPages(store), deadline=250.0, clock=lambda: now["t"])
+    assert got[OLD].action == "deferred" and got[OLD].codes == [OUT_OF_TIME] and _kept_whole(tmp_path, before)
+    assert now["t"] <= 300.0  # the third page started before 250 s; no fourth was asked for
+
+
+def test_an_http_error_that_is_not_a_transport_error_keeps_one_session_and_the_run_goes_on(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    before = tree(tmp_path / OLD)
+
+    class Garbled(MemoryStore):
+        def __init__(self, inner: MemoryStore) -> None:
+            super().__init__()
+            self.objects = inner.objects
+
+        def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+            if prefix == f"tape/{OLD}/":
+                raise httpx.DecodingError("bad gzip")
+            return super().list_page(bucket, prefix, token)
+
+    got = _remote(tmp_path, Garbled(store))
+    assert got[OLD].codes == ["PRUNE_REMOTE_UNREACHABLE"] and _kept_whole(tmp_path, before)
+    assert any(v.action == "deleted" for v in got.values())
+
+
+def test_a_held_folder_reached_past_the_deadline_stays_under_pruning_exactly_as_it_was(tmp_path: Path) -> None:
+    store = archived(tmp_path, days=(OLD, "2026-11-30"))
+    (tmp_path / PRUNING).mkdir()
+    (tmp_path / OLD).rename(tmp_path / PRUNING / OLD)  # as a run that died right after the move left it
+    before = tree(tmp_path / PRUNING / OLD)
+    for start in (99.0, 0.0):  # past the deadline at the start, and reached inside the bucket check
+        ticks = iter([start] + [99.0] * 100)
+        got = _remote(tmp_path, store, deadline=10.0, clock=lambda ticks=ticks: next(ticks))
+        assert got[OLD].action == "deferred" and got[OLD].codes == [OUT_OF_TIME]
+        assert tree(tmp_path / PRUNING / OLD) == before and not (tmp_path / OLD).exists()
+        assert not (tmp_path / RECEIPTS / f"{OLD}.pruned.json").exists()
+
+
+def test_files_confirmed_by_their_size_alone_are_counted_in_the_log(tmp_path: Path) -> None:
+    from quantdesk_market_data.r2 import Listed, ListPage
+
+    lines: list[dict[str, Any]] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(json.loads(JsonFormatter().format(record)))
+
+    class NoMd5(MemoryStore):
+        def __init__(self, inner: MemoryStore) -> None:
+            super().__init__()
+            self.objects = inner.objects
+
+        def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any:
+            page = super().list_page(bucket, prefix, token)
+            return ListPage(200, [Listed(o.key, o.size, '"abc-2"') for o in page.objects], page.next_token)
+
+    handler = Keep()
+    logging.getLogger("qd").addHandler(handler)
+    try:
+        got = _remote(tmp_path, NoMd5(archived(tmp_path)))
+    finally:
+        logging.getLogger("qd").removeHandler(handler)
+    assert got[OLD].action == "deleted"
+    mine = [x for x in lines if x.get("event") == "tape prune confirmed by size only" and x.get("session") == OLD]
+    assert mine and mine[0]["files"] == 4
+
+
+def test_the_budget_is_the_units_limit_less_the_margin_and_the_old_budget_without_one() -> None:
+    from quantdesk_market_data.__main__ import prune_budget_s
+    from quantdesk_market_data.prune import PRUNE_BUDGET_S, PRUNE_MARGIN_S
+
+    assert prune_budget_s({"QD_JOB_TIMEOUT_S": "1800"}) == 1800 - PRUNE_MARGIN_S == PRUNE_BUDGET_S
+    assert prune_budget_s({"QD_JOB_TIMEOUT_S": "3600"}) == 3600 - PRUNE_MARGIN_S
+    for raw in ("", "abc", "0300", "300", "-5", "1e4"):
+        assert prune_budget_s({"QD_JOB_TIMEOUT_S": raw}) == PRUNE_BUDGET_S
+    assert prune_budget_s({}) == PRUNE_BUDGET_S
+
+
+def test_a_deleting_run_out_of_time_pages_deferred_and_never_resolves_an_unproven_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_market_data import __main__ as entry
+    from tests.helpers import RecordingPages
+
+    pages = RecordingPages()
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    store = archived(tmp_path / "tape")
+    s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
+    monkeypatch.setattr(entry, "prune_budget_s", lambda env: 0.0)  # the deadline is the start: nothing is reached
+    before = tree(tmp_path / "tape" / OLD)
+    assert _prune(s, True, NOW, store=store) == 0
+    assert tree(tmp_path / "tape" / OLD) == before and store.lists == 0
+    assert pages.fired and pages.fired[-1][0] == "md-prune-deferred" and OLD in pages.fired[-1][2]
+    assert "md-prune-unproven" not in {k for k, _, _ in pages.resolved}
+    assert is_page_safe(pages.fired[-1][1]) and is_page_safe(pages.fired[-1][2])
+    monkeypatch.setattr(entry, "prune_budget_s", lambda env: 1500.0)  # a run with time: everything resolves
+    assert _prune(s, True, NOW, store=store) == 0
+    assert {"md-prune-deferred", "md-prune-unproven"} <= {k for k, _, _ in pages.resolved}
+
+
+def test_each_session_is_logged_as_soon_as_it_is_decided(tmp_path: Path) -> None:
+    store = archived(tmp_path)
+    order: list[str] = []
+    seen = {"deleted_before_last": False}
+
+    def on(v: Any) -> None:
+        order.append(v.session)
+        if v.session != OLD and not (tmp_path / OLD).exists():
+            seen["deleted_before_last"] = True
+
+    _remote(tmp_path, store, on_session=on)
+    assert order and order == sorted(order) and seen["deleted_before_last"]
+
+
+def test_r2_lists_one_page_signed_with_its_query_and_reads_sizes_etags_and_the_next_token() -> None:
+    from quantdesk_market_data.r2 import R2, canonical_query
+    from tests.helpers import KEY, SECRET
+
+    seen: list[httpx.Request] = []
+    body = (
+        b'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        b"<IsTruncated>true</IsTruncated><NextContinuationToken>tok/2+=</NextContinuationToken>"
+        b"<Contents><Key>tape/2026-11-16/manifest.json</Key><Size>123</Size><ETag>&quot;" + b"a" * 32 + b"&quot;</ETag>"
+        b'</Contents><Contents><Key>tape/2026-11-16/sip-0001.jsonl.gz</Key><Size>7</Size><ETag>"x-2"</ETag></Contents>'
+        b"</ListBucketResult>"
+    )
+
+    def answer(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, content=body)
+
+    r2 = R2("0" * 32, KEY, SECRET, client=httpx.Client(transport=httpx.MockTransport(answer)))
+    page = r2.list_page(BUCKET, "tape/2026-11-16/", "tok/2+=")
+    assert page.status == 200 and page.readable and page.next_token == "tok/2+="
+    assert [(o.key, o.size, o.etag) for o in page.objects] == [
+        ("tape/2026-11-16/manifest.json", 123, '"' + "a" * 32 + '"'),
+        ("tape/2026-11-16/sip-0001.jsonl.gz", 7, '"x-2"'),
+    ]
+    req = seen[0]
+    assert req.method == "GET" and req.url.path == f"/{BUCKET}"
+    assert req.url.query.decode() == canonical_query(
+        {"list-type": "2", "prefix": "tape/2026-11-16/", "max-keys": "1000", "continuation-token": "tok/2+="}
+    )
+    assert "continuation-token=tok%2F2%2B%3D" in req.url.query.decode()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not xml",
+        b"<Error><Code>InternalError</Code></Error>",
+        b'<!DOCTYPE x [<!ENTITY a "b">]><ListBucketResult><Contents><Key>&a;</Key></Contents></ListBucketResult>',
+        b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",  # truncated with no token
+        b"<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>",  # an object without a key
+    ],
+)
+def test_r2_a_listing_body_it_cannot_read_is_unreadable_never_an_empty_bucket(body: bytes) -> None:
+    from quantdesk_market_data.r2 import R2
+    from tests.helpers import KEY, SECRET
+
+    r2 = R2(
+        "0" * 32,
+        KEY,
+        SECRET,
+        client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=body))),
+    )
+    page = r2.list_page(BUCKET, "tape/2026-11-16/")
+    assert not page.readable and page.objects == []
+
+
+def test_r2_a_listing_that_is_not_200_carries_its_status_and_retry_after() -> None:
+    from quantdesk_market_data.r2 import R2
+    from tests.helpers import KEY, SECRET
+
+    answer = httpx.Response(429, headers={"Retry-After": "3"})
+    r2 = R2("0" * 32, KEY, SECRET, client=httpx.Client(transport=httpx.MockTransport(lambda r: answer)))
+    page = r2.list_page(BUCKET, "tape/2026-11-16/")
+    assert (page.status, page.retry_after, page.objects) == (429, 3.0, [])
 
 
 def test_r2_head_reads_the_size_and_the_etag() -> None:
@@ -1505,7 +1763,6 @@ def test_an_archive_refused_by_the_tape_lock_pages_like_a_failed_upload_and_reso
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import fcntl
-    import time
 
     from quantdesk_market_data import __main__ as entry
     from tests.helpers import RecordingPages
@@ -1533,7 +1790,6 @@ def test_an_archive_refused_by_the_tape_lock_pages_like_a_failed_upload_and_reso
 def test_the_deleting_prune_pages_a_refusal_and_an_unproven_session_and_resolves_on_a_clean_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import time
 
     from quantdesk_market_data import __main__ as entry
     from tests.helpers import RecordingPages

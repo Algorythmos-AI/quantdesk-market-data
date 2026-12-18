@@ -15,10 +15,20 @@ session is removed only when ALL hold:
      parts with those hashes. The calendar mark (never uploaded) must say what the receipted manifest says. A file that
      nothing accounts for, a symlink, a folder, or one mismatch keeps the WHOLE session;
   4. when `run` is given a store (the command gives it one with `--delete` unless `QD_MD_TAPE_PRUNE_REMOTE_CHECK=0`),
-     the bucket confirms every file about to be unlinked: a HEAD per object, up to `REMOTE_WORKERS` in flight at
-     once, which must exist with the receipt's size and, when the ETag is an md5, the local file's md5
-     (`remote_check`). Unreachable, or any other answer, keeps the session. It is asked after the local checks and
-     before the record, the move or any unlink.
+     the bucket confirms every file about to be unlinked: the session's prefix is listed (ListObjectsV2, a thousand
+     objects a page), and each file must be listed at its receipted key with the receipt's size and, when the ETag is
+     an md5, the local file's md5 (`remote_check`). A page that fails (a transport error, a 429 or a 5xx) is asked
+     again with the archive's bounded backoff (`archive._Retry`); a bucket still unreachable after that, or any other
+     answer, keeps the session. It is asked after the local checks and before the record, the move or any unlink.
+     (Until 2026-12-18 it was a HEAD per object: 150-165 files a second, so one session of 200,000-245,000 parts took
+     20-27 of the job's 30 minutes, two never fitted, and one failed HEAD out of 197,422 kept a session for a day.)
+
+A deleting run has a time budget (`run(deadline=...)`; the command gives the unit's limit less `PRUNE_MARGIN_S`): a
+session not started by then, or whose bucket check reaches it (checked before every page and every retry), is not
+touched and says `deferred` (`PRUNE_OUT_OF_TIME`); the next run takes it, and the command pages while any is deferred.
+A session past its bucket check is finished (its local hashing and unlinking, normally well inside the margin); a run
+killed in the middle of that leaves the folder under `pruning/`, which the next run finishes. Each session's line is
+logged as soon as it is decided (`on_session`), not at the end of the run.
 
 Scope: the listing compares local files with the local receipt the archive job wrote after it uploaded and verified
 each object; it never contacts the bucket and reads no secret. Only the deleting run asks the bucket.
@@ -49,23 +59,28 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import errno
+import functools
 import hashlib
 import json
+import logging
 import os
+import random
 import re
 import stat
-import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-from quantdesk_market_data.archive import RECEIPTS, key_of
+import httpx
+
+from quantdesk_market_data.archive import RECEIPTS, Failed, _Deadline, _Retry, key_of
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
-from quantdesk_market_data.r2 import KEEPALIVE
 from quantdesk_market_data.tape import DEGRADED_MARK, MANIFEST, session_end, session_key
 from quantdesk_market_data.tapelock import tape_lock
 
+log = logging.getLogger("qd")
 PRUNING: Final = "pruning"  # <root>/pruning/<session>: a session taken out of the root, its files being unlinked
 RECORD_SUFFIX: Final = ".pruned.json"
 MAX_RETENTION_DAYS: Final = 3650
@@ -74,10 +89,12 @@ _SESSION: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PART: Final = re.compile(r"[a-z]+-\d{4,}\.jsonl\.gz")
 _SHA: Final = re.compile(r"[0-9a-f]{64}")
 _MD5: Final = re.compile(r"[0-9a-f]{32}")
-# HEADs in flight at once in `remote_check`: the R2 client keeps this many connections alive (`r2.KEEPALIVE`), the
-# archive's largest pool
-REMOTE_WORKERS: Final = KEEPALIVE
-REMOTE_WINDOW: Final = 4  # HEADs queued at once, per worker: never one per file of a session (the job's memory cap)
+# The deleting command's time budget: the unit's limit (QD_JOB_TIMEOUT_S, jobs.yaml `tape-prune` timeout_s, rendered as
+# RuntimeMaxSec) less PRUNE_MARGIN_S, so no session or page is started past it and a session's local work (hashing,
+# unlinking) normally ends inside the margin; PRUNE_BUDGET_S when the limit is absent or unreadable (the 1800 s unit)
+PRUNE_MARGIN_S: Final = 300
+PRUNE_BUDGET_S: Final = 1800.0 - PRUNE_MARGIN_S
+OUT_OF_TIME: Final = "PRUNE_OUT_OF_TIME"
 _DIR: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE: Final = os.O_RDONLY | os.O_NOFOLLOW
 
@@ -113,7 +130,7 @@ class Verdict:
     codes: list[str] = field(default_factory=list)
     names: list[str] = field(default_factory=list)  # what would be unlinked, the manifest last
     manifest_sha256: str | None = None
-    action: str = "kept"
+    action: str = "kept"  # kept, unproven, failed, deleted, would_delete, or deferred (out of time, not touched)
     errno_name: str = ""  # the errno of a failed deletion step (a name such as ENOSPC; never a path)
 
     @property
@@ -344,6 +361,10 @@ def examine(folder_fd: int, session: str, receipt: dict[str, Any] | None, bucket
 
 
 # ---- the bucket's own word ----
+class _OutOfTime(Exception):
+    """The bucket check would run past the run's deadline: the session is left as it is."""
+
+
 def remote_check(
     store: Remote,
     bucket: str,
@@ -351,67 +372,76 @@ def remote_check(
     folder_fd: int,
     names: list[str],
     want: dict[str, tuple[str, int]],
-    workers: int = REMOTE_WORKERS,
+    retry: _Retry | None = None,
 ) -> str | None:
     """None when the bucket holds every file in `names` (the calendar mark is never uploaded) at its receipted key,
     with the receipt's size and, when the ETag is an md5 (one PUT, as the archive writes), the local file's md5.
-    Otherwise a reason: a HEAD that raises or answers anything but 200 or 404 is `PRUNE_REMOTE_UNREACHABLE`; an answer
-    without a plain size is `PRUNE_REMOTE_UNREADABLE`.
+    Otherwise a reason: a listing page that still fails after `retry`'s tries (a transport error, a 429, a 5xx) or
+    answers another status is `PRUNE_REMOTE_UNREACHABLE`; a page this client cannot read, an object without a plain
+    size, or a listing that does not advance is `PRUNE_REMOTE_UNREADABLE`; a file not listed is `PRUNE_REMOTE_MISSING`.
+    With several files wrong the reason is that of the earliest in `names`. A file without a receipt is refused
+    before anything is asked. Raises `_OutOfTime` when a try would start past `retry`'s deadline.
 
-    Up to `workers` HEADs are in flight at once (one at a time, a session of tens of thousands of parts outlasted the
-    job). The first failure stops the asking: what was not yet asked is skipped, and the reason returned is that of
-    the earliest file in `names` found failing (with several failing, which are found first can differ from run to
-    run; the session is kept either way). A file without a receipt is refused before anything is asked."""
+    The session's prefix is listed page by page (`r2.R2.list_page`); only the names asked about are held, never the
+    whole listing (the job runs under a 256M memory cap)."""
     todo = [n for n in names if n != DEGRADED_MARK]
     if any(n not in want for n in todo):
         return "PRUNE_FILE_WITHOUT_RECEIPT"
     if not todo:
         return None
-    stop = threading.Event()
+    retry = retry or _Retry(sleep=time.sleep, clock=time.monotonic, rand=random.random, deadline=None)
+    order = {n: i for i, n in enumerate(todo)}
     found: dict[int, str] = {}
-
-    def ask(i: int, name: str) -> None:
-        if stop.is_set():
-            return
+    prefix = key_of(session, "")
+    left = set(todo)
+    size_only = [0]
+    token: str | None = None
+    seen_tokens: set[str] = set()
+    while True:
+        if retry.deadline is not None and retry.clock() >= retry.deadline:  # no page is asked for past the deadline
+            raise _OutOfTime
         try:
-            why = _confirm(store, bucket, session, folder_fd, name, want[name][1])
-        except BaseException:
-            stop.set()  # an error that is not the bucket's answer: nothing more is asked, and it is raised below
-            raise
-        if why:
-            found[i] = why  # recorded before the stop, so no file is skipped while `found` is still empty
-            stop.set()
-
-    size = max(1, min(workers, len(todo)))
-    pool = ThreadPoolExecutor(max_workers=size)
-    queued: set[Future[None]] = set()
-    try:
-        for i, name in enumerate(todo):
-            if stop.is_set():
-                break
-            if len(queued) >= REMOTE_WINDOW * size:  # a bounded queue: the job runs under a memory cap
-                done, queued = wait(queued, return_when=FIRST_COMPLETED)
-                for job in done:
-                    job.result()  # an error that is not the bucket's answer is raised, as when asked one by one
-            queued.add(pool.submit(ask, i, name))
-        for job in queued:
-            job.result()
-    finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+            page = retry.call(functools.partial(store.list_page, bucket, prefix, token), f"list {prefix}")
+        except _Deadline:
+            raise _OutOfTime from None
+        except Failed as e:
+            log.warning("tape prune bucket unreachable", extra={"session": session, "code": e.code, "exc": e.exc})
+            return "PRUNE_REMOTE_UNREACHABLE"
+        except httpx.HTTPError as e:  # not a transport error (a body that cannot be decoded, say): nothing is known
+            extra = {"session": session, "code": "http", "exc": e.__class__.__name__}
+            log.warning("tape prune bucket unreachable", extra=extra)
+            return "PRUNE_REMOTE_UNREACHABLE"
+        status = getattr(page, "status", None)
+        if status != 200:
+            log.warning("tape prune bucket unreachable", extra={"session": session, "status": status})
+            return "PRUNE_REMOTE_UNREACHABLE"
+        if not getattr(page, "readable", False):
+            return "PRUNE_REMOTE_UNREADABLE"
+        for obj in getattr(page, "objects", []):
+            key = getattr(obj, "key", "")
+            name = key[len(prefix) :] if isinstance(key, str) and key.startswith(prefix) else None
+            if name is None or name not in left:
+                continue  # not asked about (an object outside the prefix is never one of the session's)
+            left.discard(name)
+            why = _matches(obj, folder_fd, name, want[name][1], size_only)
+            if why:
+                found[order[name]] = why
+        token = getattr(page, "next_token", None)
+        if not token:
+            break
+        if not isinstance(token, str) or token in seen_tokens:  # a listing that does not advance: nothing is proven
+            return "PRUNE_REMOTE_UNREADABLE"
+        seen_tokens.add(token)
+    for name in left:
+        found[order[name]] = "PRUNE_REMOTE_MISSING"
+    if size_only[0]:  # no md5 ETag: those files were confirmed by their size alone (as with a HEAD before)
+        log.warning("tape prune confirmed by size only", extra={"session": session, "files": size_only[0]})
     return found[min(found)] if found else None
 
 
-def _confirm(store: Remote, bucket: str, session: str, folder_fd: int, name: str, size_wanted: int) -> str | None:
-    """One file: None when the bucket holds it with the receipt's size (and its md5, when the ETag is one)."""
-    try:
-        r = store.head(bucket, key_of(session, name))
-    except Exception:  # noqa: BLE001 — a network, TLS or proxy error: the bucket was not asked, so nothing is known
-        return "PRUNE_REMOTE_UNREACHABLE"
-    status, size, etag = getattr(r, "status", None), getattr(r, "size", None), getattr(r, "etag", None)
-    if status == 404:
-        return "PRUNE_REMOTE_MISSING"
-    if status != 200:
-        return "PRUNE_REMOTE_UNREACHABLE"
+def _matches(obj: Any, folder_fd: int, name: str, size_wanted: int, size_only: list[int]) -> str | None:
+    """One listed object: None when it has the receipt's size (and the local file's md5, when its ETag is one)."""
+    size, etag = getattr(obj, "size", None), getattr(obj, "etag", None)
     if isinstance(size, bool) or not isinstance(size, int):
         return "PRUNE_REMOTE_UNREADABLE"
     if size != size_wanted:
@@ -423,6 +453,8 @@ def _confirm(store: Remote, bucket: str, session: str, folder_fd: int, name: str
             return "PRUNE_UNREADABLE"
         if local != tag:
             return "PRUNE_REMOTE_CHECKSUM_MISMATCH"
+    else:
+        size_only[0] += 1
     return None
 
 
@@ -473,16 +505,21 @@ class Outcome:
     deleted_bytes: int = 0
 
     @property
+    def deferred(self) -> list[Verdict]:
+        """Sessions not touched because the run's time budget ran out: the next run takes them."""
+        return [v for v in self.sessions if v.action == "deferred"]
+
+    @property
     def unproven(self) -> list[Verdict]:
         """Sessions past retention that could not be deleted: no proof, or a deletion that failed."""
         return [v for v in self.sessions if v.action in ("unproven", "failed")]
 
 
 class Remote(Protocol):
-    """What the prune asks of the bucket: an object's size and ETag (`r2.R2.head`). It is called from several threads
-    at once (`remote_check`), as the archive calls it."""
+    """What the prune asks of the bucket: one page of the keys under a prefix, with their sizes and ETags
+    (`r2.R2.list_page`: `status`, `objects`, `next_token`, `readable`, `retry_after`)."""
 
-    def head(self, bucket: str, key: str) -> Any: ...
+    def list_page(self, bucket: str, prefix: str, token: str | None = None) -> Any: ...
 
 
 class _Changed(Exception):
@@ -504,6 +541,12 @@ class _Run:
     real: list[str] = field(default_factory=list)  # date-named REAL folders in the root (no link, no file)
     held: list[str] = field(default_factory=list)  # date-named real folders under pruning/
     sealed: dict[str, bool] = field(default_factory=dict)
+    deadline: float | None = None  # `clock()` time after which no session is started and no page is asked for
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+
+    def out_of_time(self) -> bool:
+        return self.deadline is not None and self.clock() >= self.deadline
 
     # ---- reading ----
     def receipt(self, session: str) -> dict[str, Any] | None:
@@ -518,7 +561,12 @@ class _Run:
         if self.store is None or not self.delete or not v.ok:
             return
         want = receipt_objects(self.receipt(v.session), v.session, self.bucket, Verdict(v.session))
-        why = remote_check(self.store, self.bucket, v.session, folder_fd, v.names, want)
+        try:
+            # a fresh retry per session: a 429 storm that spent one session's tries never condemns the next unasked
+            retry = _Retry(sleep=self.sleep, clock=self.clock, rand=random.random, deadline=self.deadline)
+            why = remote_check(self.store, self.bucket, v.session, folder_fd, v.names, want, retry)
+        except _OutOfTime:
+            why = OUT_OF_TIME
         if why:
             v.keep(why)
 
@@ -647,6 +695,9 @@ class _Run:
                 else examine(folder_fd, session, self.receipt(session), self.bucket, leftover=True)
             )
             self.confirm(v, folder_fd)
+            if v.codes == [OUT_OF_TIME]:  # left under pruning/ as it is: the next run finishes it
+                v.action = "deferred"
+                return v
             if not v.ok:
                 v.action = "unproven"
                 if self.delete:
@@ -696,12 +747,17 @@ class _Run:
         early = self.policy(session, protected)
         if early is not None:
             return early
+        if self.out_of_time():
+            return Verdict(session, codes=[OUT_OF_TIME], action="deferred")
         folder_fd = _open_dir(session, self.root_fd)
         if folder_fd is None:  # it was a real folder when the root was listed, and is not now
             return Verdict(session, codes=["PRUNE_NOT_A_FOLDER"], action="unproven")
         try:
             v = examine(folder_fd, session, self.receipt(session), self.bucket, leftover=False)
             self.confirm(v, folder_fd)
+            if v.codes == [OUT_OF_TIME]:
+                v.action = "deferred"
+                return v
             if not v.ok:
                 v.action = "unproven"
                 return v
@@ -768,7 +824,17 @@ def _protected(real: list[str], sealed: dict[str, bool], now: dt.datetime) -> di
 
 
 def run(
-    root: Path, bucket: str, retention: int, now: dt.datetime, *, delete: bool, store: Remote | None = None
+    root: Path,
+    bucket: str,
+    retention: int,
+    now: dt.datetime,
+    *,
+    delete: bool,
+    store: Remote | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    on_session: Callable[[Verdict], None] | None = None,
 ) -> Outcome:
     """List (or, with `delete`, remove) every session the rules allow. Raises PruneRefused when nothing may be
     decided at all: a retention out of range, no tape root, a root or a working folder that is a link or on another
@@ -786,7 +852,7 @@ def run(
                     stack.enter_context(tape_lock(root))
                 except TapeLocked as e:
                     raise PruneRefused(e.codes, e.detail) from None
-            return _run(root_fd, bucket, retention, now, delete, stack, store)
+            return _run(root_fd, bucket, retention, now, delete, stack, store, deadline, clock, sleep, on_session)
     finally:
         os.close(root_fd)
 
@@ -799,6 +865,10 @@ def _run(
     delete: bool,
     stack: contextlib.ExitStack,
     store: Remote | None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    on_session: Callable[[Verdict], None] | None = None,
 ) -> Outcome:
     for fixed in (RECEIPTS, PRUNING):
         if _lstat(fixed, root_fd) is not None and not _is_dir(fixed, root_fd):
@@ -835,23 +905,33 @@ def _run(
         store=store,
         real=[n for n in dated if _is_dir(n, root_fd)],
         held=held,
+        deadline=deadline,
+        clock=clock,
+        sleep=sleep,
     )
     ctx.sealed = {s: _sealed(s, root_fd) for s in ctx.real}
     out = Outcome()
+
+    def decided(v: Verdict) -> None:
+        out.sessions.append(v)
+        if on_session is not None:
+            on_session(v)
+
     if delete:
         ctx.reconcile()
     for session in ctx.held:
-        out.sessions.append(ctx.finish(session))
+        if ctx.out_of_time():
+            decided(Verdict(session, codes=[OUT_OF_TIME], action="deferred"))
+            continue
+        decided(ctx.finish(session))
     protected = _protected(ctx.real, ctx.sealed, now)
     for session in dated:
         if session in ctx.real:
-            out.sessions.append(ctx.one(session, protected))
+            decided(ctx.one(session, protected))
         else:  # a link or a file named like a session: never entered, never counted as a session
             st = _lstat(session, root_fd)
             link = st is not None and stat.S_ISLNK(st.st_mode)
-            out.sessions.append(
-                Verdict(session, codes=["PRUNE_SYMLINK" if link else "PRUNE_NOT_A_FOLDER"], action="unproven")
-            )
+            decided(Verdict(session, codes=["PRUNE_SYMLINK" if link else "PRUNE_NOT_A_FOLDER"], action="unproven"))
     done = [v for v in out.sessions if v.action == "deleted"]
     out.deleted_files, out.deleted_bytes = sum(v.files for v in done), sum(v.bytes for v in done)
     return out

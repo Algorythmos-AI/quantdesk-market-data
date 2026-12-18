@@ -36,7 +36,7 @@ class Settings:
     # not set; set but empty is malformed and refused), or None. Not parsed here: only the prune command reads it (`prune.retention_days`), so a wrong value
     # refuses that command (it never falls back to the default) and never stops the service.
     tape_retention_days: str | None = DEFAULT_TAPE_RETENTION_DAYS
-    # Before deleting, the prune asks the bucket (a HEAD per object) that each file is there with the receipt's size
+    # Before deleting, the prune asks the bucket (a listing of the session's prefix) that each file is there with the receipt's size
     # and checksum. On unless QD_MD_TAPE_PRUNE_REMOTE_CHECK is exactly "0".
     tape_prune_remote_check: bool = True
     entitlement_recheck_s: float = 600.0
