@@ -76,10 +76,20 @@ Conditions: Linux VM (4 CPUs, arm64), 3.5 CPUs, 2 GiB, one core busy, three enco
 | 2.5× | 14.8 M | 6,834,388 (46%) | 485 MiB | | |
 | 3× | 17.7 M (old: 14.8 M; its loop saturated) | 6,652,752 (45%) | 507 MiB | 0 | 6.9 MiB |
 | 4× | 21.0 M (the loop's parse limit on this VM, about 250,000 rows/s) | | | 0 | 8.5 MiB |
-| `target` | 29.9 M | OLD_TARGET | | 0 | 13.4 MiB |
+| `target` | 29.9 M | 17,227,732 (58%) | 500 MiB | 0 | 13.4 MiB |
 
 The buffer peaks above 256 MiB in the old code are the double charge at work: the accounted bytes passed
 the bound before the memory did.
+
+Two more runs set what to watch next:
+
+- **One OPRA row a frame (12-16 ×1).** The old recorder dropped 4,392,470 of 5.9 M rows (74%). The fixed one,
+  at 2×, dropped none, but the loop's own parse of one-row frames topped out near 100,000 rows/s on this VM, so
+  only 8.0 M of the 11.8 M rows were fed. 12-16 lost 0.064% on the host, so the real frames carry several rows
+  (section C of the host read gives the figure). If they ever carry one, the event loop is the next limit.
+- **Two encoders (12-16 ×3).** The fixed recorder dropped 835,762 rows (4.7%), against none with three. Once the
+  GIL limit is gone, the encoder processes are the limit, and that one scales with cores. The target holds with
+  `QD_MD_TAPE_ENCODERS=3`, the host's setting. The code's default is 2.
 
 **Calibration.** These runs are on a developer VM, not the host. The host-read output (section J: the host's
 rows/s against the service's CPU in the 2026-12-18 sampler window) gives the host's cost per row. Until it is
