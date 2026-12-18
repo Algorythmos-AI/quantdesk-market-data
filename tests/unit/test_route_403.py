@@ -329,7 +329,9 @@ async def test_a_route_page_that_is_lost_does_not_close_the_gate_while_a_lost_pr
     assert await svc.gate.probe()
     assert await ask_news(svc) == "DATA_ROUTE_FORBIDDEN_403"
     assert [a for a in attempts if "data_route_forbidden_403 news" in a]  # the page was tried, and refused
-    assert not list((tmp_path / "alerts").glob("spool/*.json"))  # and not spooled: it is lost
+    # and not spooled: it is lost. Core 0.3.0 spools per channel (`spool/<channel>/`), so a glob of `spool/*.json`
+    # would pass whatever happened; spool_count() counts every channel's spool and 0.2.0's flat one.
+    assert alerts.spool_count() == 0
     assert pages.lost == 0 and not svc.gate.page_lost_active and svc.gate.ok
     assert (await svc.stock_quote("AAPL"))["feed"] == "sip"  # quote data is still served
     page(pages, "md-x", "SOME_INCIDENT", 5)  # the control: the same phone loses a priority-5 page

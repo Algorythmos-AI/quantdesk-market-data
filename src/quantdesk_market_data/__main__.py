@@ -55,7 +55,9 @@ def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
     try:
         return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
     except FailClosedError:
-        return None  # no Telegram bot token or chat id: the service still runs, and says so in its health and logs
+        # no usable Telegram bot token or chat id (Pushover alone is never enough): the service still runs, and says so
+        # in its health and logs
+        return None
 
 
 SHUTDOWN_HTTP_S: Final = 3  # open HTTP requests get this long after SIGTERM: the tape needs the rest of the grace

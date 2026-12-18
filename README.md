@@ -182,13 +182,14 @@ Non-secret settings: `QD_MD_DATA_DIR` (`/data`), `QD_MD_HOST` (bind address, `0.
 `QD_MD_CALENDAR_URL` and `QD_MD_CONTRACTS_URL`, `QD_MD_ASSETS_URL` (unset by default; plain http only for `QD_MD_CALENDAR_INTERNAL_HOSTS`, default `execution`), `QD_MD_TAPE_BUCKET` (name starts `qd-`), `QD_MD_TAPE_RETENTION_DAYS` (7 when not set; read only by `prune`, which refuses a set value, empty included, that is not plain digits 1 to 3650), `QD_MD_TAPE_PRUNE_REMOTE_CHECK` (on; `0` turns off the prune's HEAD check), `QD_MD_TAPE_ENCODERS` (2, for the 2.5 CPU cap; 1 for 1.5; a whole number 1 to 4, anything else refused at start; a failed encoder process shows as `tape_encoders` degraded, `TAPE_ENCODER_FAILED`, in `/health`), `QD_MD_ENTITLEMENT_RECHECK_S` (600), `QD_MD_P2_SYMBOLS`, `QD_MD_P2_CONTRACTS_PER_ROOT` (40), `QD_MD_SELF_URL`.
 The health heartbeat (every 60 s to `QD_API_URL/ingest/health`, default `http://api:8000`, key id `QD_API_KEY_ID` default `market-data-1`) and the alert client's `QD_PROXY_URL` are also settings.
 Secret files: `qd_publish_key` (heartbeat), `qd_data_key_id`, `qd_data_secret_key` (required); `qd_telegram_bot_token`, `qd_telegram_chat_id` (pages);
+`qd_pushover_app_token`, `qd_pushover_user_key` (pages, optional; without them, or with core's absent marker, pages go to Telegram only);
 `qd_hc_ping_key` (healthchecks pings); `qd_r2_account_id`, `qd_r2_key_id`, `qd_r2_secret_key` (archive job only).
 
 ## Deployment
 
 Built by CI (`.github/workflows/ci.yml`) into `ghcr.io/algorythmos-ai/quantdesk-market-data` and deployed by the
 owner with `qd-deploy market-data <digest>` (quantdesk-infra). Its egress is the proxy, which lets it reach
-`data.alpaca.markets`, `stream.data.alpaca.markets`, R2 (the tape), `api.telegram.org` and `hc-ping.com`, on 443 only;
+`data.alpaca.markets`, `stream.data.alpaca.markets`, R2 (the tape), `api.telegram.org`, `api.pushover.net` (when Pushover is configured) and `hc-ping.com`, on 443 only;
 the trading host is denied (quantdesk-infra `compose/qd-market-data.yaml`). Inside the host it talks plain http only to
 the allow-listed qd-internal services `api` (heartbeat) and `execution` (calendar, clock and contracts relays).
 Scheduled work is `jobs.yaml`.
