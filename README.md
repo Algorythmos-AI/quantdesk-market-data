@@ -153,8 +153,21 @@ AAPL, AMD, AMZN, META, MSFT; `QD_MD_P2_CONTRACTS_PER_ROOT` near-the-money option
 chain on the data host, refreshed hourly, every 5 min after a failed root). A refresh releases the contracts it no
 longer picks unless an engine has wanted them since, so P2 holds at most that many contracts a root. The tape has P2
 traffic when no engine asks for data. The calendar is
-fetched once a day; after a failed fetch it is asked again after 60 s, then 120 s, 240 s and every 300 s until it
+fetched every six hours; after a failed fetch it is asked again after 60 s, then 120 s, 240 s and every 300 s until it
 answers (the calendar source's own client: no data-host request, no REST budget token).
+
+### calendar: stale or not covered
+
+A calendar once held is kept while its refreshes fail (nothing replaces it), and it keeps serving: quotes and every
+data route go on. Its age is reported instead. Older than 24 h (four missed six-hourly refreshes) the `calendar`
+check in `/health` is `degraded`, code `CALENDAR_STALE`; when it does not reach today and the next three sessions
+(New York dates) it is `down`, code `CALENDAR_NOT_COVERED`. Either way the service is `degraded` at most, never `down`
+(HTTP 200), so neither the image HEALTHCHECK nor the `live` job restarts or fails it over a calendar. `/calendar` adds
+`age_s` and `quality` (`ok`, `codes`, the last refresh failure included). Pages (codes only, no symbol, price or host):
+priority 4 once when it goes stale or uncovered; priority 5 at the first check from 09:00 New York (until 16:00) on a
+session day while it still is (a day the calendar does not cover counts as one; a weekend or a holiday it holds, such
+as 12-25, does not); a recovery for each, on the date it was sent, once a refresh succeeds. With no calendar held at
+all these pages are not sent (that is `calendar: degraded` above).
 
 So no data route serves while the calendar is absent. An intraday `/bars` answer whose gap check could not run (no calendar, or
 the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, which only matters between a calendar arriving
@@ -204,6 +217,7 @@ src/quantdesk_market_data/   feeds budget rest streams halts quality state entit
                              relay       read-only relays from execution on qd-internal (option contracts, broker clock)
                              occ         OCC option symbols and the small parsers the quote paths share
                              pages       pages to the owner: a reason code only, no symbol, price or account number
+                             calendar_watch  pages a held calendar that is stale or not covered (#46); never stops serving
                              heartbeat   the 60 s health@1 heartbeat to the api, signed with qd_publish_key; ticks on the minute boundary
                              looplag     the event-loop lag monitor (max and p99 on /health headers and in the P2 ledger)
                              models      quotes and trades as the service keeps them, parsed from stream and REST shapes

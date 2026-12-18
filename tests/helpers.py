@@ -262,6 +262,7 @@ def make_service(
         today = state_now.date()
         start, end = today - dt.timedelta(days=10), today + dt.timedelta(days=400)
         cal.calendar = cal._build(rows(start, end), start, end, today)
+        cal.fetched_at = state_now
     svc = Service(
         settings=Settings(data_dir=tmp_path),
         rest=rest,

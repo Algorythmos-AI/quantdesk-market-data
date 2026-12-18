@@ -180,6 +180,8 @@ Defaults: today through 14 days (New York dates). At most 400 days.
 {
   "covers": {"start": "2026-11-20", "end": "2028-01-04"},
   "fetched_at": "2026-11-30T10:00:00+00:00",
+  "age_s": 3600.0,
+  "quality": {"ok": true, "codes": []},
   "sessions": [
     {"date": "2026-12-24", "open": "2026-12-24T09:30:00-05:00", "close": "2026-12-24T13:00:00-05:00", "half_day": true}
   ]
@@ -189,6 +191,12 @@ Defaults: today through 14 days (New York dates). At most 400 days.
 A date inside `covers` with no session row is a closed day. A date outside it is `503 CALENDAR_NOT_COVERED`. With no
 validated calendar loaded (today's default: there is no source) the answer is `503 CALENDAR_UNAVAILABLE`, detail
 `CALENDAR_NO_SOURCE` (see docs/alpaca-facts.md, "Open").
+
+`age_s` is the seconds since `fetched_at` (a number). `quality` says whether the held calendar is sound: `codes` holds
+`CALENDAR_NOT_COVERED` (it does not reach today and the next three sessions), `CALENDAR_STALE` (fetched more than 24 h
+ago, or at an unknown or future time) and, while either holds, the last refresh failure (`CALENDAR_UNREACHABLE`,
+`CALENDAR_HTTP_503`, ...). A calendar that is not sound is still served; `quality.ok` is false. It is refreshed
+every six hours.
 
 ## `POST /arrival`
 
@@ -280,6 +288,12 @@ second and records how late it woke): `x-qd-loop-lag-max-ms` and `x-qd-loop-lag-
 nothing else (the contract allows no other field), and the lag never changes the status. The same numbers go into the
 P2 ledger's heartbeat rows (`lag`, with `tick_max_ms`, the worst wake since the previous tick) and `p2-report` prints
 them (`loop_lag ...`).
+
+### calendar: stale or not covered
+
+A held calendar older than 24 h makes the `calendar` check `degraded`, code `CALENDAR_STALE`; one that does not
+reach today and the next three sessions makes it `down`, code `CALENDAR_NOT_COVERED`. A calendar check that is not
+`ok`, for any reason, makes the service `degraded` at most (HTTP 200), never `down`, and nothing stops serving.
 
 ### calendar: degraded
 

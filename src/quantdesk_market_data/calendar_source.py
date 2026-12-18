@@ -6,6 +6,10 @@ it has no calendar source at all: `/calendar` answers 503 CALENDAR_UNAVAILABLE a
 degraded (docs/alpaca-facts.md, "Open"). `QD_MD_CALENDAR_URL`, when the owner sets it, names an https source of the
 same row shape (`date`, `open`, `close`); NO credential is ever sent to it. No fallback: no weekday guess, no bundled
 calendar. A good fetch is cached on disk and reused for up to a week only while it still covers the days ahead.
+
+A calendar held in memory is kept while refreshes fail (no fallback replaces it), so its age is reported: older than
+`STALE_AFTER` (four missed six-hourly refreshes) it is `CALENDAR_STALE`, and one that does not reach today and the next
+`SESSIONS_AHEAD` sessions is `CALENDAR_NOT_COVERED` (`problems`). Neither stops it being used.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 import httpx
-from quantdesk_core.clock import Calendar, CalendarError
+from quantdesk_core.clock import ET, Calendar, CalendarError
 
 from quantdesk_market_data.errors import UpstreamError
 
@@ -26,6 +30,9 @@ CACHE_MAX_AGE: Final = dt.timedelta(days=7)
 LOOK_BACK_DAYS: Final = 10
 LOOK_AHEAD_DAYS: Final = 400
 MIN_DAYS_AHEAD: Final = 3
+STALE_AFTER: Final = dt.timedelta(hours=24)  # a held calendar older than this is CALENDAR_STALE
+SESSIONS_AHEAD: Final = 3  # a held calendar must reach today and this many sessions after it
+SESSION_SEARCH_DAYS: Final = 14  # no three sessions within two weeks is read as not covered, never as fine
 
 
 def check_url(url: str, internal_hosts: Collection[str] = ()) -> str:
@@ -117,6 +124,54 @@ class CalendarStore:
             return False
         self.calendar, self.fetched_at = cal, fetched
         return True
+
+    def age_s(self, now: dt.datetime) -> float | None:
+        """Seconds since the held calendar was fetched; None when none was."""
+        return None if self.fetched_at is None else (now - self.fetched_at).total_seconds()
+
+    def is_stale(self, now: dt.datetime) -> bool:
+        """Older than STALE_AFTER. An unknown fetch time, or one in the future, is stale too: never read as fresh."""
+        age = self.age_s(now)
+        return age is None or age < 0 or age > STALE_AFTER.total_seconds()
+
+    def covers_ahead(self, now: dt.datetime) -> bool:
+        """The held calendar covers today (New York) and the next SESSIONS_AHEAD sessions after it."""
+        if self.calendar is None:
+            return False
+        today = now.astimezone(ET).date()
+        try:
+            self.calendar.session_for(today)  # raises when today is outside the range
+            found, d = 0, today
+            for _ in range(SESSION_SEARCH_DAYS):
+                d += dt.timedelta(days=1)
+                if self.calendar.session_for(d) is not None:
+                    found += 1
+                    if found >= SESSIONS_AHEAD:
+                        return True
+        except CalendarError:
+            return False
+        return False
+
+    def problems(self, now: dt.datetime) -> list[str]:
+        """The held calendar's reason codes, worst first; empty when it is sound. None held: CALENDAR_UNAVAILABLE."""
+        if self.calendar is None:
+            return ["CALENDAR_UNAVAILABLE"]
+        codes = []
+        if not self.covers_ahead(now):
+            codes.append("CALENDAR_NOT_COVERED")
+        if self.is_stale(now):
+            codes.append("CALENDAR_STALE")
+        return codes
+
+    def is_session_day(self, day: dt.date) -> bool:
+        """For paging only: a session in the held calendar. A day it does not cover counts as one (fail toward a
+        page); a closed day it covers (a weekend, a holiday) does not."""
+        if self.calendar is None:
+            return True
+        try:
+            return self.calendar.session_for(day) is not None
+        except CalendarError:
+            return True
 
     def view(self, start: dt.date, end: dt.date) -> dict[str, Any]:
         """The validated sessions in [start, end] for the API. Raises CalendarError if the range is not covered or no

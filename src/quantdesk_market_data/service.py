@@ -28,6 +28,8 @@ from quantdesk_core.publish import PublishSecrets
 from quantdesk_market_data import SERVICE_NAME, __version__, tape
 from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.calendar_source import CalendarStore
+from quantdesk_market_data.calendar_watch import TICK_S as CALENDAR_WATCH_S
+from quantdesk_market_data.calendar_watch import CalendarWatch
 from quantdesk_market_data.corpactions import SplitFactors, factor_series, suspect_split
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import QuoteNotFound
@@ -86,7 +88,7 @@ TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour"
 ADJUSTMENTS: Final = ("raw", "split", "asof")
 
 
-CALENDAR_REFRESH_S: Final = 86_400.0  # after a good fetch
+CALENDAR_REFRESH_S: Final = 21_600.0  # after a good fetch: every 6 h, so STALE_AFTER (24 h) is four missed refreshes
 CALENDAR_RETRY_S: Final = 60.0  # after the first failed fetch
 CALENDAR_RETRY_MAX_S: Final = 300.0
 
@@ -94,7 +96,7 @@ CALENDAR_RETRY_MAX_S: Final = 300.0
 def calendar_wait(failures: int) -> float:
     """Seconds until the next calendar fetch, given how many fetches in a row have failed.
 
-    After a success: a day. After a failure: 60 s, then doubling (120, 240) to a cap of 300 s, so a source that comes
+    After a success: six hours. After a failure: 60 s, then doubling (120, 240) to a cap of 300 s, so a source that comes
     back is read within a minute at first and within five at worst, and a source that stays down is asked at most 12
     times an hour. The fetch goes to the calendar source on its own client, never to the data host, so it takes no
     token from the REST budget."""
@@ -156,6 +158,7 @@ class Service:
         self._tasks: list[asyncio.Task[None]] = []
         self._streams_started = False
         self._last_doc: dict[str, Any] | None = None
+        self.calendar_watch = CalendarWatch(calendar, pages, now)
         if heartbeat is not None:
             heartbeat.on_result = self._on_heartbeat
 
@@ -171,6 +174,7 @@ class Service:
         self._tasks = [
             asyncio.create_task(self._entitlement_loop(), name="entitlement"),
             asyncio.create_task(self._calendar_loop(), name="calendar"),
+            asyncio.create_task(self._calendar_watch_loop(), name="calendar-watch"),
             asyncio.create_task(self._tape_loop(), name="tape"),
             asyncio.create_task(self._pager_loop(), name="pager"),
             asyncio.create_task(self.lag.run(), name="looplag"),
@@ -261,7 +265,7 @@ class Service:
                 self._failed("entitlement", e)
 
     async def _calendar_loop(self) -> None:
-        """Refresh the calendar daily; after a failed fetch, retry on `calendar_wait`'s short cadence. No data is
+        """Refresh the calendar every six hours; after a failed fetch, retry on `calendar_wait`'s short cadence. No data is
         served without a calendar (`require_serving`), so the retry is what brings the service back."""
         failures = 0
         while True:
@@ -272,6 +276,16 @@ class Service:
                 self._failed("calendar", e)
             failures = 0 if ok else failures + 1
             await asyncio.sleep(calendar_wait(failures))
+
+    async def _calendar_watch_loop(self) -> None:
+        """Every 30 s: page a held calendar that went stale or uncovered, and the 09:00 check (calendar_watch.py).
+        It only pages: nothing here stops a stream or a route."""
+        while True:
+            await asyncio.sleep(CALENDAR_WATCH_S)
+            try:
+                self.calendar_watch.tick()
+            except Exception as e:  # noqa: BLE001
+                self._failed("calendar-watch", e)
 
     async def _tape_loop(self) -> None:
         while True:
@@ -719,6 +733,13 @@ class Service:
         today = self._now().astimezone(ET).date()
         s, e = start or today, end or today + dt.timedelta(days=14)
         doc = self.calendar.view(s, e)
+        now = self._now()
+        age = self.calendar.age_s(now)
+        codes = self.calendar.problems(now)
+        if codes and self.calendar.last_error and self.calendar.last_error not in codes:
+            codes.append(self.calendar.last_error[:32])  # why the refreshes are failing, while it matters
+        doc["age_s"] = None if age is None else round(age, 3)
+        doc["quality"] = {"ok": not codes, "codes": codes}
         # The options clone's shape, as extra fields: `days` are core's Calendar rows ({date, open "HH:MM", close
         # "HH:MM"}) for exactly [start, end]; `broker_time` is the broker's own clock when the relay supplies it.
         doc["days"] = [
@@ -776,11 +797,16 @@ class Service:
             "ok" if self.budget.halvings == 0 else "degraded",
             None if self.budget.halvings == 0 else "BUDGET_HALVED",
         )
-        add(
-            "calendar",
-            "ok" if not self.calendar_degraded else "down",
-            None if not self.calendar_degraded else (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32],
-        )
+        if self.calendar_degraded:
+            add("calendar", "down", (self.calendar.last_error or "CALENDAR_UNAVAILABLE")[:32])
+        else:  # a held calendar: not covering the days ahead is down, only old is degraded (#46)
+            cal_codes = self.calendar.problems(now)
+            if "CALENDAR_NOT_COVERED" in cal_codes:
+                add("calendar", "down", "CALENDAR_NOT_COVERED")
+            elif cal_codes:
+                add("calendar", "degraded", cal_codes[0])
+            else:
+                add("calendar", "ok", None)
         if self.calendar_degraded:  # the tape's window is the fixed one: say so
             add("recording_window", "degraded", "FIXED_WINDOW_0400_2000")
         tape_bad = self.recorder.stopped_for_disk or self.recorder.last_error is not None
@@ -804,10 +830,11 @@ class Service:
         for cls in sorted(self.rest.routes_forbidden):
             add(f"route_{cls}", "degraded", "DATA_ROUTE_FORBIDDEN_403")
         rank = {"ok": 0, "degraded": 1, "down": 2}
-        # A missing calendar is `down` as a check but only `degraded` for the service: it still streams, records and
-        # reports. Any other check that is down makes the service down.
+        # A calendar check that is not ok (none held, stale, not covering the days ahead) makes the service `degraded`
+        # at most, never `down`: it still streams, records and reports, so neither the image HEALTHCHECK nor the live
+        # job ever restarts or fails it over a calendar. Any other check that is down makes the service down.
         worst = max((c["status"] for c in checks if c["name"] != "calendar"), key=lambda s: rank[s])
-        if self.calendar_degraded:
+        if any(c["name"] == "calendar" and c["status"] != "ok" for c in checks):
             worst = max(worst, "degraded", key=lambda s: rank[s])
         doc: dict[str, Any] = {
             "schema": "quantdesk/health@1",

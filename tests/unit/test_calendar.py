@@ -263,12 +263,12 @@ async def test_calendar_retries_back_off_to_a_cap_of_five_minutes(
     assert len(fetched_at) == 6
 
 
-async def test_after_a_success_the_calendar_refresh_returns_to_the_daily_cadence(
+async def test_after_a_success_the_calendar_refresh_returns_to_the_six_hour_cadence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock, _, _ = await run_calendar_loop(tmp_path, monkeypatch, [503, 503, 200, 503, 200, 200], stop_after=6)
-    # two failures, a success (a day), a failure that starts again at one minute, then the daily cadence
-    assert clock.waits == [60.0, 120.0, 86_400.0, 60.0, 86_400.0, 86_400.0]
+    # two failures, a success (six hours), a failure that starts again at one minute, then the six-hour cadence
+    assert clock.waits == [60.0, 120.0, 21_600.0, 60.0, 21_600.0, 21_600.0]
 
 
 async def test_calendar_retries_spend_no_rest_budget_and_nothing_is_served_meanwhile(
