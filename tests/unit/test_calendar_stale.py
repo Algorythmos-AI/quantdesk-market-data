@@ -16,7 +16,7 @@ from quantdesk_core.sanitise import is_page_safe
 
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.calendar_source import STALE_AFTER, CalendarStore
-from quantdesk_market_data.calendar_watch import MORNING_KEY, STALE_KEY
+from quantdesk_market_data.calendar_watch import KEYS, MORNING_KEY, CalendarWatch
 from quantdesk_market_data.pages import DatedPages
 from quantdesk_market_data.service import CALENDAR_REFRESH_S, Service
 from tests.helpers import T0, MockData, RecordingPages, iso, make_service
@@ -46,10 +46,25 @@ def service_at(tmp_path: Path, now: Now, pages: Any = None) -> tuple[Service, Re
     svc._now = now
     svc.calendar._now = now
     svc.calendar.fetched_at = T0
-    svc.calendar_watch._now = now
-    if pages is not None:
-        svc.calendar_watch._pages = pages
+    svc.calendar_watch = CalendarWatch(svc.calendar, pages if pages is not None else rec, now, state(tmp_path))
     return svc, rec
+
+
+def state(tmp_path: Path) -> Path:
+    return tmp_path / "calendar-pages.json"
+
+
+def restart(svc: Service, tmp_path: Path, pages: Any) -> CalendarWatch:
+    """A new process: a new watch on the same state file."""
+    svc.calendar_watch = CalendarWatch(svc.calendar, pages, svc._now, state(tmp_path))
+    return svc.calendar_watch
+
+
+STALE, UNCOVERED = KEYS["CALENDAR_STALE"], KEYS["CALENDAR_NOT_COVERED"]
+
+
+def prios(pages: RecordingPages) -> list[tuple[str, int]]:
+    return [(k.split(":")[0], p) for k, _, _, p in pages.fired]
 
 
 def cal_check(svc: Service) -> dict[str, Any]:
@@ -198,8 +213,7 @@ async def test_stale_calendar_pages_4_then_5_at_0900_then_resolves_on_refresh(tm
     def today() -> dt.date:  # the New York date of the moving clock
         return (now.t - ET_OFFSET).date()
 
-    dated = DatedPages(pages, today=today)
-    svc, _ = service_at(tmp_path, now, pages=dated)
+    svc, _ = service_at(tmp_path, now, pages=DatedPages(pages, today=today))
     w = svc.calendar_watch
     w.tick()
     now.t = ny(2026, 12, 1, 9, 0)  # Tuesday's 09:00 check: 23 h old, sound
@@ -209,7 +223,7 @@ async def test_stale_calendar_pages_4_then_5_at_0900_then_resolves_on_refresh(tm
     for _ in range(20):  # every tick for ten minutes: one page
         w.tick()
         now.t += dt.timedelta(seconds=30)
-    assert [(k, p) for k, _, _, p in pages.fired] == [(f"{STALE_KEY}:2026-12-01", 4)]
+    assert [(k, p) for k, _, _, p in pages.fired] == [(f"{STALE}:2026-12-01", 4)]
     now.t = ny(2026, 12, 2, 8, 59, 30)  # Wednesday before 09:00: nothing more
     w.tick()
     assert len(pages.fired) == 1
@@ -222,15 +236,16 @@ async def test_stale_calendar_pages_4_then_5_at_0900_then_resolves_on_refresh(tm
     svc.calendar.fetched_at = now.t  # a refresh succeeded
     w.tick()
     w.tick()
-    # both keys resolved, each on the New York date it was fired on
-    assert [k for k, _, _ in pages.resolved] == [f"{STALE_KEY}:2026-12-01", f"{MORNING_KEY}:2026-12-02"]
+    resolved = [k for k, _, _ in pages.resolved]
+    # each key on the New York date it was fired on, and nothing twice
+    assert resolved[:2] == [f"{STALE}:2026-12-01", f"{MORNING_KEY}:2026-12-02"] and len(resolved) == len(set(resolved))
     assert w.firing is None
 
 
 def test_a_recovery_on_a_later_day_reaches_the_owner_through_core_alerts(tmp_path: Path) -> None:
     """Through core's real Alerts: the page fired on one New York date is resolved on a later one."""
     phone = Phone(tmp_path, day=dt.date(2026, 12, 1))
-    now = Now(ny(2026, 12, 1, 20, 0))  # Tuesday evening: stale, after the 09:00 window
+    now = Now(ny(2026, 12, 1, 20, 0))  # Tuesday evening: stale, after the morning window
     svc, _ = service_at(tmp_path / "svc", now, pages=phone.pages)
     svc.calendar_watch.tick()
     assert len(phone.bodies) == 1 and "calendar_stale" in phone.bodies[0].lower()
@@ -258,17 +273,173 @@ async def test_no_0900_page_on_a_holiday(tmp_path: Path) -> None:
     assert [p for *_, p in pages.fired] == [4, 5]
 
 
-async def test_an_uncovered_day_pages_at_0900_whatever_the_weekday(tmp_path: Path) -> None:
+async def test_an_uncovered_weekend_never_pages_at_0900(tmp_path: Path) -> None:
+    """Core refuses a weekend session row, so an uncovered Saturday or Sunday is never a session day."""
     pages = RecordingPages()
-    now = Now(ny(2026, 12, 5, 9, 0))  # a Saturday the held calendar does not cover
+    now = Now(ny(2026, 12, 4, 20, 0))  # Friday evening: the calendar ends today
     svc, _ = service_at(tmp_path, now, pages=pages)
     short_calendar(svc, dt.date(2026, 12, 4))
     svc.calendar.fetched_at = now.t  # fresh, but not covering
     svc.calendar_watch.tick()
-    assert [(p, m.split()[0]) for _, _, m, p in pages.fired] == [
-        (4, "calendar_not_covered"),
-        (5, "calendar_not_covered"),
-    ]
+    for day in (5, 6):
+        now.t = ny(2026, 12, day, 9, 0)
+        svc.calendar.fetched_at = now.t
+        svc.calendar_watch.tick()
+    assert prios(pages) == [(UNCOVERED, 4)]
+
+
+async def test_an_uncovered_weekday_pages_at_0900(tmp_path: Path) -> None:
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 7, 9, 0))  # Monday, a day the held calendar does not cover
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    short_calendar(svc, dt.date(2026, 12, 4))
+    svc.calendar.fetched_at = now.t
+    svc.calendar_watch.tick()
+    assert prios(pages) == [(UNCOVERED, 4), (MORNING_KEY, 5)]
+    assert pages.fired[1][2].split()[0] == "calendar_not_covered"
+
+
+async def test_rows_ending_early_still_page_at_0900_on_a_weekday(tmp_path: Path) -> None:
+    """A held calendar whose range runs on but whose session rows stopped: the weekdays after the last row are not a
+    run of holidays."""
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 8, 9, 0))  # Tuesday
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    start = dt.date(2026, 11, 20)
+    svc.calendar.calendar = Calendar(rows(start, dt.date(2026, 12, 4)), start, dt.date(2027, 12, 31))
+    svc.calendar.fetched_at = ny(2026, 12, 4, 10, 0)
+    svc.calendar_watch.tick()
+    assert prios(pages) == [(UNCOVERED, 4), (MORNING_KEY, 5)]
+
+
+async def test_a_reply_ending_before_three_sessions_ahead_is_a_failed_refresh(tmp_path: Path) -> None:
+    """The source claims the whole range but its rows stop: refused, the held calendar and its fetched_at stay."""
+    now = Now(T0)  # Monday 2026-11-30
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=rows(dt.date(2026, 11, 20), dt.date(2026, 12, 2)))  # Tue, Wed: two only
+
+    store = CalendarStore(tmp_path / "c.json", SOURCE, client=MockData(handler).client, now=now)
+    held = Calendar(rows(dt.date(2026, 11, 20), dt.date(2027, 1, 31)), dt.date(2026, 11, 20), dt.date(2027, 1, 31))
+    store.calendar, store.fetched_at = held, T0 - dt.timedelta(hours=7)
+    assert not await store.refresh()
+    assert store.last_error == "CALENDAR_NOT_COVERED"
+    assert store.calendar is held and store.fetched_at == T0 - dt.timedelta(hours=7)
+    # the same rows reaching Thursday are taken
+    store._client = MockData(
+        lambda r: httpx.Response(200, json=rows(dt.date(2026, 11, 20), dt.date(2026, 12, 3)))
+    ).client
+    assert await store.refresh() and store.fetched_at == T0
+
+
+async def test_a_restart_at_1100_while_stale_never_sends_priority_5(tmp_path: Path) -> None:
+    """A lost priority-5 page closes the entitlement gate; mid-session that would stop quotes."""
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 2, 11, 0))  # Wednesday 11:00, stale, the process just started
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    svc.calendar_watch.tick()
+    assert prios(pages) == [(STALE, 4)]
+    w = restart(svc, tmp_path, pages)  # and a restart later in the session
+    state(tmp_path).unlink()  # even with the state lost
+    w = restart(svc, tmp_path, pages)
+    now.t = ny(2026, 12, 2, 13, 0)
+    w.tick()
+    assert all(p == 4 for _, p in prios(pages))
+
+
+async def test_priority_5_ends_at_0930(tmp_path: Path) -> None:
+    for t, expected in ((dt.time(9, 29, 59), 5), (dt.time(9, 30), 4)):
+        pages = RecordingPages()
+        now = Now(ny(2026, 12, 2, 8, 0))
+        svc, _ = service_at(tmp_path / t.isoformat(), now, pages=pages)
+        svc.calendar_watch.tick()  # stale already at 08:00: the priority-4 page
+        now.t = ny(2026, 12, 2, t.hour, t.minute, t.second)
+        svc.calendar_watch.tick()
+        assert prios(pages) == [(STALE, 4), (MORNING_KEY, expected)]
+
+
+async def test_the_morning_check_ends_at_1600(tmp_path: Path) -> None:
+    for t, sent in ((dt.time(15, 59, 59), True), (dt.time(16, 0), False)):
+        pages = RecordingPages()
+        now = Now(ny(2026, 12, 2, 8, 0))
+        svc, _ = service_at(tmp_path / t.isoformat(), now, pages=pages)
+        svc.calendar_watch.tick()
+        now.t = ny(2026, 12, 2, t.hour, t.minute, t.second)
+        svc.calendar_watch.tick()
+        assert prios(pages) == [(STALE, 4)] + ([(MORNING_KEY, 4)] if sent else [])
+
+
+async def test_the_morning_page_is_sent_once_a_day_across_restarts(tmp_path: Path) -> None:
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 2, 9, 0))
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    svc.calendar_watch.tick()
+    assert prios(pages) == [(STALE, 4), (MORNING_KEY, 5)]
+    for mm in (5, 10, 20):  # three restarts inside the window
+        now.t = ny(2026, 12, 2, 9, mm)
+        restart(svc, tmp_path, pages).tick()
+    assert len(pages.fired) == 2
+    now.t = ny(2026, 12, 3, 9, 0)  # the next day pages again
+    restart(svc, tmp_path, pages).tick()
+    assert prios(pages)[2:] == [(MORNING_KEY, 5)]
+
+
+async def test_two_restarts_while_stale_send_one_priority_4_page(tmp_path: Path) -> None:
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 2, 18, 0))
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    svc.calendar_watch.tick()
+    for hh in (19, 20):
+        now.t = ny(2026, 12, 2, hh, 0)
+        restart(svc, tmp_path, pages).tick()
+    assert prios(pages) == [(STALE, 4)]
+
+
+async def test_a_recovery_after_a_restart_resolves_the_earlier_pages(tmp_path: Path) -> None:
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 1, 18, 0))  # stale on Tuesday
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    svc.calendar_watch.tick()
+    now.t = ny(2026, 12, 2, 9, 0)  # Wednesday's morning page
+    svc.calendar_watch.tick()
+    now.t = ny(2026, 12, 2, 12, 0)
+    svc.calendar.fetched_at = now.t  # the first refresh after a restart succeeds
+    restart(svc, tmp_path, pages).tick()
+    assert {STALE, MORNING_KEY} <= {k for k, _, _ in pages.resolved}  # both, though fired before the restart
+
+
+async def test_a_recovery_resolves_the_dated_keys_of_the_last_two_days(tmp_path: Path) -> None:
+    """With the state file lost, a recovery still reaches the dated keys of today and the two days before."""
+    pages = RecordingPages()
+
+    now = Now(ny(2026, 12, 1, 18, 0))
+
+    def today() -> dt.date:
+        return (now.t - ET_OFFSET).date()
+
+    dated = DatedPages(pages, today=today)
+    svc, _ = service_at(tmp_path, now, pages=dated)
+    svc.calendar_watch.tick()
+    now.t = ny(2026, 12, 3, 12, 0)
+    w = restart(svc, tmp_path, dated)
+    w._fired = []  # what the state file said is gone, the incident is still known
+    svc.calendar.fetched_at = now.t
+    w.tick()
+    assert f"{STALE}:2026-12-01" in [k for k, _, _ in pages.resolved]
+
+
+async def test_stale_then_uncovered_pages_again(tmp_path: Path) -> None:
+    pages = RecordingPages()
+    now = Now(ny(2026, 12, 2, 18, 0))
+    svc, _ = service_at(tmp_path, now, pages=pages)
+    svc.calendar_watch.tick()
+    short_calendar(svc, dt.date(2026, 12, 4))  # Thursday on, the third session ahead is not covered
+    now.t = ny(2026, 12, 2, 18, 30)
+    svc.calendar_watch.tick()
+    svc.calendar_watch.tick()
+    short_calendar(svc, dt.date(2027, 1, 31))  # better again (stale only): no page
+    svc.calendar_watch.tick()
+    assert prios(pages) == [(STALE, 4), (UNCOVERED, 4)]
 
 
 async def test_no_calendar_held_pages_nothing_here(tmp_path: Path) -> None:
@@ -280,3 +451,51 @@ async def test_no_calendar_held_pages_nothing_here(tmp_path: Path) -> None:
     svc.calendar.calendar = None
     svc.calendar_watch.tick()
     assert pages.fired == [] and pages.resolved == []
+
+
+# ---- 5. boundaries ------------------------------------------------------------------------------------------------
+def test_stale_means_strictly_more_than_24_h(tmp_path: Path) -> None:
+    now = Now(T0)
+    svc, _ = service_at(tmp_path, now)
+    for delta, stale in ((-1, False), (0, False), (1, True)):
+        now.t = T0 + dt.timedelta(hours=24, seconds=delta)
+        assert svc.calendar.is_stale(now.t) is stale and ("CALENDAR_STALE" in svc.calendar.problems(now.t)) is stale
+
+
+def test_coverage_reads_the_new_york_date_at_2330(tmp_path: Path) -> None:
+    """Monday 23:30 New York is Tuesday in UTC. Ending Thursday covers Monday's next three sessions, not Tuesday's."""
+    now = Now(ny(2026, 11, 30, 23, 30))
+    svc, _ = service_at(tmp_path, now)
+    svc.calendar.fetched_at = now.t
+    short_calendar(svc, dt.date(2026, 12, 3))
+    assert svc.calendar.problems(now.t) == []
+
+
+def test_a_long_holiday_run_inside_two_weeks_still_covers(tmp_path: Path) -> None:
+    """Nine closed days after today, then sessions on the 10th, 11th and 14th: found within the 14-day search."""
+    now = Now(T0)
+    svc, _ = service_at(tmp_path, now)
+    start, end = dt.date(2026, 11, 20), dt.date(2027, 1, 31)
+    closed = {dt.date(2026, 12, d) for d in range(1, 10)}
+    svc.calendar.calendar = Calendar(
+        [r for r in rows(start, end) if dt.date.fromisoformat(r["date"]) not in closed], start, end
+    )
+    assert svc.calendar.problems(now.t) == []
+
+
+def test_a_calendar_that_starts_after_today_is_not_covered(tmp_path: Path) -> None:
+    now = Now(T0)
+    svc, _ = service_at(tmp_path, now)
+    start, end = dt.date(2026, 12, 1), dt.date(2027, 1, 31)
+    svc.calendar.calendar = Calendar(rows(start, end), start, end)
+    assert svc.calendar.problems(now.t) == ["CALENDAR_NOT_COVERED"]
+
+
+async def test_the_last_refresh_failure_is_listed_once(tmp_path: Path) -> None:
+    now = Now(T0 + dt.timedelta(days=2))
+    svc, _ = service_at(tmp_path, now)
+    await svc.gate.probe()
+    short_calendar(svc, dt.date(2026, 12, 3))  # not covering Wednesday's next three sessions
+    svc.calendar.last_error = "CALENDAR_NOT_COVERED"  # the refresh failed for the same reason
+    doc = await svc.calendar_view(dt.date(2026, 11, 30), dt.date(2026, 12, 1))
+    assert doc["quality"]["codes"] == ["CALENDAR_NOT_COVERED", "CALENDAR_STALE"]

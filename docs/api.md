@@ -195,8 +195,10 @@ validated calendar loaded (today's default: there is no source) the answer is `5
 `age_s` is the seconds since `fetched_at` (a number). `quality` says whether the held calendar is sound: `codes` holds
 `CALENDAR_NOT_COVERED` (it does not reach today and the next three sessions), `CALENDAR_STALE` (fetched more than 24 h
 ago, or at an unknown or future time) and, while either holds, the last refresh failure (`CALENDAR_UNREACHABLE`,
-`CALENDAR_HTTP_503`, ...). A calendar that is not sound is still served; `quality.ok` is false. It is refreshed
-every six hours.
+`CALENDAR_HTTP_503`, ...), listed once. A calendar that is not sound is still served; `quality.ok` is false. It is
+refreshed every six hours; a reply whose session rows stop before today's next three sessions is refused
+(`CALENDAR_NOT_COVERED`) and the held calendar kept. The pages are described in the README ("calendar: stale or not
+covered").
 
 ## `POST /arrival`
 

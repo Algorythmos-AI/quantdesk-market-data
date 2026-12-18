@@ -158,7 +158,7 @@ class Service:
         self._tasks: list[asyncio.Task[None]] = []
         self._streams_started = False
         self._last_doc: dict[str, Any] | None = None
-        self.calendar_watch = CalendarWatch(calendar, pages, now)
+        self.calendar_watch = CalendarWatch(calendar, pages, now, calendar.cache.with_name("calendar-pages.json"))
         if heartbeat is not None:
             heartbeat.on_result = self._on_heartbeat
 

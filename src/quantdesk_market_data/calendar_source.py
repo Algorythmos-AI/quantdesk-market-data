@@ -66,11 +66,15 @@ class CalendarStore:
         await self._client.aclose()
 
     def _build(self, rows: list[dict[str, Any]], start: dt.date, end: dt.date, today: dt.date) -> Calendar:
+        """`today` is the New York date. A reply whose session rows stop before today's next SESSIONS_AHEAD sessions
+        is refused (a failed refresh: the held calendar and its `fetched_at` stay), whatever range it claims."""
         cal = Calendar(rows, start, end)  # raises CalendarError on any invalid row
         if not cal.covers(today) or not cal.covers(today + dt.timedelta(days=MIN_DAYS_AHEAD)):
             raise CalendarError("CALENDAR_NOT_COVERED", "the calendar does not reach the days ahead")
         if not any(r.get("date") for r in rows):
             raise CalendarError("CALENDAR_INVALID", "no sessions at all")
+        if not covers_ahead(cal, today):
+            raise CalendarError("CALENDAR_NOT_COVERED", "the sessions stop before the days ahead")
         return cal
 
     async def refresh(self) -> bool:
@@ -88,7 +92,7 @@ class CalendarStore:
             rows = r.json()
             if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
                 raise UpstreamError("CALENDAR_SHAPE")
-            cal = self._build(rows, start, end, today)
+            cal = self._build(rows, start, end, self._now().astimezone(ET).date())
         except (httpx.HTTPError, ValueError):
             self.last_error = "CALENDAR_UNREACHABLE"
             return False
@@ -111,14 +115,16 @@ class CalendarStore:
 
     def load_cache(self) -> bool:
         """The last good fetch, when it is under a week old and still covers today and the days ahead."""
-        today = self._now().astimezone(dt.UTC).date()
         try:
             doc = json.loads(self.cache.read_text(encoding="utf-8"))
             fetched = dt.datetime.fromisoformat(doc["fetched_at"])
             if self._now() - fetched > CACHE_MAX_AGE:
                 return False
             cal = self._build(
-                doc["rows"], dt.date.fromisoformat(doc["start"]), dt.date.fromisoformat(doc["end"]), today
+                doc["rows"],
+                dt.date.fromisoformat(doc["start"]),
+                dt.date.fromisoformat(doc["end"]),
+                self._now().astimezone(ET).date(),
             )
         except (OSError, ValueError, KeyError, TypeError, CalendarError):
             return False
@@ -134,44 +140,16 @@ class CalendarStore:
         age = self.age_s(now)
         return age is None or age < 0 or age > STALE_AFTER.total_seconds()
 
-    def covers_ahead(self, now: dt.datetime) -> bool:
-        """The held calendar covers today (New York) and the next SESSIONS_AHEAD sessions after it."""
-        if self.calendar is None:
-            return False
-        today = now.astimezone(ET).date()
-        try:
-            self.calendar.session_for(today)  # raises when today is outside the range
-            found, d = 0, today
-            for _ in range(SESSION_SEARCH_DAYS):
-                d += dt.timedelta(days=1)
-                if self.calendar.session_for(d) is not None:
-                    found += 1
-                    if found >= SESSIONS_AHEAD:
-                        return True
-        except CalendarError:
-            return False
-        return False
-
     def problems(self, now: dt.datetime) -> list[str]:
         """The held calendar's reason codes, worst first; empty when it is sound. None held: CALENDAR_UNAVAILABLE."""
         if self.calendar is None:
             return ["CALENDAR_UNAVAILABLE"]
         codes = []
-        if not self.covers_ahead(now):
+        if not covers_ahead(self.calendar, now.astimezone(ET).date()):
             codes.append("CALENDAR_NOT_COVERED")
         if self.is_stale(now):
             codes.append("CALENDAR_STALE")
         return codes
-
-    def is_session_day(self, day: dt.date) -> bool:
-        """For paging only: a session in the held calendar. A day it does not cover counts as one (fail toward a
-        page); a closed day it covers (a weekend, a holiday) does not."""
-        if self.calendar is None:
-            return True
-        try:
-            return self.calendar.session_for(day) is not None
-        except CalendarError:
-            return True
 
     def view(self, start: dt.date, end: dt.date) -> dict[str, Any]:
         """The validated sessions in [start, end] for the API. Raises CalendarError if the range is not covered or no
@@ -199,3 +177,44 @@ class CalendarStore:
             "fetched_at": self.fetched_at.isoformat() if self.fetched_at else None,
             "sessions": sessions,
         }
+
+
+def covers_ahead(cal: Calendar, today: dt.date) -> bool:
+    """`cal` covers `today` (a New York date) and has SESSIONS_AHEAD sessions within SESSION_SEARCH_DAYS after it."""
+    try:
+        cal.session_for(today)  # raises when today is outside the range (one that starts later, or ended)
+        found, d = 0, today
+        for _ in range(SESSION_SEARCH_DAYS):
+            d += dt.timedelta(days=1)
+            if cal.session_for(d) is not None:
+                found += 1
+                if found >= SESSIONS_AHEAD:
+                    return True
+    except CalendarError:
+        return False
+    return False
+
+
+def last_session(cal: Calendar) -> dt.date | None:
+    """The last date with a session row in `cal`'s range."""
+    d = cal.end
+    while d >= cal.start:
+        if cal.session_for(d) is not None:
+            return d
+        d -= dt.timedelta(days=1)
+    return None
+
+
+def is_session_day(cal: Calendar, day: dt.date) -> bool:
+    """For paging only. A weekend is never a session (core refuses a weekend row). A weekday is one when `cal` has a
+    session on it, when `cal` does not cover it, or when it falls after `cal`'s last session row (rows that stop early
+    are not a run of holidays): fail toward a page. A weekday holiday inside the rows (12-25) is not."""
+    if day.weekday() >= 5:
+        return False
+    try:
+        if cal.session_for(day) is not None:
+            return True
+    except CalendarError:
+        return True
+    last = last_session(cal)
+    return last is None or day > last

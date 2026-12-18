@@ -163,11 +163,16 @@ data route go on. Its age is reported instead. Older than 24 h (four missed six-
 check in `/health` is `degraded`, code `CALENDAR_STALE`; when it does not reach today and the next three sessions
 (New York dates) it is `down`, code `CALENDAR_NOT_COVERED`. Either way the service is `degraded` at most, never `down`
 (HTTP 200), so neither the image HEALTHCHECK nor the `live` job restarts or fails it over a calendar. `/calendar` adds
-`age_s` and `quality` (`ok`, `codes`, the last refresh failure included). Pages (codes only, no symbol, price or host):
-priority 4 once when it goes stale or uncovered; priority 5 at the first check from 09:00 New York (until 16:00) on a
-session day while it still is (a day the calendar does not cover counts as one; a weekend or a holiday it holds, such
-as 12-25, does not); a recovery for each, on the date it was sent, once a refresh succeeds. With no calendar held at
-all these pages are not sent (that is `calendar: degraded` above).
+`age_s` and `quality` (`ok`, `codes`, the last refresh failure included). A source reply whose session rows stop
+before today's next three sessions is a failed refresh: the held calendar and its `fetched_at` stay. Pages (codes
+only, no symbol, price or host): priority 4 once when it goes stale, and once more if it gets worse (not covered); the
+morning page once per New York day at the first check from 09:00 to 16:00 on a session day while it still is,
+priority 5 only from 09:00 to 09:30 (a lost priority-5 page closes the entitlement gate, so never mid-session) and
+priority 4 after that. A weekend never pages in the morning; an uncovered weekday, or one after the calendar's last
+session row, does; a weekday holiday it holds, such as 12-25, does not. Once a refresh succeeds, a recovery goes to
+each key fired and to the calendar keys of today and the two days before. What was sent is kept in
+`calendar-pages.json` beside the calendar cache, so a restart neither pages again nor forgets what to resolve. With
+no calendar held at all these pages are not sent (that is `calendar: degraded` above).
 
 So no data route serves while the calendar is absent. An intraday `/bars` answer whose gap check could not run (no calendar, or
 the bars' day outside it) carries `BARS_GAP_UNCHECKED` and `quality.ok: false`, which only matters between a calendar arriving
