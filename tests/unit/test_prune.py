@@ -1645,7 +1645,7 @@ def test_a_deleting_run_out_of_time_pages_deferred_and_never_resolves_an_unprove
 
     pages = RecordingPages()
     monkeypatch.setattr(time, "sleep", lambda s: None)
-    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir, owner: pages)
     store = archived(tmp_path / "tape")
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
     monkeypatch.setattr(entry, "prune_budget_s", lambda env: 0.0)  # the deadline is the start: nothing is reached
@@ -1769,7 +1769,7 @@ def test_an_archive_refused_by_the_tape_lock_pages_like_a_failed_upload_and_reso
 
     pages = RecordingPages()
     monkeypatch.setattr(time, "sleep", lambda s: None)
-    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir, owner: pages)
     r = rec(tmp_path / "tape")
     r.record("sip", [{"T": "q"}], at(OLD))
     r.flush()
@@ -1796,7 +1796,7 @@ def test_the_deleting_prune_pages_a_refusal_and_an_unproven_session_and_resolves
 
     pages = RecordingPages()
     monkeypatch.setattr(time, "sleep", lambda s: None)
-    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir: pages)
+    monkeypatch.setattr(entry, "_pager", lambda settings, secrets_dir, owner: pages)
     store = archived(tmp_path / "tape")
     s = Settings(data_dir=tmp_path, tape_bucket=BUCKET, tape_retention_days="7")
     # a listing by hand never pages, even when refused

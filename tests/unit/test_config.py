@@ -96,6 +96,34 @@ def test_core_is_pinned_by_commit() -> None:
     assert (ROOT / "requirements-core.txt").read_text().strip().endswith(f"@{sha}")
 
 
+def test_the_core_pin_is_the_same_in_every_place() -> None:
+    """CORE_SHA, requirements-core.txt, the version and short commit named in constraints-core.txt, and every
+    quantdesk-core git URL in the tracked files name one commit, and the core installed is the version named."""
+    import subprocess
+
+    import quantdesk_core
+
+    sha = (ROOT / "CORE_SHA").read_text().strip()
+    assert (ROOT / "requirements-core.txt").read_text().strip() == (
+        f"quantdesk-core @ git+https://github.com/Algorythmos-AI/quantdesk-core.git@{sha}"
+    )
+    named = re.findall(r"core (\d+\.\d+\.\d+) \(([0-9a-f]{7,40})\)", (ROOT / "constraints-core.txt").read_text())
+    assert named, "constraints-core.txt names no core version and commit"
+    for version, short in named:
+        assert sha.startswith(short) and version == quantdesk_core.__version__
+    files = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    urls = 0
+    for name in files:
+        try:
+            text = (ROOT / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for ref in re.findall(r"quantdesk-core(?:\.git)?@([0-9a-f]{7,40})", text):
+            urls += 1
+            assert ref == sha, f"{name} pins quantdesk-core at {ref}, CORE_SHA is {sha}"
+    assert urls >= 1
+
+
 def test_jobs_yaml_is_valid_and_has_the_scheduled_jobs() -> None:
     import sys
 

@@ -58,6 +58,17 @@ The container (`python -m quantdesk_market_data <command>`):
 tape lock refuses pages (`md-archive-locked`, priority 4, the priority of a failed upload); the next run that goes
 ahead resolves it.
 
+Pages and the shared alerts root. The service and every job page through core's `Alerts` on one root,
+`/data/alerts`, each under an owner role (core 0.3.1): the service as `md-service`, every job (`probe`, `archive`,
+`prune --delete`) as `md-jobs`. A priority-5 page that no channel sends within 60 s is a lost page; the process that
+raised it claims its 60 s marker first, so the service's own lost page closes its entitlement gate (`PAGE_LOST`, 10
+minutes). Any other process claims that marker only 120 s after the page was raised, and leaves a tombstone so the
+raising process still learns of it. A process on the root without an owner would claim every marker at 60 s, as
+core 0.3.0 did, so every process that builds an `Alerts` here must pass a role (a test scans for it). A job closes its
+pager before it exits (at most 15 s to deliver what it still holds); a priority-5 page it lost, or still holds unsent
+at that point, turns an exit 0 into 1, so the host's `OnFailure` alert pages the owner, and logs `job page lost` with
+code `JOB_PAGE_LOST` and no page text. A job that already failed (1) or was refused (2) keeps its code.
+
 The archive sends a session's parts 16 at a time (`QD_MD_ARCHIVE_WORKERS`, 1 to 32), holding at most 128 MiB of them
 at once, over the R2 client's kept-alive connections. Each part costs the client well under a millisecond; the rest
 is the round trip to the bucket, so the parts in flight set the rate. Every part stays a conditional create, a resumed
@@ -129,7 +140,8 @@ session restored into the root after a prune is kept (`PRUNE_RECORD_SAYS_PRUNED`
 `receipts/<session>.pruned.json` is removed by hand. Receipts, records and `chain-head.json` are kept. One
 structured log line per session carries its date, action, file count, bytes, reason codes and, for a failed step,
 the errno name. Exit 0: nothing past retention is left unproven; 1: a session past retention could not be proven or
-deleted (the line names the code); 2: refused. A deleting run is never silent: a refusal pages `md-prune-refused`
+deleted (the line names the code), or a deleting run lost a priority-5 page (see "Pages and the shared alerts
+root"); 2: refused. A deleting run is never silent: a refusal pages `md-prune-refused`
 with its code, a session past retention kept unproven pages `md-prune-unproven` with the session's date and its code,
 and a clean run resolves both (priority 4, as the archive's failures); it also pings `qd-market-data-prune` with its
 exit code. A listing by hand neither pages nor pings.
