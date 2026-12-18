@@ -32,12 +32,14 @@ small pool whose threads wait without the lock), and are held in the window's or
 stream are written in the order their rows came. Each window's parts are written as soon as the window is encoded (not
 once the whole flush is: a large flush then held every part it made, counted against the bound, and nothing reached
 the disk until its last part was encoded). The writer shares the interpreter lock with the event loop, which holds it
-most of the time at a busy open: the writer's rate is then its share of the lock divided by the work it does a row
-with the lock held. That work was 3.8 us a row at one row a frame (a write and a poll for each of a frame's pieces, a
-dozen file-system calls a part); it is 0.58 us now: a part goes to its process as one buffer, and the free space,
-folders and session flock are asked once per session and stream a window, not once per part (measured with the loop
-idle; a shorter switch interval did not help the old writer, so the limit was the share, not the hand-off:
-`tests/unit/test_tape_capacity_gate.py`, `tests/bench/tape_capacity.py`, docs/tape-capacity.md). A
+most of the time at a busy open. Two things then set the writer's rate, both measured (`tests/bench/tape_capacity.py`,
+the post-mortem of 2026-12-18 in quantdesk-infra): the work it does a row with the lock held, and, when the loop never
+lets go of the lock by itself, the wait for each hand-off (up to the switch interval). The work was 3.8 us a row at one
+row a frame (a write and a poll for each of a frame's pieces, a dozen file-system calls a part); it is 0.58 us now: a
+part goes to its process as one buffer, and the free space, folders and session flock are asked once per session and
+stream a window, not once per part. The wait is left at CPython's 5 ms on purpose: a 1 ms interval let the writer drain
+three times faster under a saturated loop, but raised the loop's own lag (p99 120 ms against 20 ms through the
+`target` burst), and the live quotes come first. The fixed writer meets the capacity target at 5 ms. A
 part a process cannot make (it died, hung past its time or failed) is encoded on the thread that waited for it, so no
 row is lost to it; it is counted (`encoder_failures`, and the session in `encoder_failed_sessions`) and logged, and the
 process is started again no sooner than a minute later. `/health` shows the tape's encoders degraded meanwhile. Without the writer (the archive job) or without a frame (a gap row), `record` keeps a reference to the decoded
@@ -335,7 +337,8 @@ class TapeRecorder:
 
     # ---- the writer thread ----
     def start_writer(self) -> None:
-        """Write full buffers on a thread of this recorder's own instead of the caller's. Idempotent."""
+        """Write full buffers on a thread of this recorder's own instead of the caller's. Idempotent. The interpreter's
+        switch interval is left as it is: a shorter one helps the writer at the event loop's cost (module docstring)."""
         if self._writer is not None:
             return
         self._writer_stop.clear()

@@ -1,8 +1,8 @@
 """The tape writer's capacity at a busy open (post-mortem 2026-12-18, `tests/bench/tape_capacity.py`).
 
 The writer thread shares the interpreter lock with the event loop, which holds it most of the time in an OPRA burst.
-So the writer's rate at the open was its share of the lock divided by the work it did a row with the lock held (3.8 us
-at one row a frame, measured), not the CPU left: a part went to its encoder process in two writes and two polls a frame,
+So the writer's rate at the open was set by the work it did a row with the lock held (3.8 us at one row a frame,
+measured) and, with the loop saturated, by the wait for each hand-off (up to the switch interval), not by the CPU left: a part went to its encoder process in two writes and two polls a frame,
 a flush held every part until the last was encoded, and each part asked the disk, the folders and the session's flock
 again. Each test here pins one of those, and fails on the recorder before the fix.
 """
@@ -199,3 +199,17 @@ def test_a_session_whose_rows_are_being_encoded_is_not_sealed_over(tmp_path: Pat
     rec._encode_window = encode  # type: ignore[method-assign]
     assert rec.flush() == 3
     assert seen == [None] and rec.late_dropped == 0 and not (tmp_path / session / tape.MANIFEST).exists()
+
+
+def test_the_writer_leaves_the_switch_interval_to_the_event_loop(tmp_path: Path) -> None:
+    """A 1 ms switch interval let the writer drain faster under a saturated loop but raised the loop's own lag (p99 120
+    ms against 20 ms through the `target` burst). The live quotes come first: starting the writer changes nothing."""
+    import sys
+
+    before = sys.getswitchinterval()
+    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    try:
+        rec.start_writer()
+        assert sys.getswitchinterval() == before
+    finally:
+        rec.close()
