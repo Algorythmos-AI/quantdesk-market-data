@@ -43,12 +43,16 @@ The 12-09 to 12-18 drops (12.0%, 6.9%, 4.7%, then 345,819 rows on 12-16 and 71,4
 caused by the host running out of CPU. The service used about one core of its 3.5, and the encoders were
 starved. The cause was CPython's GIL:
 
-- **The old writer gave up the GIL many times per part.** It made two pipe writes and a poll per *frame*, and
-  about fifteen file-system calls per *part*. Every one of those releases the GIL.
-- **Each release costs up to a switch interval while the loop is busy.** When the event loop is CPU-busy, as
-  it is in the open's busiest seconds, getting the GIL back takes up to the switch interval (5 ms) each time.
-- **So the drain fell as the input rose.** On a developer Mac, the writer drained about 85,000 rows/s with the
-  loop idle and about 24,000 with the loop 90% busy (one row a frame).
+- **The writer's rate is its share of the GIL divided by its GIL-held work per row.** In the open's busiest
+  seconds the event loop holds the GIL most of the time. The writer thread needs the GIL for its own Python
+  work: a pipe write and a poll for each piece of every *frame*, and about fifteen file-system calls per *part*.
+- **The old writer did a lot of that work per row.** Measured with the loop idle, it spent 3.8 µs per row
+  holding the GIL at one row a frame, and 1.2 µs at four. The fixed writer spends 0.58 µs and 0.29 µs.
+- **So the drain fell as the input rose.** On a developer Mac, the old writer drained about 90,000 rows/s with
+  the loop idle and about 27,000 with the loop 90% busy (one row a frame). A tenth of the GIL at 3.8 µs/row is
+  26,000 rows/s.
+- **It is the share, not the hand-off.** A shorter GIL switch interval (5 ms down to 0.2 ms) left the old
+  drain unchanged, at 0.30 to 0.32 of its idle rate. Tuning the interpreter is not a fix.
 - **The memory accounting made it worse.** At the start of a flush, frames in flight were charged twice, so
   the bound was reached at half the real memory.
 
