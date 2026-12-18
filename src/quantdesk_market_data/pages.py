@@ -62,8 +62,8 @@ class DatedPages:
             except PageLostError:
                 self._lost()
 
-    def _key(self, key: str) -> str:
-        return f"{key}:{self._today().isoformat()}"
+    def _key(self, key: str, day: dt.date | None = None) -> str:
+        return f"{key}:{(day or self._today()).isoformat()}"
 
     def fire(self, key: str, title: str, message: str, priority: int = 4) -> object:
         try:
@@ -72,9 +72,10 @@ class DatedPages:
             self._lost()
             return None
 
-    def resolve(self, key: str, title: str, message: str) -> object:
+    def resolve(self, key: str, title: str, message: str, day: dt.date | None = None) -> object:
+        """`day`: the New York date the key was fired on, when that may be an earlier day than today."""
         try:
-            return self._inner.resolve(self._key(key), title, message)
+            return self._inner.resolve(self._key(key, day), title, message)
         except PageLostError:
             self._lost()
             return None
@@ -87,7 +88,11 @@ def page(pages: Pages | None, key: str, reason: str, priority: int = 4, detail: 
     pages.fire(key, SERVICE_WORDS, f"{code(reason)} {detail}".strip(), priority)
 
 
-def recovered(pages: Pages | None, key: str, reason: str) -> None:
+def recovered(pages: Pages | None, key: str, reason: str, day: dt.date | None = None) -> None:
+    """`day`: the New York date the page was fired on, so a recovery on a later day still reaches the dated key."""
     if pages is None:
+        return
+    if day is not None and isinstance(pages, DatedPages):
+        pages.resolve(key, SERVICE_WORDS, f"{code(reason)} recovered", day=day)
         return
     pages.resolve(key, SERVICE_WORDS, f"{code(reason)} recovered")
