@@ -10,7 +10,12 @@ thread did. The part bytes do not change: the same decode (`decode_raw` of the s
 filter as `_on_frame`, the same `encode_lines`, the same `gzip.compress(level 6, mtime 0)`. `encode_part` is that one
 function; the writer thread calls it itself whenever the process is not there (not started, died, timed out).
 
-The protocol, on the process's stdin and stdout (little-endian), one request in flight at a time:
+The protocol, on the process's stdin and stdout (little-endian), one request in flight at a time. The writer thread
+sends a request as one buffer, in as few writes as the pipe takes (one, with `PIPE_BYTES`): every system call there
+lets go of the interpreter lock, and while the event loop is busy each one costs up to the switch interval (5 ms) to get
+it back. Sent piece by piece (a write and a poll for each of a frame's two pieces, as before), a part of 5,000 one-row
+frames made 20,000 such calls; the writer's rate then fell with the loop's load, not with the CPU left
+(`tests/bench/tape_capacity.py`; the post-mortem of 2026-12-18 in quantdesk-infra).
 
     request:  b"QDT1" u32 n_items u16 len(stream) stream, then per item: u8 kind, u64 recv_ns, u32 rows, u32 len, data
     response: b"QDT1" u8 status (0 ok, 1 error) u32 rows u32 len, then the gzip part (or, for an error, its text)
@@ -30,6 +35,7 @@ own folder is on its path.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import gzip
 import json
 import logging
@@ -60,6 +66,9 @@ REPLY_TIMEOUT_S: Final = 30.0  # a part that takes longer: the process is killed
 RETRY_AFTER_S: Final = 60.0  # after a failure the process is started again no sooner than this
 KILL_WAIT_S: Final = 1.0  # after SIGKILL, all the killed processes together are waited for at most this long
 POLL_SLICE_S: Final = 0.25  # a wait on the pipe looks at a deadline moved by `close()` (`cap_at`) at least this often
+# The pipes' size where the kernel allows it (Linux `F_SETPIPE_SZ`, at most `/proc/sys/fs/pipe-max-size`, 1 MiB by
+# default): a part's request (about 0.5 MiB for 5,000 option rows) then goes in one write, not 8 of 64 KiB.
+PIPE_BYTES: Final = 1 << 20
 CHILD_ENV: Final = {"LANG": "C.UTF-8"}  # the process's whole environment, plus PATH: nothing of the service's
 _HEAD = struct.Struct("<4sIH")
 _ITEM = struct.Struct("<BQII")
@@ -217,6 +226,8 @@ class EncoderProcess:
                 close_fds=True,
                 env=child_env(),  # never the service's own environment: no `QD_*` name reaches it
             )
+            for pipe in (self._proc.stdin, self._proc.stdout):
+                grow_pipe(pipe)
             self.starts += 1
         return self._proc
 
@@ -240,7 +251,7 @@ class EncoderProcess:
 
             proc = self._start()
             assert proc.stdin is not None and proc.stdout is not None
-            _write_all(proc.stdin, _request(stream, items), due)
+            _write_all(proc.stdin, [b"".join(_request(stream, items))], due)  # one buffer: see the module's docstring
             magic, status, got, n = _REPLY.unpack(_read_exact(proc.stdout, _REPLY.size, due))
             body = _read_exact(proc.stdout, n, due)
         except Exception as e:  # whatever went wrong, the caller encodes the part itself
@@ -312,16 +323,29 @@ def _wait(fd: int, write: bool, due: Callable[[], float]) -> None:
             return
 
 
+def grow_pipe(f: IO[bytes] | None) -> None:
+    """Make a pipe `PIPE_BYTES` long where the kernel allows it (Linux); elsewhere, or if refused, it stays as it is."""
+    setsz = getattr(fcntl, "F_SETPIPE_SZ", None)
+    if f is None or setsz is None:
+        return
+    with contextlib.suppress(OSError):
+        fcntl.fcntl(f.fileno(), setsz, PIPE_BYTES)
+
+
 def _write_all(f: IO[bytes], pieces: list[bytes], due: Callable[[], float]) -> None:
+    """Write every piece before `due()`. A write is tried first and the pipe waited for only when it is full, so a
+    piece the pipe has room for costs one system call (each one lets go of the interpreter lock)."""
     fd = f.fileno()
     os.set_blocking(fd, False)
     for piece in pieces:
         view = memoryview(piece)
         while view:
-            _wait(fd, True, due)
+            if due() - time.monotonic() <= 0:
+                raise WorkerError("timeout")
             try:
                 n = os.write(fd, view)
             except BlockingIOError:
+                _wait(fd, True, due)
                 continue
             view = view[n:]
 
