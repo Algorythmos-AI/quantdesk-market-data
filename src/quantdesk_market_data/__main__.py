@@ -41,7 +41,7 @@ from quantdesk_market_data.budget import RateBudget
 from quantdesk_market_data.entitlement import EntitlementGate
 from quantdesk_market_data.errors import PruneRefused, TapeLocked
 from quantdesk_market_data.p2_report import report as p2_report
-from quantdesk_market_data.pages import DatedPages, Pages, page, recovered
+from quantdesk_market_data.pages import JOBS_ROLE, SERVICE_ROLE, DatedPages, Pages, finish_job, page, recovered
 from quantdesk_market_data.prune import PRUNE_BUDGET_S, PRUNE_MARGIN_S, Remote, Verdict, retention_days
 from quantdesk_market_data.prune import run as run_prune
 from quantdesk_market_data.r2 import R2
@@ -51,9 +51,12 @@ from quantdesk_market_data.tape import STOP_BUDGET_S, TapeRecorder, atomic_write
 from quantdesk_market_data.tapelock import tape_lock
 
 
-def _pager(settings: Settings, secrets_dir: Path) -> Pages | None:
+def _pager(settings: Settings, secrets_dir: Path, owner: str) -> Pages | None:
+    """The pager of one process on the shared alerts root, under its owner role (`SERVICE_ROLE` or `JOBS_ROLE`; no
+    default: a process without one would claim every other process's lost-page marker, as core 0.3.0 did)."""
     try:
-        return DatedPages(Pager(Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url)))
+        alerts = Alerts.from_secrets(settings.alerts_root, secrets_dir, proxy=settings.proxy_url, owner=owner)
+        return DatedPages(Pager(alerts))
     except FailClosedError:
         # no usable Telegram bot token or chat id (Pushover alone is never enough): the service still runs, and says so
         # in its health and logs
@@ -101,7 +104,7 @@ async def _serve(settings: Settings, secrets_dir: Path) -> int:
     from quantdesk_market_data.service import build
 
     log = logs.setup()
-    pages: Pages | None = _pager(settings, secrets_dir)
+    pages: Pages | None = _pager(settings, secrets_dir, SERVICE_ROLE)
     if pages is None:
         log.warning("no pager: pages cannot be sent")
     svc = build(settings, secrets_dir, pages)
@@ -118,8 +121,18 @@ async def _serve(settings: Settings, secrets_dir: Path) -> int:
 
 
 async def _probe(settings: Settings, secrets_dir: Path) -> int:
-    log = logs.setup()
-    pages = _pager(settings, secrets_dir)
+    logs.setup()
+    pages = _pager(settings, secrets_dir, JOBS_ROLE)
+    rc = 1
+    try:
+        rc = await _probe_with(settings, secrets_dir, pages)
+    finally:
+        rc = finish_job(pages, rc)  # the pager is closed on every path; a lost priority-5 page fails the job
+    return rc
+
+
+async def _probe_with(settings: Settings, secrets_dir: Path, pages: Pages | None) -> int:
+    log = logging.getLogger("qd")
     secrets = DataSecrets.load(secrets_dir)
     rest = DataRest(
         secrets.qd_data_key_id,
@@ -141,7 +154,6 @@ async def _probe(settings: Settings, secrets_dir: Path) -> int:
         recovered(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED")
     else:
         page(pages, "md-entitlement-job", "ENTITLEMENT_PROBE_FAILED", 5)
-    time.sleep(2 if pages is not None else 0)  # let the pager's thread send before the process exits
     return 0 if ok else 1
 
 
@@ -157,10 +169,12 @@ def _archive(settings: Settings, secrets_dir: Path, store: object | None = None)
         except TapeLocked as e:
             if not e.read_only:
                 logs.setup().error("archive refused", extra={"codes": ",".join(e.codes)})
-                pages = _pager(settings, secrets_dir)  # an overlapped run is never skipped silently
-                page(pages, "md-archive-locked", e.codes[0] if e.codes else "TAPE_LOCKED", 4)
-                time.sleep(2 if pages is not None else 0)
-                return 2
+                pages = _pager(settings, secrets_dir, JOBS_ROLE)  # an overlapped run is never skipped silently
+                try:
+                    page(pages, "md-archive-locked", e.codes[0] if e.codes else "TAPE_LOCKED", 4)
+                finally:
+                    rc = finish_job(pages, 2)
+                return rc
         return _archive_locked(settings, secrets_dir, store)
 
 
@@ -229,8 +243,22 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
     import os
 
     deadline = time.monotonic() + archive_deadline_s(os.environ)  # from the start: sealing hashes too
-    log = logs.setup()
-    pages = _pager(settings, secrets_dir)
+    logs.setup()
+    pages = _pager(settings, secrets_dir, JOBS_ROLE)
+    rc = 1
+    try:
+        rc = _archive_with(settings, secrets_dir, store, pages, deadline)
+    finally:
+        rc = finish_job(pages, rc)  # the pager is closed on every path; a lost priority-5 page fails the job
+    return rc
+
+
+def _archive_with(
+    settings: Settings, secrets_dir: Path, store: object | None, pages: Pages | None, deadline: float
+) -> int:
+    import os
+
+    log = logging.getLogger("qd")
     recovered(pages, "md-archive-locked", "ARCHIVE_LOCKED")  # this run went ahead: an earlier refusal is over
     rec = TapeRecorder(settings.tape_root, pages=pages)
     rec.seal_due(dt.datetime.now(dt.UTC), grace_s=120.0)
@@ -240,7 +268,6 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
     except (ValueError, FailClosedError):
         page(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED", 4)
         log.error("archive not configured")
-        time.sleep(2 if pages is not None else 0)
         return 2
     recovered(pages, "md-archive-config", "ARCHIVE_NOT_CONFIGURED")
     workers = archive_workers(os.environ)
@@ -269,7 +296,6 @@ def _archive_locked(settings: Settings, secrets_dir: Path, store: object | None 
         log.info("archive deferred", extra={"code": "deadline", "sessions": ",".join(r["session"] for r in bad)})
     else:
         recovered(pages, "md-archive-failed", "ARCHIVE_UPLOAD_FAILED")
-    time.sleep(2 if pages is not None else 0)
     return 1 if bad else 0
 
 
@@ -287,7 +313,8 @@ def _prune(
     budget (`prune_budget_s`): sessions not reached in it are left as they are (`deferred`) for the next run, and the
     run pages `md-prune-deferred`. Each session's line is logged as soon as it is decided. 0: nothing past retention
     is left unproven (deferred sessions are not unproven: they page, and the exit is 0). 1: a session past retention could not be proven or deleted (it is kept). 2: refused (no retention, no
-    bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted.
+    bucket, no R2 credentials for the check, no tape root, the tape lock held by another run); nothing was deleted. A
+    deleting run that lost a priority-5 page (`finish_job`) exits 1 where it would have exited 0.
 
     A deleting run (the nightly job) is never silent: a refusal pages `md-prune-refused` with its code, a session past
     retention that is kept unproven pages `md-prune-unproven` with the session's date and its code, and a run that
@@ -320,11 +347,14 @@ def _prune(
         )
     except PruneRefused as e:
         log.error("tape prune refused", extra={"codes": ",".join(e.codes)})
-        if delete:
-            pages = _pager(settings, secrets_dir)
+        if not delete:
+            return 2
+        pages = _pager(settings, secrets_dir, JOBS_ROLE)
+        try:
             page(pages, "md-prune-refused", e.codes[0] if e.codes else "TAPE_PRUNE_REFUSED", 4)
-            time.sleep(2 if pages is not None else 0)
-        return 2
+        finally:
+            rc = finish_job(pages, 2)
+        return rc
     would = [v for v in out.sessions if v.action == "would_delete"]
     log.info(
         "tape prune",
@@ -343,9 +373,10 @@ def _prune(
             "deferred_sessions": len(out.deferred),
         },
     )
+    rc = 1 if out.unproven else 0
     if delete:
-        _prune_page(settings, secrets_dir, out.unproven, out.deferred)
-    return 1 if out.unproven else 0
+        return _prune_page(settings, secrets_dir, out.unproven, out.deferred, rc=rc)
+    return rc
 
 
 def prune_budget_s(env: Mapping[str, str]) -> float:
@@ -358,14 +389,27 @@ def prune_budget_s(env: Mapping[str, str]) -> float:
 
 
 def _prune_page(
-    settings: Settings, secrets_dir: Path, unproven: list[Verdict], deferred: list[Verdict] | None = None
-) -> None:
+    settings: Settings,
+    secrets_dir: Path,
+    unproven: list[Verdict],
+    deferred: list[Verdict] | None = None,
+    *,
+    rc: int = 0,
+) -> int:
     """A deleting run that went ahead: the refusal page is over; a session kept unproven pages with its date and code
     (the first one, and how many more), otherwise that page is resolved, unless a session was deferred (out of time:
     not checked again, so an earlier unproven page stands). A deferred session pages `md-prune-deferred` (the run
-    falls behind the tape); a run with none resolves it."""
-    deferred = deferred or []
-    pages = _pager(settings, secrets_dir)
+    falls behind the tape); a run with none resolves it. Returns `rc`, the run's exit code, once the pager is closed
+    (`finish_job`: a lost priority-5 page turns 0 into 1)."""
+    pages = _pager(settings, secrets_dir, JOBS_ROLE)
+    try:
+        _prune_pages(pages, unproven, deferred or [])
+    finally:
+        rc = finish_job(pages, rc)
+    return rc
+
+
+def _prune_pages(pages: Pages | None, unproven: list[Verdict], deferred: list[Verdict]) -> None:
     recovered(pages, "md-prune-refused", "TAPE_PRUNE_REFUSED")
     if unproven:
         v = unproven[0]
@@ -379,7 +423,6 @@ def _prune_page(
         page(pages, "md-prune-deferred", "PRUNE_OUT_OF_TIME", 4, f"{page_day(v.session)}{more}")
     else:
         recovered(pages, "md-prune-deferred", "PRUNE_OUT_OF_TIME")
-    time.sleep(2 if pages is not None else 0)  # let the pager's thread send before the process exits
 
 
 def _healthcheck(settings: Settings) -> int:
