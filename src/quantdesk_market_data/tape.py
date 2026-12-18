@@ -31,10 +31,13 @@ flush's parts go to them in windows of that many, encoded at once (the first on 
 small pool whose threads wait without the lock), and are held in the window's order, so the parts of a session and
 stream are written in the order their rows came. Each window's parts are written as soon as the window is encoded (not
 once the whole flush is: a large flush then held every part it made, counted against the bound, and nothing reached
-the disk until its last part was encoded). The writer shares the interpreter lock with the event loop, and every system
-call lets go of it: at a busy open, getting it back costs up to the switch interval, so the writer's rate is set by its
-system calls a row. A part goes to its process as one buffer, and the free space, folders and session flock are asked
-once per session and stream a window, not once per part (`tests/bench/tape_capacity.py` measures it). A
+the disk until its last part was encoded). The writer shares the interpreter lock with the event loop, which holds it
+most of the time at a busy open: the writer's rate is then its share of the lock divided by the work it does a row
+with the lock held. That work was 3.8 us a row at one row a frame (a write and a poll for each of a frame's pieces, a
+dozen file-system calls a part); it is 0.58 us now: a part goes to its process as one buffer, and the free space,
+folders and session flock are asked once per session and stream a window, not once per part (measured with the loop
+idle; a shorter switch interval did not help the old writer, so the limit was the share, not the hand-off:
+`tests/unit/test_tape_capacity_gate.py`, `tests/bench/tape_capacity.py`, docs/tape-capacity.md). A
 part a process cannot make (it died, hung past its time or failed) is encoded on the thread that waited for it, so no
 row is lost to it; it is counted (`encoder_failures`, and the session in `encoder_failed_sessions`) and logged, and the
 process is started again no sooner than a minute later. `/health` shows the tape's encoders degraded meanwhile. Without the writer (the archive job) or without a frame (a gap row), `record` keeps a reference to the decoded
@@ -804,8 +807,8 @@ class TapeRecorder:
         """Write every held part in order. The manifest is asked about under the session's flock before the parts of a
         session are written: a session sealed meanwhile (by the archive job) gets nothing more, and its rows are counted
         as late. The free space, the folders and the flock are asked for once per session and stream, not once per
-        part: every system call lets go of the interpreter lock, and at a busy open each costs up to the switch interval
-        to get it back (`tape_worker`'s docstring); the parts of one window are a few of one session."""
+        part: the writer's work with the interpreter lock held is what limits it at a busy open (the module docstring);
+        the parts of one window are a few of one session."""
         written = 0
         with self._lock:
             keys = sorted(k for k, q in self._held.items() if q)

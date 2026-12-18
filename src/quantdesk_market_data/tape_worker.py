@@ -11,11 +11,11 @@ filter as `_on_frame`, the same `encode_lines`, the same `gzip.compress(level 6,
 function; the writer thread calls it itself whenever the process is not there (not started, died, timed out).
 
 The protocol, on the process's stdin and stdout (little-endian), one request in flight at a time. The writer thread
-sends a request as one buffer, in as few writes as the pipe takes (one, with `PIPE_BYTES`): every system call there
-lets go of the interpreter lock, and while the event loop is busy each one costs up to the switch interval (5 ms) to get
-it back. Sent piece by piece (a write and a poll for each of a frame's two pieces, as before), a part of 5,000 one-row
-frames made 20,000 such calls; the writer's rate then fell with the loop's load, not with the CPU left
-(`tests/bench/tape_capacity.py`; the post-mortem of 2026-12-18 in quantdesk-infra).
+sends a request as one buffer, in as few writes as the pipe takes (one, with `PIPE_BYTES`). Sent piece by piece (a
+write and a poll for each of a frame's two pieces, as before), a part of 5,000 one-row frames made 20,000 calls, each
+with Python work around it under the interpreter lock. At a busy open the event loop holds that lock most of the time,
+so the writer's rate is its share of the lock divided by that work a row: it then fell with the loop's load, not with
+the CPU left (`tests/bench/tape_capacity.py`; the post-mortem of 2026-12-18 in quantdesk-infra).
 
     request:  b"QDT1" u32 n_items u16 len(stream) stream, then per item: u8 kind, u64 recv_ns, u32 rows, u32 len, data
     response: b"QDT1" u8 status (0 ok, 1 error) u32 rows u32 len, then the gzip part (or, for an error, its text)

@@ -1,10 +1,10 @@
 """The tape writer's capacity at a busy open (post-mortem 2026-12-18, `tests/bench/tape_capacity.py`).
 
-The writer thread shares the interpreter lock with the event loop. Every system call it makes lets go of the lock, and
-while the loop is busy (an OPRA burst) getting it back costs up to the switch interval, 5 ms. So the writer's rate at
-the open was set by how many system calls it made a row, not by the CPU: a part went to its encoder process in two
-writes and two polls a frame, a flush held every part until the last was encoded, and each part asked the disk, the
-folders and the session's flock again. Each test here pins one of those, and fails on the recorder before the fix.
+The writer thread shares the interpreter lock with the event loop, which holds it most of the time in an OPRA burst.
+So the writer's rate at the open was its share of the lock divided by the work it did a row with the lock held (3.8 us
+at one row a frame, measured), not the CPU left: a part went to its encoder process in two writes and two polls a frame,
+a flush held every part until the last was encoded, and each part asked the disk, the folders and the session's flock
+again. Each test here pins one of those, and fails on the recorder before the fix.
 """
 
 from __future__ import annotations
