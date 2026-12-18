@@ -294,7 +294,8 @@ def test_a_writer_behind_its_mark_is_only_woken_and_past_the_bound_the_caller_ne
     rows = [row["ev"]["n"] for part in read_parts(tmp_path / "2026-11-30", "sip") for row in part]
     assert rows == list(range(12)) and r.rows_recorded == 12  # in order; the 3 refused are counted, not lost unseen
     assert r.dropped_in("2026-11-30") == 3
-    assert pages.fired == []  # backpressure is counted, not paged
+    # each refused row is counted, not paged; the one page is the headroom's, sent once the buffer passed half its bound
+    assert pages.fired_keys() == ["md-tape-headroom"]
 
 
 def test_the_part_number_is_listed_once_per_session_and_stream_then_cached(tmp_path: Path) -> None:

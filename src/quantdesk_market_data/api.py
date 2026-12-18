@@ -30,6 +30,7 @@ NO_STORE = {"Cache-Control": "no-store"}
 FEED_HEADER = "x-qd-feed"
 LAG_MAX_HEADER = "x-qd-loop-lag-max-ms"  # event-loop lag since start, from looplag.LoopLag; the body stays the contract
 LAG_P99_HEADER = "x-qd-loop-lag-p99-ms"
+TAPE_BUFFER_HEADER = "x-qd-tape-buffer-pct"  # the tape's buffer now, in % of its bound (headroom: 100 less this)
 
 
 def _ok(doc: dict[str, Any], status: int = 200, feed: str | None = None) -> JSONResponse:
@@ -188,7 +189,13 @@ def make_app(service: Service) -> Starlette:
         # The body is the health contract and nothing else (the api validates it); the loop-lag numbers ride as headers.
         doc = service.health()
         lag = service.lag.snapshot()
-        headers = {**NO_STORE, LAG_MAX_HEADER: str(lag["max_ms"]), LAG_P99_HEADER: str(lag["p99_ms"])}
+        buf = round(100 * service.recorder.buffer_bytes() / service.recorder.max_buffer_bytes, 1)
+        headers = {
+            **NO_STORE,
+            LAG_MAX_HEADER: str(lag["max_ms"]),
+            LAG_P99_HEADER: str(lag["p99_ms"]),
+            TAPE_BUFFER_HEADER: str(buf),
+        }
         return JSONResponse(doc, status_code=200 if doc["status"] != "down" else 503, headers=headers)
 
     return Starlette(

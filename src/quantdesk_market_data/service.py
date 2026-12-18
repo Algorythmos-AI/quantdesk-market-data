@@ -347,6 +347,12 @@ class Service:
                 "stop_dropped": self.recorder.stop_dropped,
                 "disk_dropped": self.recorder.disk_dropped,
                 "backlog_dropped": self.recorder.backlog_dropped,
+                # headroom: the buffer's highest charge since the last row, in % of its bound; the rows offered to the
+                # tape and written, and the writer's busy ms, all since start (p2-report takes the rates between rows)
+                "peak_pct": round(100 * self.recorder.take_peak() / self.recorder.max_buffer_bytes, 1),
+                "rows_in": self.recorder.rows_in,
+                "rows_out": self.recorder.rows_recorded,
+                "busy_ms": round(1000 * self.recorder.writer_busy_s),
             },
         )
 
@@ -825,6 +831,10 @@ class Service:
         # process instead, at a fraction of the capacity (no row is lost to it, but the bound comes sooner)
         enc_bad = session_key(now) in self.recorder.encoder_failed_sessions or self.recorder.encoders_down() > 0
         add("tape_encoders", "degraded" if enc_bad else "ok", "TAPE_ENCODER_FAILED" if enc_bad else None)
+        # the tape's buffer reached half its bound (no row lost yet, but a burst twice as large would be): paged, and
+        # degraded until the buffer is back under a tenth of it (tape.HEADROOM_PAGE, HEADROOM_CLEAR)
+        low = self.recorder.headroom_low
+        add("tape_headroom", "degraded" if low else "ok", "TAPE_HEADROOM_LOW" if low else None)
         # Last, so a reader that shows the first check that is not ok never puts a route ahead of the tape. A route
         # the desk can do without is degraded, never down, from its 403 until its next 200.
         for cls in sorted(self.rest.routes_forbidden):
