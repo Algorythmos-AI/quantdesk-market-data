@@ -93,6 +93,9 @@ class _Walk:
         return self.price
 
 
+FED_SHARE_MIN = 0.99  # the share of the profile's rows the loop must feed for a run to count (a saturated loop fails)
+
+
 def _contracts() -> list[str]:
     """400 contracts, as P2 holds: 10 roots x 2 expiries x 2 sides x 10 strikes (made-up roots and strikes)."""
     out = []
@@ -376,7 +379,11 @@ def main() -> int:
     ap.add_argument("--parts", type=Path, default=None, help="real tape parts to rebuild the frames from")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--json", action="store_true", help="the whole result, samples included, as one JSON line")
-    ap.add_argument("--require-no-drops", action="store_true", help="exit 1 on any dropped or lost row")
+    ap.add_argument(
+        "--require-no-drops",
+        action="store_true",
+        help=f"exit 1 on any dropped or lost row, or when the loop fed less than {FED_SHARE_MIN:.0%} of the burst",
+    )
     a = ap.parse_args()
     profile = [(s, o * a.scale, p * a.scale) for s, o, p in PROFILES[a.profile]]
     t = time.monotonic()
@@ -390,7 +397,10 @@ def main() -> int:
     )
     out = a.out or Path(tempfile.mkdtemp(prefix="tape-capacity-"))
     res = asyncio.run(run(profile, pool, out, encoders=a.encoders))
+    asked = round(sum(secs * (o + q) for secs, o, q in profile))
     res |= {
+        "rows_asked": asked,
+        "fed_share": round(res["rows_fed"] / max(asked, 1), 3),  # under FED_SHARE_MIN: the loop could not keep up
         "profile": a.profile,
         "scale": a.scale,
         "encoders": a.encoders,
@@ -407,7 +417,12 @@ def main() -> int:
                 f" lag={s['lag_tick_max_ms']:5d}ms",
                 file=sys.stderr,
             )
-    bad = res["backlog_dropped"] or res["other_dropped"] or res["lost_unaccounted"]
+    # a loop that could not even read the burst is a capacity failure too, never a pass with fewer rows
+    bad = res["backlog_dropped"] or res["other_dropped"] or res["lost_unaccounted"] or res["fed_share"] < FED_SHARE_MIN
+    if bad and a.require_no_drops:
+        print(
+            f"capacity gate: FAIL (dropped or lost rows, or fed {res['fed_share']:.1%} of the burst)", file=sys.stderr
+        )
     return 1 if a.require_no_drops and bad else 0
 
 
