@@ -163,6 +163,7 @@ SEALED_RECHECK_S: Final = 1.0  # how long "not sealed" is believed before the di
 # under HEADROOM_CLEAR. Capacity target and margin: docs/tape-capacity.md.
 HEADROOM_PAGE: Final = 0.5
 HEADROOM_CLEAR: Final = 0.1
+DROP_CAUSES: Final = ("late", "write", "stop", "disk", "backlog")  # the causes a dropped row is counted under
 
 
 # (receive time in ns, the frame as received or the events received together, memory charge, rows)
@@ -1110,12 +1111,29 @@ class TapeRecorder:
                             doc = None
                         if doc is not None:
                             sealed.append(p.name)
+                            self._page_if_incomplete(p.name, doc)
                             continue
                 overdue = now >= session_end(p.name) + dt.timedelta(seconds=grace_s + UNSEALED_PAGE_S)
                 if overdue and p.name not in self._unsealed_paged:
                     self._unsealed_paged.add(p.name)  # once per session here; the pager keeps it once across runs
                     page(self._pages, f"md-tape-unsealed-{p.name}", "TAPE_SESSION_UNSEALED", 4)
         return sealed
+
+    def _page_if_incomplete(self, session: str, doc: dict[str, Any]) -> None:
+        """A session sealed with dropped rows pages `TAPE_SESSION_INCOMPLETE` once, with its date and the cause that
+        dropped the most (`backlog`: the writer did not keep up; `write`: the disk refused parts; `stop`: rows held at a
+        stop; `late`: rows after the seal; `disk`: the disk-low latch). The service seals at 17:00:15 New York, the
+        next morning in Sydney; the live drop page (qd-md-live) may have been missed or silenced by then."""
+        raw = doc.get("dropped_rows")
+        counts = {c: n for c, n in (raw if isinstance(raw, dict) else {}).items() if isinstance(n, int) and n > 0}
+        if not counts:
+            return
+        top = max(counts, key=lambda c: counts[c])
+        cause = top if top in DROP_CAUSES else "other"
+        log.error(
+            "tape session incomplete", extra={"session": session, "dropped": sum(counts.values()), "cause": cause}
+        )
+        page(self._pages, f"md-tape-incomplete-{session}", "TAPE_SESSION_INCOMPLETE", 4, f"{session} {cause}")
 
     def _holds(self, session: str) -> bool:
         """This recorder holds rows of `session` not yet written: parts held after a failed write, or rows buffered or

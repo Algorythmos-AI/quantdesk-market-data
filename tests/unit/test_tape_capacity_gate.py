@@ -1,15 +1,18 @@
-"""The capacity gate: the tape writer's drain must not collapse when the event loop is busy.
+"""The capacity gate: the tape writer's drain must not collapse when the event loop is saturated.
 
-What lost rows on 2026-12-09 to 2026-12-18 was not a lack of CPU. The event loop holds the GIL most of the time in
-the open's busiest seconds, so the writer thread's rate is its share of the GIL divided by the work it does per row
-holding it: 3.8 us at one row a frame before the fix (a pipe write and a poll per frame piece, a dozen file-system calls
-per part), 0.58 us after it. The old drain fell from ~90,000 rows/s with the loop idle to ~27,000 with the loop 90% busy
-(a ratio of 0.28-0.34 on a developer Mac; 0.16 at 95%), and a shorter switch interval did not change it. The fix (one
-buffer a part, parts written as encoded, file-system calls once a session and stream) keeps the ratio at ~0.63.
+What lost rows on 2026-12-09 to 2026-12-18 was not a lack of CPU. The event loop holds the interpreter lock most of
+the time in the open's busiest seconds, and the writer thread needs it for its own work. Two things set the writer's
+drain then, both measured on a developer Mac (one encoder, one row a frame):
 
-A rate in rows/s would depend on the machine CI runs on; this ratio does not, so it is the gate: a change that makes
-the writer hand the GIL back and forth per frame or per part again fails here. The full benchmark, in the service's
-container limits with the `target` burst, is the pre-release check (`tests/bench/run_capacity.sh`, docs/tape-capacity.md).
+- the work it does a row holding the lock: 3.8 us before the fix (a pipe write and a poll per frame piece, a dozen
+  file-system calls per part), 0.58 us after it;
+- with the loop never letting go by itself, the wait for each hand-off, up to the switch interval: CPython's 5 ms
+  before, 1 ms now (`tape.SWITCH_INTERVAL_S`, set by `start_writer`).
+
+Drain with the loop saturated, over the drain with it idle: 0.01 before the fix, 0.08 with the work fixed but the 5 ms
+interval, 0.47 with both. A rate in rows/s would depend on the machine CI runs on; this ratio does not, so it is the
+gate. The full benchmark, in the service's container limits with the `target` burst, is the pre-release check
+(`tests/bench/run_capacity.sh`, docs/tape-capacity.md).
 """
 
 from __future__ import annotations
@@ -26,8 +29,8 @@ from bench_stream_cpu import opra_events
 from quantdesk_market_data.tape import TapeRecorder
 
 ROWS = 30_000
-LOOP_BUSY = 0.9  # the share of every 10 ms the stand-in event loop holds the GIL (the open's busiest seconds)
-MIN_RATIO = 0.45  # busy drain / idle drain: before the fix 0.28-0.34, after it 0.63-0.64 (Mac M4, 1 encoder)
+LOOP_BUSY = 1.0  # the share of every 10 ms the stand-in event loop holds the lock: saturated (the open's worst)
+MIN_RATIO = 0.2  # saturated drain / idle drain: 0.01 before the fix, 0.08 without the 1 ms interval, 0.47 after
 ATTEMPTS = 3  # a loaded CI runner only lowers a ratio: the best of three is the code's, not the neighbours'
 T = dt.datetime(2026, 12, 18, 15, 0, tzinfo=dt.UTC)
 
@@ -44,7 +47,8 @@ def drain_rate(tmp: Path, frames: list[bytes], busy: float) -> float:
             t0 = time.perf_counter()
             while time.perf_counter() - t0 < 0.010 * busy:
                 pass
-            time.sleep(0.010 * (1 - busy))
+            if busy < 1:  # a saturated loop never lets go of the lock by itself
+                time.sleep(0.010 * (1 - busy))
 
     try:
         rec.record("opra", [None], T, size=len(frames[0]), frame=frames[0])  # type: ignore[list-item]
@@ -69,7 +73,7 @@ def drain_rate(tmp: Path, frames: list[bytes], busy: float) -> float:
     return (rec.rows_recorded - base) / secs
 
 
-def test_the_writers_drain_holds_up_while_the_event_loop_is_busy(tmp_path: Path) -> None:
+def test_the_writers_drain_holds_up_while_the_event_loop_is_saturated(tmp_path: Path) -> None:
     events = opra_events(ROWS, random.Random(7))
     frames = [bytes(msgpack.packb([e])) for e in events]
     seen: list[tuple[float, float]] = []

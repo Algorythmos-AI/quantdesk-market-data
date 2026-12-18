@@ -12,7 +12,7 @@ from quantdesk_core.contracts import errors as contract_errors
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.ledger import Ledger
 from quantdesk_market_data.p2_report import report
-from quantdesk_market_data.tape import HEADROOM_CLEAR, HEADROOM_PAGE, ROW_BYTES, TapeRecorder
+from quantdesk_market_data.tape import HEADROOM_CLEAR, HEADROOM_PAGE, ROW_BYTES, TapeRecorder, session_end
 from tests.helpers import RecordingPages, make_service
 
 T = dt.datetime(2026, 11, 30, 15, 0, tzinfo=dt.UTC)
@@ -133,10 +133,8 @@ def test_p2_report_says_no_headroom_ticks_for_a_ledger_from_before_them(tmp_path
 
 
 def test_a_session_sealed_with_dropped_rows_pages_its_date_and_the_cause_that_dropped_most(tmp_path: Path) -> None:
-    """The morning check (the 17:00 New York archive, after the seal): until now nothing paged a session that sealed
-    with holes; the live drop check pages while it happens, and a missed or silenced page left no second chance."""
-    from quantdesk_market_data.__main__ import _completeness_page
-
+    """The seal (the service's, 17:00:15 New York: the next morning in Sydney) pages a session with holes. Until now
+    nothing did: the live drop check pages while it happens, and a missed or silenced page left no second chance."""
     pages = RecordingPages()
     r = TapeRecorder(tmp_path, pages=pages, free_bytes=lambda p: 10**12)
     rows(r, 5)
@@ -144,20 +142,16 @@ def test_a_session_sealed_with_dropped_rows_pages_its_date_and_the_cause_that_dr
     r._drop("2026-11-30", "backlog", 71_445)
     r._drop("2026-11-30", "late", 3)
     r.flush()  # the counts reach the dropped file
-    assert r.seal("2026-11-30") is not None
-    assert _completeness_page(pages, tmp_path) == ["2026-11-30", "backlog"]
-    assert pages.fired_keys() == ["md-tape-incomplete"]
-    assert pages.fired[0][2] == "tape_session_incomplete 2026-11-30 backlog"
+    assert r.seal_due(session_end("2026-11-30") + dt.timedelta(seconds=16)) == ["2026-11-30"]
+    assert pages.fired_keys() == ["md-tape-incomplete-2026-11-30"]
+    assert pages.fired[0][2:] == ("tape_session_incomplete 2026-11-30 backlog", 4)
+    assert r.seal_due(session_end("2026-11-30") + dt.timedelta(minutes=5)) == [] and len(pages.fired) == 1  # once
 
 
-def test_a_complete_session_resolves_the_completeness_page(tmp_path: Path) -> None:
-    from quantdesk_market_data.__main__ import _completeness_page
-
+def test_a_complete_session_seals_without_a_page(tmp_path: Path) -> None:
     pages = RecordingPages()
     r = TapeRecorder(tmp_path, pages=pages, free_bytes=lambda p: 10**12)
     rows(r, 5)
     r.flush()
-    assert r.seal("2026-11-30") is not None
-    assert _completeness_page(pages, tmp_path) == [] and pages.fired == []
-    assert [x[0] for x in pages.resolved] == ["md-tape-incomplete"]
-    assert _completeness_page(pages, tmp_path / "none") == []  # no tape yet: nothing to say
+    assert r.seal_due(session_end("2026-11-30") + dt.timedelta(seconds=16)) == ["2026-11-30"]
+    assert pages.fired == []
