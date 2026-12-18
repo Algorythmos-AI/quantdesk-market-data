@@ -283,6 +283,7 @@ class TapeRecorder:
             0  # of `_pending_bytes`, the decoded rows' (no frame): charged INFLIGHT_FACTOR in flight
         )
         self._inflight_dec_bytes = 0  # of `_inflight_bytes`, the decoded rows'
+        self._inflight_sessions: set[str] = set()  # sessions of the rows in flight: `_holds` (a seal waits for them)
         self._session_cache: tuple[str, dt.datetime, dt.datetime] | None = None  # key, from, until (UTC)
         self._sealed: set[str] = set()
         self._unsealed_at: dict[str, float] = {}  # session -> monotonic time the disk last said "not sealed"
@@ -664,6 +665,7 @@ class TapeRecorder:
         bytes already made: a failing disk never makes the recorder compress the same rows again."""
         with self._lock:
             pending, self._buf = self._buf, {}
+            self._inflight_sessions = {k[0] for k in pending}
             self._rows, self._pending = {}, 0
             self._inflight = sum(item[3] for chunks in pending.values() for item in chunks)
             self._inflight_bytes, self._pending_bytes = self._pending_bytes, 0
@@ -707,6 +709,7 @@ class TapeRecorder:
         finally:
             with self._lock:
                 self._inflight = self._inflight_bytes = self._inflight_dec_bytes = 0
+                self._inflight_sessions = set()
         if self._write_by is not None:  # closing: what may be lost to a SIGKILL is counted (or marked) first
             self._persist_dropped()
             self._mark_held()
@@ -1059,7 +1062,11 @@ class TapeRecorder:
         """This recorder holds rows of `session` not yet written: parts held after a failed write, or rows buffered or
         in flight (none after the flush that starts `seal_due`, unless the disk refused them)."""
         with self._lock:
-            return any(q for (s, _), q in self._held.items() if s == session) or any(k[0] == session for k in self._buf)
+            return (
+                session in self._inflight_sessions
+                or any(q for (s, _), q in self._held.items() if s == session)
+                or any(k[0] == session for k in self._buf)
+            )
 
     def _seal_unless_held(self, session: str) -> dict[str, Any] | None:
         """`seal`, unless this recorder came to hold rows of the session meanwhile (asked under its flock)."""

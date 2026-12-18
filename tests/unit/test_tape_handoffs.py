@@ -180,3 +180,22 @@ def test_a_session_this_recorder_holds_rows_of_is_not_sealed_over(tmp_path: Path
     (tmp_path / old).mkdir(parents=True)
     rec._held[(old, "opra")] = collections.deque([(tape_worker.compress("x\n"), 1)])
     assert rec._seal_unless_held(old) is None and not (tmp_path / old / tape.MANIFEST).exists()
+
+
+def test_a_session_whose_rows_are_being_encoded_is_not_sealed_over(tmp_path: Path) -> None:
+    """Rows the writer has taken from the buffer and not yet compressed are neither buffered nor held: a seal in that
+    moment must still see them, or they would be written after it and counted late."""
+    rec = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12, flush_rows=1000)
+    rec.record("opra", [{"T": "q", "n": i} for i in range(3)], T)
+    session = tape.session_key(T)
+    (tmp_path / session).mkdir(parents=True)
+    seen: list[Any] = []
+    real = rec._encode_window
+
+    def encode(window: Any) -> bool:
+        seen.append(rec._seal_unless_held(session))  # the archive job's seal, while the part is in flight
+        return real(window)
+
+    rec._encode_window = encode  # type: ignore[method-assign]
+    assert rec.flush() == 3
+    assert seen == [None] and rec.late_dropped == 0 and not (tmp_path / session / tape.MANIFEST).exists()
