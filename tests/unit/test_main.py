@@ -94,12 +94,14 @@ def test_the_pager_gets_the_explicit_proxy_from_settings(tmp_path: Path, monkeyp
 
     seen: dict[str, Any] = {}
 
-    def fake(root: Path, secrets_dir: Path = Path("/x"), base: str = "", proxy: str | None = None) -> object:
+    def fake(
+        root: Path, secrets_dir: Path = Path("/x"), base: str = "", proxy: str | None = None, owner: str | None = None
+    ) -> object:
         seen["proxy"] = proxy
         raise FileNotFoundError
 
     monkeypatch.setattr(core_alerts.Alerts, "from_secrets", staticmethod(fake))
     assert Settings.from_env({"QD_PROXY_URL": "http://egress-proxy:3128"}).proxy_url == "http://egress-proxy:3128"
     with pytest.raises(FileNotFoundError):
-        _pager(Settings(proxy_url="http://egress-proxy:3128"), tmp_path)
+        _pager(Settings(proxy_url="http://egress-proxy:3128"), tmp_path, "md-jobs")
     assert seen["proxy"] == "http://egress-proxy:3128"

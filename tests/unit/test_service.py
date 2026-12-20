@@ -154,6 +154,10 @@ async def test_a_heartbeat_row_carries_the_loop_lag_and_the_tape_backpressure(tm
         "stop_dropped": 0,
         "disk_dropped": 0,
         "backlog_dropped": 0,
+        "peak_pct": 0.0,
+        "rows_in": 0,
+        "rows_out": 0,
+        "busy_ms": 0,
     }
 
 

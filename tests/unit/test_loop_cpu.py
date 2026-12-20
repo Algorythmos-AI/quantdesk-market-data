@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import fcntl
 import gzip
 import json
 import os
@@ -736,23 +737,35 @@ def test_seal_due_does_not_seal_a_session_this_recorder_holds_rows_for(tmp_path:
     assert r.seal_due(after) == [] and r.held_rows() == 10
 
 
-def test_seal_due_checks_and_seals_under_the_io_lock(tmp_path: Path) -> None:
+def test_seal_due_seals_under_the_session_flock_never_the_writer_lock(tmp_path: Path) -> None:
+    """A seal reads and hashes the whole session (17 minutes on 2026-12-17). Under the writer's lock it stopped the tape
+    for that long; it now holds only the session's flock, which every part write of that session takes too."""
     r = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
     opra_rows(r, 0, 1)
     r.flush()
-    seen: list[bool] = []
-    real = r.seal
+    seen: list[tuple[bool, bool]] = []
+    real = r._seal
 
     def seal(session: str) -> Any:
-        seen.append(r._io_lock.locked())
+        other = os.open(tmp_path / tape.LOCK_DIR / f"{session}.lock", os.O_RDWR)
+        try:  # the flock is held: a second open of the lock file cannot take it
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flocked = False
+        except BlockingIOError:
+            flocked = True
+        finally:
+            os.close(other)
+        seen.append((r._io_lock.locked(), flocked))
         return real(session)
 
-    r.seal = seal  # type: ignore[method-assign]
+    r._seal = seal  # type: ignore[method-assign]
     assert r.seal_due(tape.session_end("2026-11-30") + dt.timedelta(minutes=5)) == ["2026-11-30"]
-    assert seen == [True]  # before: unlocked, while the writer thread could be writing a part
+    assert seen == [(False, True)]
 
 
-def test_the_manifest_is_asked_before_every_held_part(tmp_path: Path, disk: Disk) -> None:
+def test_a_seal_waits_for_the_held_parts_the_writer_is_writing(tmp_path: Path, disk: Disk) -> None:
+    """The writer holds the session's flock from its manifest check to its last part: a seal (the archive job's, in
+    another process or thread) that comes between two parts waits, and then has both in its manifest."""
     clock = {"t": 0.0}
     r = failing_recorder(tmp_path, clock)
     opra_rows(r, 0, 10)  # held part 1 (write failed)
@@ -760,17 +773,26 @@ def test_the_manifest_is_asked_before_every_held_part(tmp_path: Path, disk: Disk
     assert r.held_rows() == 20
     disk.broken = False
     sealer = TapeRecorder(tmp_path, free_bytes=lambda p: 10**12)
+    sealed: list[Any] = []
+    thread: list[threading.Thread] = []
 
-    def seal_after_first(path: Path) -> None:  # the archive job seals between the first part and the second
+    def seal_after_first(path: Path) -> None:  # the archive job tries to seal between the first part and the second
         if path.name == "opra-0001.jsonl.gz":
             disk.after = None
-            sealer._seal("2026-11-30")  # (the session lock is ours here: this stands for a seal once it is let go)
+            t = threading.Thread(target=lambda: sealed.append(sealer.seal("2026-11-30")))
+            t.start()
+            thread.append(t)
+            t.join(0.3)
+            assert t.is_alive()  # waiting on the flock
 
     disk.after = seal_after_first
     clock["t"] += tape.WRITE_RETRY_MAX_S
     r.flush()
-    assert [p.name for p in sorted((tmp_path / "2026-11-30").glob("*.jsonl.gz"))] == ["opra-0001.jsonl.gz"]
-    assert r.late_dropped == 10 and r.held_rows() == 0 and tape.verify(tmp_path / "2026-11-30") == []
+    thread[0].join(5)
+    names = [p.name for p in sorted((tmp_path / "2026-11-30").glob("*.jsonl.gz"))]
+    assert names == ["opra-0001.jsonl.gz", "opra-0002.jsonl.gz"]
+    assert sealed and sealed[0] is not None and [x["file"] for x in sealed[0]["parts"]] == names
+    assert r.late_dropped == 0 and r.held_rows() == 0 and tape.verify(tmp_path / "2026-11-30") == []
 
 
 def test_a_session_sealed_elsewhere_is_never_compressed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

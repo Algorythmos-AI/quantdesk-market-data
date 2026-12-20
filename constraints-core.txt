@@ -1,5 +1,5 @@
 # quantdesk-core's own pins (its requirements-dev.txt at CORE_SHA, without hashes): no pin may move when this repo is locked.
-# No exception since 2026-12-19: core 0.3.0 (02c738d) pins pytest 9.2.0 itself (GHSA-6w46-j5rx-g56g), so every pin
+# No exception since 2026-12-19: core 0.3.1 (3285dcd), as 0.3.0 did, pins pytest 9.2.0 itself (GHSA-6w46-j5rx-g56g), so every pin
 # below is core's own. The 2026-12-06 exception (pytest ahead of core's 8.4.2, through 0.2.0 at 91eab81) is closed.
 annotated-types==0.8.0
 anyio==4.16.0
