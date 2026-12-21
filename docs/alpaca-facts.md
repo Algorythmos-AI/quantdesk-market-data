@@ -26,7 +26,7 @@ does not, and the code treats the point as unknown.
 | 16 | LULD messages are `T: "l"` with `u` (limit up), `d` (limit down), `i` (indicator), `z`. | `halts.on_luld` | same |
 | 17 | `GET /v2/stocks/meta/conditions/{ticktype}?tape=A|B|C` (`ticktype` = `trade` or `quote`) returns the condition code to name map. | `rest.trade_conditions` | Alpaca API reference, operation `StockMetaConditions` |
 | 18 | `GET /v2/calendar` returns `date`, `open`, `close` (`HH:MM`), `session_open`, `session_close`, `settlement_date`, from 1970 to 2029, with early closes. **It is a Trading API route: its servers are `https://api.alpaca.markets` (live) and `https://paper-api.alpaca.markets` (paper). It is not on the data host.** | `calendar_source.py` | Alpaca API reference, operation `LegacyCalendar` |
-| 19 | `GET /v1beta1/options/snapshots/{underlying_symbol}` is the option chain route (takes `feed`). | the OPRA entitlement probe | Alpaca API reference, "Option chain" |
+| 19 | `GET /v1beta1/options/snapshots/{underlying_symbol}` is the option chain route (takes `feed`, and filters `expiration_date`, `expiration_date_gte`, `expiration_date_lte`, `strike_price_gte`, `strike_price_lte`, `type`, `limit`, `page_token`). | the OPRA entitlement probe, `/option/chain`, P2 | Alpaca API reference, "Option chain" |
 | 20 | A test stream exists at `wss://stream.data.alpaca.markets/v2/test` (symbol `FAKEPACA`). | refused by `require_stream_url`; the service never opens it | https://docs.alpaca.markets/us/docs/streaming-market-data |
 
 ## Unverified: what the code assumes and what to check

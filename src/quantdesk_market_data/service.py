@@ -84,6 +84,9 @@ def _rfc3339(v: str) -> str:
         return dt.datetime.fromisoformat(v.replace("Z", "+00:00")).astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# The widest expiry range one chain request may name (`expiration_date_gte` to `_lte`, both days counted from the
+# first). The clone asks for a week and P2 for a week; the bound keeps one call to a near-dated, near-the-money page set.
+CHAIN_EXPIRY_SPAN_MAX_DAYS: Final = 92
 TIMEFRAME_STEP: Final = {"1Min": 1, "5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60}
 ADJUSTMENTS: Final = ("raw", "split", "asof")
 
@@ -478,13 +481,28 @@ class Service:
         strike_max: str | None,
         kind: str | None,
         page_token: str | None,
+        expiry_gte: str | None = None,
+        expiry_lte: str | None = None,
     ) -> dict[str, Any]:
+        """One chain page. `expiry` names one expiry; `expiry_gte` and `expiry_lte` name a range (both or neither, at
+        most CHAIN_EXPIRY_SPAN_MAX_DAYS apart). Both forms at once is a 400: neither can be chosen for the caller."""
         self.require_serving()
         if not is_stock_symbol(root):
             raise ValueError("not an underlying symbol")
         p: dict[str, Any] = {}
+        if expiry and (expiry_gte or expiry_lte):
+            raise ValueError("name one expiry or an expiry range, not both")
         if expiry:
             p["expiration_date"] = dt.date.fromisoformat(expiry).isoformat()
+        if expiry_gte or expiry_lte:
+            if not (expiry_gte and expiry_lte):
+                raise ValueError("an expiry range names both expiration_date_gte and expiration_date_lte")
+            lo, hi = dt.date.fromisoformat(expiry_gte), dt.date.fromisoformat(expiry_lte)
+            if lo > hi:
+                raise ValueError("expiration_date_gte is after expiration_date_lte")
+            if (hi - lo).days > CHAIN_EXPIRY_SPAN_MAX_DAYS:
+                raise ValueError(f"an expiry range spans at most {CHAIN_EXPIRY_SPAN_MAX_DAYS} days")
+            p["expiration_date_gte"], p["expiration_date_lte"] = lo.isoformat(), hi.isoformat()
         if strike_min:
             p["strike_price_gte"] = _number(strike_min)
         if strike_max:

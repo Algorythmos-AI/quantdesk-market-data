@@ -12,7 +12,7 @@ import pytest
 
 from quantdesk_market_data.api import make_app
 from quantdesk_market_data.relay import Relay, clock_url_of
-from quantdesk_market_data.service import Service
+from quantdesk_market_data.service import CHAIN_EXPIRY_SPAN_MAX_DAYS, Service
 from tests.helpers import T0, MockData, data_handler, iso, make_service, quote_doc
 from tests.unit.test_calendar import rows
 
@@ -89,6 +89,87 @@ async def test_chain_refuses_bad_inputs_and_an_unproven_entitlement(tmp_path: Pa
     await svc.gate.probe()
     c = httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(svc)), base_url="http://md")
     assert (await c.get("/option/chain/AAPL")).status_code == 503
+
+
+def chain_ok(q: httpx.Request) -> httpx.Response | None:
+    return httpx.Response(200, json=chain_doc()) if "snapshots/AAPL" in q.url.path else None
+
+
+async def test_chain_passes_an_expiry_range_upstream(tmp_path: Path) -> None:
+    """The radar-select job names `expiration_date_gte` / `_lte`; dropped, every listed expiry came back and the job's
+    chain request and time budgets ran out (`chain_unavailable`). Both names, Alpaca's and the short ones, are read."""
+    r = await rig(tmp_path, chain_ok)
+    for lo, hi in (("expiration_date_gte", "expiration_date_lte"), ("expiry_gte", "expiry_lte")):
+        resp = await r.c.get(
+            "/option/chain/AAPL", params={lo: "2026-12-18", hi: "2026-12-25", "strike_price_gte": "190", "limit": 1000}
+        )
+        p = r.last().url.params
+        assert resp.status_code == 200, (lo, resp.text)
+        assert (p["expiration_date_gte"], p["expiration_date_lte"], p["feed"]) == ("2026-12-18", "2026-12-25", "opra")
+        assert "expiration_date" not in p
+
+
+async def test_chain_single_expiry_is_unchanged_and_sends_no_range(tmp_path: Path) -> None:
+    r = await rig(tmp_path, chain_ok)
+    for name in ("expiry", "expiration_date"):
+        assert (await r.c.get("/option/chain/AAPL", params={name: "2026-12-18"})).status_code == 200
+        p = r.last().url.params
+        assert p["expiration_date"] == "2026-12-18"
+        assert "expiration_date_gte" not in p and "expiration_date_lte" not in p
+
+
+async def test_chain_range_at_the_span_bound_is_served(tmp_path: Path) -> None:
+    r = await rig(tmp_path, chain_ok)
+    lo = dt.date(2026, 12, 18)
+    for days in (0, 7, CHAIN_EXPIRY_SPAN_MAX_DAYS):
+        hi = (lo + dt.timedelta(days=days)).isoformat()
+        q = {"expiration_date_gte": lo.isoformat(), "expiration_date_lte": hi}
+        assert (await r.c.get("/option/chain/AAPL", params=q)).status_code == 200, days
+        assert r.last().url.params["expiration_date_lte"] == hi
+
+
+async def test_chain_refuses_a_bad_expiry_range_before_any_request(tmp_path: Path) -> None:
+    r = await rig(tmp_path)
+    wide = (dt.date(2026, 12, 18) + dt.timedelta(days=CHAIN_EXPIRY_SPAN_MAX_DAYS + 1)).isoformat()
+    for q in (
+        "expiration_date_gte=2026-12-25&expiration_date_lte=2026-12-18",  # reversed
+        f"expiration_date_gte=2026-12-18&expiration_date_lte={wide}",  # too wide
+        "expiration_date_gte=soon&expiration_date_lte=2026-12-18",
+        "expiry_gte=2026-12-18&expiry_lte=2026-13-01",
+        "expiration_date_gte=2026-12-18",  # one-sided: unbounded
+        "expiry_lte=2026-12-18",
+    ):
+        before = len(r.mock.requests)
+        resp = await r.c.get(f"/option/chain/AAPL?{q}")
+        assert resp.status_code == 400 and resp.json()["error"]["codes"] == ["BAD_REQUEST"], q
+        assert len(r.mock.requests) == before, q  # no budget token, no upstream call
+
+
+async def test_chain_refuses_one_expiry_and_a_range_together(tmp_path: Path) -> None:
+    r = await rig(tmp_path)
+    for q in (
+        "expiry=2026-12-18&expiration_date_gte=2026-12-18&expiration_date_lte=2026-12-25",
+        "expiry=2026-12-18&expiration_date_lte=2026-12-25",
+        "expiration_date=2026-12-18&expiry_gte=2026-12-11&expiry_lte=2026-12-18",
+        "expiration_date=2026-12-18&expiry_gte=2026-12-11",
+    ):
+        before = len(r.mock.requests)
+        resp = await r.c.get(f"/option/chain/AAPL?{q}")
+        assert resp.status_code == 400 and "not both" in resp.json()["error"]["detail"], q
+        assert len(r.mock.requests) == before, q
+
+
+async def test_chain_two_ranges_are_two_upstream_requests(tmp_path: Path) -> None:
+    """Nothing caches a chain page: each range is its own upstream call, never another range's answer."""
+    r = await rig(tmp_path, chain_ok)
+    seen = []
+    for lo, hi in (("2026-12-18", "2026-12-25"), ("2027-01-15", "2027-01-22"), ("2026-12-18", "2026-12-25")):
+        before = len(r.mock.requests)
+        await r.c.get("/option/chain/AAPL", params={"expiration_date_gte": lo, "expiration_date_lte": hi})
+        assert len(r.mock.requests) == before + 1
+        p = r.last().url.params
+        seen.append((p["expiration_date_gte"], p["expiration_date_lte"]))
+    assert seen == [("2026-12-18", "2026-12-25"), ("2027-01-15", "2027-01-22"), ("2026-12-18", "2026-12-25")]
 
 
 async def test_contracts_is_503_contracts_unavailable_when_no_relay(tmp_path: Path) -> None:
