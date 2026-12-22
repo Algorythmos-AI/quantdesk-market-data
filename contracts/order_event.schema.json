@@ -121,6 +121,16 @@
         }
       ]
     },
+    "reason_codes": {
+      "$comment": "0.4.0, optional: every code of a refusal, in order; reason_code is its first item (core's validator checks that, JSON Schema cannot). Readers deploy before execution sends it.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/reason_code"
+      }
+    },
     "raw": {
       "oneOf": [
         {
@@ -137,6 +147,20 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "required": [
+          "reason_codes"
+        ]
+      },
+      "then": {
+        "properties": {
+          "reason_code": {
+            "$ref": "#/$defs/reason_code"
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

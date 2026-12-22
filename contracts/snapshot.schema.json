@@ -5,9 +5,10 @@
   "description": "Per-engine state for the console. Numbers, booleans and codes only: every string has a pattern, an enum or a const, so no free text and no headline can travel in it.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "as_of", "account_ref", "armed", "arm_expires_at", "kill_state", "engines"],
+  "required": ["schema", "env", "as_of", "account_ref", "armed", "arm_expires_at", "kill_state", "engines"],
   "properties": {
-    "schema": { "const": "quantdesk/snapshot@1" },
+    "schema": { "const": "quantdesk/snapshot@2" },
+    "env": { "enum": ["live", "paper"] },
     "as_of": { "$ref": "#/$defs/ts" },
     "account_ref": { "$ref": "#/$defs/account_ref" },
     "armed": { "type": "boolean" },

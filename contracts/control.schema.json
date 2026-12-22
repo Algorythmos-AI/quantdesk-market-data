@@ -19,7 +19,7 @@
         "schema": { "const": "quantdesk/control@1" },
         "type": { "const": "arm" },
         "account_ref": { "$ref": "#/$defs/account_ref" },
-        "env": { "const": "live" },
+        "env": { "enum": ["live", "paper"] },
         "budgets": {
           "description": "Dollar budget per engine. An engine not listed has no budget and cannot enter.",
           "type": "array",
