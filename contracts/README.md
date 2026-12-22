@@ -6,11 +6,12 @@ TypeScript types are generated from these files; nothing is hand-copied.
 | File | Producer → consumer |
 |---|---|
 | `intent.schema.json` | an engine → quantdesk-execution. An order intent; its `intent_id` is derived from its terms (`quantdesk_core.ids`). |
-| `order_event.schema.json` | quantdesk-execution → journal and quantdesk-api. One step of an order's life; `raw` is the broker's answer as a JSON string. |
-| `control.schema.json` | owner and services → quantdesk-execution. `arm`, `disarm`, `kill`, `kill_clear`, `lease`. |
-| `snapshot.schema.json` | quantdesk-execution → quantdesk-api → console. Per-engine state; numbers and codes only. 0.2.0 adds optional `mark_price`/`mark_at` per position, `entries_off_codes`/`disarmed_codes` per engine, and `gross_usd`, `broker_position_count`, `deliveries[]` (ids only, never a symbol) on the account. |
+| `order_event.schema.json` | quantdesk-execution → journal and quantdesk-api. One step of an order's life; `raw` is the broker's answer as a JSON string. 0.4.0 adds optional `reason_codes` (1 to 16 unique codes, every code of a refusal in order; `reason_code` is its first item. That rule is enforced only by core's validator, `quantdesk_core.contracts.errors`, which is where execution checks an event before its journal append. The api's and research's Draft202012 validators, and the console's ajv, check the shape only). Additive, so the const stays `@1`: readers (quantdesk-api, the console, quantdesk-research) take 0.4.0 before execution sends the field. |
+| `control.schema.json` | owner and services → quantdesk-execution. `arm`, `disarm`, `kill`, `kill_clear`, `lease`. 0.4.0: `arm.env` is `live` or `paper` (D-032; additive for readers, the const stays `@1`). |
+| `snapshot.schema.json` | quantdesk-execution → quantdesk-api → console. Per-engine state; numbers and codes only. 0.2.0 adds optional `mark_price`/`mark_at` per position, `entries_off_codes`/`disarmed_codes` per engine, and `gross_usd`, `broker_position_count`, `deliveries[]` (ids only, never a symbol) on the account. 0.4.0 makes it `quantdesk/snapshot@2` with required `env` (`live` or `paper`, D-032): breaking, an `@1` document fails `@2` and the reverse. Readers: quantdesk-api, the console, quantdesk-research. |
+| `snapshot_v1.schema.json` | the 0.3.1 `snapshot.schema.json` (`quantdesk/snapshot@1`), frozen, byte for byte but its `$id`, so the api and the console can read the old execution's snapshots for one release. Removed in the release after execution sends `@2`. |
 | `readiness.schema.json` | owner (`/data/config/readiness.json`) → quantdesk-api `GET /readiness` → console. Phase table and go-live checklist; short printable-ASCII text, bounded. |
-| `calendar.schema.json` | quantdesk-market-data `/calendar` → quantdesk-api `GET /calendar` → console. Every date in the range; a closed day has `open`/`close` null. |
+| `calendar.schema.json` | quantdesk-api `GET /calendar` (built from quantdesk-market-data `/calendar`) → console. Every date in the range; a closed day has `open`/`close` null. |
 | `health.schema.json` | every service → quantdesk-api. Codes only. |
 | `ingest_radar.schema.json` | cloud routine → quantdesk-api. A copy of the production dashboard's radar edition schema. |
 | `ingest_options_edition.schema.json` | cloud routine → quantdesk-api. A copy of the production options edition schema. |

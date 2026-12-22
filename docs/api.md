@@ -100,13 +100,17 @@ answer stamped anything else or nothing. Routes that carry neither feed (`/calen
 `/corporate_actions`, `/news`) are not stamped. All data goes through the same feed guard, budget and quality path.
 Where a shape differs from `quantdesk-options-clone/.../marketdata.py`, it is said below.
 
-- `GET /option/chain/{root}?expiry=YYYY-MM-DD&strike_min=&strike_max=&type=call|put&page_token=`: the OPRA chain page
+- `GET /option/chain/{root}?expiry=YYYY-MM-DD&expiry_gte=&expiry_lte=&strike_min=&strike_max=&type=call|put&page_token=`: the OPRA chain page
   (`/v1beta1/options/snapshots/{root}`, `feed=opra`, limit 1000). Alpaca's own body, untouched
   (`{snapshots: {OCC: {latestQuote, latestTrade, greeks, impliedVolatility, ...}}, next_page_token}`), plus
   `feed` and `quality_failures`: `{OCC: [codes]}` for snapshots whose latest quote fails the quote checks
   (`QUOTE_STALE`, `QUOTE_FUTURE`, `QUOTE_CROSSED`, ...; absent when all pass). One page per call: the caller follows
-  `next_page_token` with `page_token=` (the clone does). Alpaca's names `expiration_date`, `strike_price_gte`,
-  `strike_price_lte` are accepted as aliases.
+  `next_page_token` with `page_token=` (the clone does). Alpaca's names `expiration_date`, `expiration_date_gte`,
+  `expiration_date_lte`, `strike_price_gte`, `strike_price_lte` are accepted as aliases. `expiry` names one expiry;
+  `expiry_gte` and `expiry_lte` name an inclusive range, sent upstream as `expiration_date_gte`/`_lte`. A range names
+  both ends, ISO dates, `gte` on or before `lte`, at most 92 days apart (`CHAIN_EXPIRY_SPAN_MAX_DAYS`). One expiry and
+  any range bound together, one bound alone, or a bad date is a 400 `BAD_REQUEST`, refused before any upstream request.
+  Nothing caches a chain page: every call is its own upstream request.
 - `GET /option/contracts/{root}?expiry=&expiry_gte=&expiry_lte=&type=&strike_gte=&strike_lte=&last=`: **execution-served
   relay.** `/v2/options/contracts` is on the trading host, which market-data never reaches. The service reads a relay on
   qd-internal (`QD_MD_CONTRACTS_URL`, `http://execution:8000/option/contracts/{root}` (execution's actual path; `{root}` is filled in

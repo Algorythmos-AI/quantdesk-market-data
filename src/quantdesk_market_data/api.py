@@ -102,6 +102,8 @@ def make_app(service: Service) -> Starlette:
                 q.get("strike_max") or q.get("strike_price_lte"),
                 q.get("type"),
                 q.get("page_token"),
+                q.get("expiry_gte") or q.get("expiration_date_gte"),
+                q.get("expiry_lte") or q.get("expiration_date_lte"),
             ),
             "opra",
         )
